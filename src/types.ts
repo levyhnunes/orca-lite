@@ -2,7 +2,6 @@ export interface Project {
   id: string;
   name: string;
   path: string;
-  addedAt: number;
 }
 
 export interface PersistedState {
@@ -16,13 +15,17 @@ export interface WorktreeInfo {
   branch: string | null;
   isMain: boolean;
   isDetached: boolean;
-  isBare: boolean;
 }
 
 export interface RepoInfo {
   isGitRepo: boolean;
-  repoRoot: string | null;
   currentBranch: string | null;
+  worktreesDir: string | null;
+  worktrees: WorktreeInfo[];
+}
+
+export interface CreateWorktreeResult {
+  worktree: WorktreeInfo;
   worktrees: WorktreeInfo[];
 }
 
@@ -36,5 +39,5 @@ export interface TerminalTab {
 }
 
 export type PtyEvent =
-  | { kind: "data"; data: string }
+  | { kind: "data"; data: Uint8Array }
   | { kind: "exit"; exitCode: number | null };

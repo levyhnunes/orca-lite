@@ -10,15 +10,21 @@ pub struct WorktreeInfo {
     pub branch: Option<String>,
     pub is_main: bool,
     pub is_detached: bool,
-    pub is_bare: bool,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RepoInfo {
+    pub is_git_repo: bool,
+    pub current_branch: Option<String>,
+    pub worktrees_dir: Option<String>,
+    pub worktrees: Vec<WorktreeInfo>,
 }
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct RepoInfo {
-    pub is_git_repo: bool,
-    pub repo_root: Option<String>,
-    pub current_branch: Option<String>,
+pub struct CreateWorktreeResult {
+    pub worktree: WorktreeInfo,
     pub worktrees: Vec<WorktreeInfo>,
 }
 
@@ -39,71 +45,54 @@ fn run_git(cwd: &str, args: &[&str]) -> Result<String, String> {
     }
 }
 
+fn worktrees_base_dir(repo_root: &str) -> PathBuf {
+    let root_path = Path::new(repo_root);
+    let repo_name = root_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("repo");
+    let parent = root_path.parent().unwrap_or(root_path);
+    parent.join(format!("{repo_name}.worktrees"))
+}
+
 fn parse_porcelain_worktrees(output: &str) -> Vec<WorktreeInfo> {
     let mut worktrees = Vec::new();
-    let mut path: Option<String> = None;
-    let mut head = String::new();
-    let mut branch: Option<String> = None;
-    let mut is_detached = false;
-    let mut is_bare = false;
-
-    let push_current = |worktrees: &mut Vec<WorktreeInfo>,
-                        path: &mut Option<String>,
-                        head: &mut String,
-                        branch: &mut Option<String>,
-                        is_detached: &mut bool,
-                        is_bare: &mut bool| {
-        if let Some(p) = path.take() {
-            let is_main = worktrees.is_empty();
-            worktrees.push(WorktreeInfo {
-                path: p,
-                head: std::mem::take(head),
-                branch: branch.take(),
-                is_main,
-                is_detached: *is_detached,
-                is_bare: *is_bare,
-            });
-            *is_detached = false;
-            *is_bare = false;
-        }
-    };
+    let mut current: Option<WorktreeInfo> = None;
 
     for line in output.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
-            push_current(
-                &mut worktrees,
-                &mut path,
-                &mut head,
-                &mut branch,
-                &mut is_detached,
-                &mut is_bare,
-            );
+            if let Some(wt) = current.take() {
+                worktrees.push(wt);
+            }
             continue;
         }
 
         if let Some(rest) = trimmed.strip_prefix("worktree ") {
-            path = Some(rest.to_string());
-        } else if let Some(rest) = trimmed.strip_prefix("HEAD ") {
-            head = rest.chars().take(8).collect();
-        } else if let Some(rest) = trimmed.strip_prefix("branch ") {
-            let short = rest.strip_prefix("refs/heads/").unwrap_or(rest);
-            branch = Some(short.to_string());
-        } else if trimmed == "detached" {
-            is_detached = true;
-        } else if trimmed == "bare" {
-            is_bare = true;
+            if let Some(wt) = current.take() {
+                worktrees.push(wt);
+            }
+            current = Some(WorktreeInfo {
+                path: rest.to_string(),
+                head: String::new(),
+                branch: None,
+                is_main: worktrees.is_empty(),
+                is_detached: false,
+            });
+        } else if let Some(wt) = current.as_mut() {
+            if let Some(rest) = trimmed.strip_prefix("HEAD ") {
+                wt.head = rest.chars().take(8).collect();
+            } else if let Some(rest) = trimmed.strip_prefix("branch ") {
+                wt.branch = Some(rest.strip_prefix("refs/heads/").unwrap_or(rest).to_string());
+            } else if trimmed == "detached" {
+                wt.is_detached = true;
+            }
         }
     }
 
-    push_current(
-        &mut worktrees,
-        &mut path,
-        &mut head,
-        &mut branch,
-        &mut is_detached,
-        &mut is_bare,
-    );
+    if let Some(wt) = current {
+        worktrees.push(wt);
+    }
 
     worktrees
 }
@@ -121,155 +110,159 @@ fn sanitize_branch_folder(branch: &str) -> String {
         .to_string()
 }
 
-#[tauri::command]
-pub fn git_inspect_repo(path: String) -> Result<RepoInfo, String> {
-    if !Path::new(&path).is_dir() {
-        return Ok(RepoInfo {
-            is_git_repo: false,
-            repo_root: None,
-            current_branch: None,
-            worktrees: Vec::new(),
-        });
+fn inspect_repo_sync(path: &str) -> RepoInfo {
+    if !Path::new(path).is_dir() {
+        return RepoInfo::default();
     }
 
-    let root = match run_git(&path, &["rev-parse", "--show-toplevel"]) {
-        Ok(out) => out.trim().to_string(),
-        Err(_) => {
-            return Ok(RepoInfo {
-                is_git_repo: false,
-                repo_root: None,
-                current_branch: None,
-                worktrees: Vec::new(),
-            });
-        }
+    let Ok(root_out) = run_git(path, &["rev-parse", "--show-toplevel"]) else {
+        return RepoInfo::default();
     };
-
-    let current_branch = run_git(&path, &["rev-parse", "--abbrev-ref", "HEAD"])
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
+    let root = root_out.trim().to_string();
 
     let wt_output = run_git(&root, &["worktree", "list", "--porcelain"]).unwrap_or_default();
     let worktrees = parse_porcelain_worktrees(&wt_output);
 
-    Ok(RepoInfo {
+    let current_branch = worktrees
+        .iter()
+        .find(|wt| wt.path == root || wt.is_main)
+        .and_then(|wt| wt.branch.clone())
+        .or_else(|| {
+            run_git(path, &["rev-parse", "--abbrev-ref", "HEAD"])
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        });
+
+    let worktrees_dir = Some(worktrees_base_dir(&root).to_string_lossy().to_string());
+
+    RepoInfo {
         is_git_repo: true,
-        repo_root: Some(root),
         current_branch,
+        worktrees_dir,
         worktrees,
+    }
+}
+
+#[tauri::command]
+pub async fn git_inspect_repo(path: String) -> Result<RepoInfo, String> {
+    tauri::async_runtime::spawn_blocking(move || inspect_repo_sync(&path))
+        .await
+        .map_err(|e| format!("Git inspect task failed: {e}"))
+}
+
+#[tauri::command]
+pub async fn git_list_branches(repo_path: String) -> Result<Vec<String>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let output = run_git(
+            &repo_path,
+            &["for-each-ref", "--format=%(refname:short)", "refs/heads"],
+        )?;
+        Ok(output
+            .lines()
+            .map(|l| l.trim().to_string())
+            .filter(|l| !l.is_empty())
+            .collect())
     })
+    .await
+    .map_err(|e| format!("Git list branches task failed: {e}"))?
 }
 
 #[tauri::command]
-pub fn git_list_branches(repo_path: String) -> Result<Vec<String>, String> {
-    let output = run_git(
-        &repo_path,
-        &["for-each-ref", "--format=%(refname:short)", "refs/heads"],
-    )?;
-    let branches = output
-        .lines()
-        .map(|l| l.trim().to_string())
-        .filter(|l| !l.is_empty())
-        .collect();
-    Ok(branches)
-}
-
-#[tauri::command]
-pub fn git_create_worktree(
+pub async fn git_create_worktree(
     repo_path: String,
     branch_name: String,
     base_ref: Option<String>,
-    custom_path: Option<String>,
-) -> Result<WorktreeInfo, String> {
-    let branch = branch_name.trim();
-    if branch.is_empty() {
-        return Err("Nome da branch não pode estar vazio.".to_string());
-    }
-
-    let repo_root = run_git(&repo_path, &["rev-parse", "--show-toplevel"])?
-        .trim()
-        .to_string();
-    let root_path = Path::new(&repo_root);
-
-    let target_path: PathBuf = match custom_path.filter(|p| !p.trim().is_empty()) {
-        Some(p) => PathBuf::from(p.trim()),
-        None => {
-            let repo_name = root_path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("repo");
-            let parent = root_path.parent().unwrap_or(root_path);
-            let worktrees_dir = parent.join(format!("{repo_name}.worktrees"));
-            let folder_name = sanitize_branch_folder(branch);
-            if folder_name.is_empty() {
-                return Err("Nome de branch inválido para criar pasta.".to_string());
-            }
-            worktrees_dir.join(folder_name)
+) -> Result<CreateWorktreeResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let branch = branch_name.trim();
+        if branch.is_empty() {
+            return Err("Nome da branch não pode estar vazio.".to_string());
         }
-    };
 
-    if target_path.exists() {
-        return Err(format!(
-            "O diretório '{}' já existe.",
-            target_path.display()
-        ));
-    }
+        let repo_root = run_git(&repo_path, &["rev-parse", "--show-toplevel"])?
+            .trim()
+            .to_string();
 
-    if let Some(parent) = target_path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("Não foi possível criar pasta de worktrees: {e}"))?;
-    }
+        let folder_name = sanitize_branch_folder(branch);
+        if folder_name.is_empty() {
+            return Err("Nome de branch inválido para criar pasta.".to_string());
+        }
 
-    let target_str = target_path.to_string_lossy().to_string();
-    let ref_check = format!("refs/heads/{branch}");
-    let branch_exists = run_git(&repo_root, &["show-ref", "--verify", "--quiet", &ref_check]).is_ok();
+        let target_path = worktrees_base_dir(&repo_root).join(folder_name);
+        if target_path.exists() {
+            return Err(format!("O diretório '{}' já existe.", target_path.display()));
+        }
 
-    if branch_exists {
-        run_git(&repo_root, &["worktree", "add", &target_str, branch])?;
-    } else if let Some(base) = base_ref.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        run_git(&repo_root, &["worktree", "add", "-b", branch, &target_str, base])?;
-    } else {
-        run_git(&repo_root, &["worktree", "add", "-b", branch, &target_str])?;
-    }
+        if let Some(parent) = target_path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("Não foi possível criar pasta de worktrees: {e}"))?;
+        }
 
-    let wt_output = run_git(&repo_root, &["worktree", "list", "--porcelain"])?;
-    let worktrees = parse_porcelain_worktrees(&wt_output);
+        let target_str = target_path.to_string_lossy().to_string();
+        let ref_check = format!("refs/heads/{branch}");
+        let branch_exists =
+            run_git(&repo_root, &["show-ref", "--verify", "--quiet", &ref_check]).is_ok();
 
-    let canonical_target = std::fs::canonicalize(&target_path)
-        .unwrap_or(target_path)
-        .to_string_lossy()
-        .to_string();
+        if branch_exists {
+            run_git(&repo_root, &["worktree", "add", &target_str, branch])?;
+        } else if let Some(base) = base_ref.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            run_git(&repo_root, &["worktree", "add", "-b", branch, &target_str, base])?;
+        } else {
+            run_git(&repo_root, &["worktree", "add", "-b", branch, &target_str])?;
+        }
 
-    worktrees
-        .into_iter()
-        .find(|w| w.path == canonical_target || w.path == target_str)
-        .ok_or_else(|| "Worktree criada, mas não encontrada na listagem do git.".to_string())
+        let wt_output = run_git(&repo_root, &["worktree", "list", "--porcelain"])?;
+        let worktrees = parse_porcelain_worktrees(&wt_output);
+
+        let canonical_target = std::fs::canonicalize(&target_path)
+            .unwrap_or(target_path)
+            .to_string_lossy()
+            .to_string();
+
+        let worktree = worktrees
+            .iter()
+            .find(|w| w.path == canonical_target || w.path == target_str)
+            .cloned()
+            .ok_or_else(|| "Worktree criada, mas não encontrada na listagem do git.".to_string())?;
+
+        Ok(CreateWorktreeResult {
+            worktree,
+            worktrees,
+        })
+    })
+    .await
+    .map_err(|e| format!("Git create worktree task failed: {e}"))?
 }
 
 #[tauri::command]
-pub fn git_remove_worktree(
+pub async fn git_remove_worktree(
     repo_path: String,
     worktree_path: String,
     force: bool,
     delete_branch: bool,
     branch_name: Option<String>,
 ) -> Result<(), String> {
-    let mut args = vec!["worktree", "remove"];
-    if force {
-        args.push("--force");
-    }
-    args.push(&worktree_path);
-
-    run_git(&repo_path, &args)?;
-
-    if delete_branch {
-        if let Some(branch) = branch_name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            let flag = if force { "-D" } else { "-d" };
-            let _ = run_git(&repo_path, &["branch", flag, branch]);
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut args = vec!["worktree", "remove"];
+        if force {
+            args.push("--force");
         }
-    }
+        args.push(&worktree_path);
 
-    Ok(())
+        run_git(&repo_path, &args)?;
+
+        if delete_branch {
+            if let Some(branch) = branch_name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                let flag = if force { "-D" } else { "-d" };
+                let _ = run_git(&repo_path, &["branch", flag, branch]);
+            }
+        }
+
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("Git remove worktree task failed: {e}"))?
 }
 
 #[cfg(test)]

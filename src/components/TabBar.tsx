@@ -1,5 +1,6 @@
-import { useState } from "react";
+import { memo, useState } from "react";
 import { GitBranch, Plus, Terminal, X } from "lucide-react";
+import { useAppStore } from "../store/useAppStore";
 import type { TerminalTab } from "../types";
 
 interface TabBarProps {
@@ -8,25 +9,20 @@ interface TabBarProps {
   branchName: string | null;
   tabs: TerminalTab[];
   activeTabId: string | null;
-  onSelectTab: (tabId: string) => void;
-  onCreateTab: () => void;
-  onCloseTab: (tabId: string) => void;
-  onRenameTab: (tabId: string, title: string) => void;
 }
 
-export function TabBar({
+export const TabBar = memo(function TabBar({
   workspaceName,
   workspacePath,
   branchName,
   tabs,
   activeTabId,
-  onSelectTab,
-  onCreateTab,
-  onCloseTab,
-  onRenameTab,
 }: TabBarProps) {
   const [editingTabId, setEditingTabId] = useState<string | null>(null);
   const [draftTitle, setDraftTitle] = useState("");
+
+  const { setActiveTab, createTab, closeTab, renameTab } =
+    useAppStore.getState();
 
   const startEditing = (tab: TerminalTab) => {
     setEditingTabId(tab.id);
@@ -35,7 +31,7 @@ export function TabBar({
 
   const commitEditing = () => {
     if (editingTabId && draftTitle.trim()) {
-      onRenameTab(editingTabId, draftTitle.trim());
+      renameTab(workspacePath, editingTabId, draftTitle.trim());
     }
     setEditingTabId(null);
     setDraftTitle("");
@@ -54,7 +50,7 @@ export function TabBar({
           return (
             <div
               key={tab.id}
-              onClick={() => onSelectTab(tab.id)}
+              onClick={() => setActiveTab(workspacePath, tab.id)}
               onDoubleClick={() => startEditing(tab)}
               className={`group flex h-8 max-w-[200px] shrink-0 cursor-pointer items-center gap-2 rounded-md border px-2.5 text-xs transition ${
                 isActive
@@ -82,7 +78,10 @@ export function TabBar({
                   className="w-24 rounded bg-zinc-900 px-1 py-0.5 text-xs text-zinc-100 outline-none ring-1 ring-sky-500/60"
                 />
               ) : (
-                <span className="truncate font-medium" title="Clique duplo para renomear">
+                <span
+                  className="truncate font-medium"
+                  title="Clique duplo para renomear"
+                >
                   {tab.title}
                 </span>
               )}
@@ -90,7 +89,7 @@ export function TabBar({
                 type="button"
                 onClick={(e) => {
                   e.stopPropagation();
-                  onCloseTab(tab.id);
+                  closeTab(workspacePath, tab.id);
                 }}
                 title="Fechar aba (⌘W)"
                 className={`ml-0.5 rounded p-0.5 text-zinc-500 transition hover:bg-zinc-700/70 hover:text-zinc-100 ${
@@ -105,7 +104,7 @@ export function TabBar({
 
         <button
           type="button"
-          onClick={onCreateTab}
+          onClick={() => createTab(workspacePath)}
           title="Nova aba de terminal (⌘T)"
           className="ml-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-zinc-400 transition hover:bg-zinc-800 hover:text-zinc-100"
         >
@@ -130,4 +129,4 @@ export function TabBar({
       </div>
     </header>
   );
-}
+});

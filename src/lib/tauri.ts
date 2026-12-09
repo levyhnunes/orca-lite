@@ -1,17 +1,15 @@
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 import { openUrl } from "@tauri-apps/plugin-opener";
-import type { PersistedState, PtyEvent, RepoInfo, WorktreeInfo } from "../types";
+import type {
+  CreateWorktreeResult,
+  PersistedState,
+  PtyEvent,
+  RepoInfo,
+} from "../types";
 
-export function decodeBase64ToBytes(base64: string): Uint8Array {
-  const binary = atob(base64);
-  const len = binary.length;
-  const bytes = new Uint8Array(len);
-  for (let i = 0; i < len; i++) {
-    bytes[i] = binary.charCodeAt(i);
-  }
-  return bytes;
-}
+const FRAME_DATA = 0;
+const FRAME_EXIT = 1;
 
 export async function pickFolder(): Promise<string | null> {
   const selected = await open({
@@ -19,10 +17,7 @@ export async function pickFolder(): Promise<string | null> {
     multiple: false,
     title: "Selecionar pasta do projeto",
   });
-  if (typeof selected === "string") {
-    return selected;
-  }
-  return null;
+  return typeof selected === "string" ? selected : null;
 }
 
 export async function openExternalUrl(url: string): Promise<void> {
@@ -33,65 +28,67 @@ export async function openExternalUrl(url: string): Promise<void> {
   }
 }
 
-export async function loadPersistedState(): Promise<PersistedState> {
+export function loadPersistedState(): Promise<PersistedState> {
   return invoke<PersistedState>("load_state");
 }
 
-export async function savePersistedState(state: PersistedState): Promise<void> {
+export function savePersistedState(state: PersistedState): Promise<void> {
   return invoke("save_state", { state });
 }
 
-export async function validateDirectory(path: string): Promise<boolean> {
-  return invoke<boolean>("validate_directory", { path });
+export function canonicalizeDirectory(path: string): Promise<string | null> {
+  return invoke<string | null>("canonicalize_directory", { path });
 }
 
-export async function gitInspectRepo(path: string): Promise<RepoInfo> {
+export function gitInspectRepo(path: string): Promise<RepoInfo> {
   return invoke<RepoInfo>("git_inspect_repo", { path });
 }
 
-export async function gitListBranches(repoPath: string): Promise<string[]> {
+export function gitListBranches(repoPath: string): Promise<string[]> {
   return invoke<string[]>("git_list_branches", { repoPath });
 }
 
-export async function gitCreateWorktree(params: {
+export function gitCreateWorktree(params: {
   repoPath: string;
   branchName: string;
-  baseRef?: string | null;
-  customPath?: string | null;
-}): Promise<WorktreeInfo> {
-  return invoke<WorktreeInfo>("git_create_worktree", {
-    repoPath: params.repoPath,
-    branchName: params.branchName,
-    baseRef: params.baseRef ?? null,
-    customPath: params.customPath ?? null,
-  });
+  baseRef?: string;
+}): Promise<CreateWorktreeResult> {
+  return invoke<CreateWorktreeResult>("git_create_worktree", params);
 }
 
-export async function gitRemoveWorktree(params: {
+export function gitRemoveWorktree(params: {
   repoPath: string;
   worktreePath: string;
   force: boolean;
   deleteBranch: boolean;
   branchName?: string | null;
 }): Promise<void> {
-  return invoke("git_remove_worktree", {
-    repoPath: params.repoPath,
-    worktreePath: params.worktreePath,
-    force: params.force,
-    deleteBranch: params.deleteBranch,
-    branchName: params.branchName ?? null,
-  });
+  return invoke("git_remove_worktree", params);
 }
 
-export async function ptySpawn(
+export function ptySpawn(
   id: string,
   cwd: string,
   cols: number,
   rows: number,
   onEvent: (event: PtyEvent) => void,
 ): Promise<void> {
-  const channel = new Channel<PtyEvent>();
-  channel.onmessage = onEvent;
+  const channel = new Channel<ArrayBuffer>();
+  channel.onmessage = (buffer) => {
+    const bytes = new Uint8Array(buffer);
+    if (bytes.length === 0) return;
+
+    if (bytes[0] === FRAME_DATA) {
+      onEvent({ kind: "data", data: bytes.subarray(1) });
+    } else if (bytes[0] === FRAME_EXIT) {
+      const exitCode =
+        bytes.length >= 5
+          ? new DataView(buffer, bytes.byteOffset + 1, 4).getUint32(0, true)
+          : null;
+      onEvent({ kind: "exit", exitCode });
+    }
+  };
+
   return invoke("pty_spawn", {
     id,
     cwd,
@@ -101,11 +98,11 @@ export async function ptySpawn(
   });
 }
 
-export async function ptyWrite(id: string, data: string): Promise<void> {
+export function ptyWrite(id: string, data: string): Promise<void> {
   return invoke("pty_write", { id, data });
 }
 
-export async function ptyResize(
+export function ptyResize(
   id: string,
   cols: number,
   rows: number,
@@ -113,6 +110,6 @@ export async function ptyResize(
   return invoke("pty_resize", { id, cols, rows });
 }
 
-export async function ptyKill(id: string): Promise<void> {
+export function ptyKill(id: string): Promise<void> {
   return invoke("pty_kill", { id });
 }

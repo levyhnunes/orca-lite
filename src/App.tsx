@@ -1,42 +1,38 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Plus, Terminal } from "lucide-react";
+import { useShallow } from "zustand/react/shallow";
 import { CreateWorktreeModal } from "./components/CreateWorktreeModal";
 import { EmptyState } from "./components/EmptyState";
 import { RemoveWorktreeModal } from "./components/RemoveWorktreeModal";
 import { Sidebar } from "./components/Sidebar";
 import { TabBar } from "./components/TabBar";
 import { TerminalPane } from "./components/TerminalPane";
+import { Toast } from "./components/Toast";
+import { baseName } from "./lib/paths";
+import { matchGlobalShortcut } from "./lib/shortcuts";
 import { pickFolder } from "./lib/tauri";
 import { useAppStore } from "./store/useAppStore";
-import type { Project, WorktreeInfo } from "./types";
+import type { Project, TerminalTab, WorktreeInfo } from "./types";
+
+const EMPTY_TABS: TerminalTab[] = [];
 
 export function App() {
-  const initialized = useAppStore((s) => s.initialized);
-  const projects = useAppStore((s) => s.projects);
-  const repoInfoByProjectId = useAppStore((s) => s.repoInfoByProjectId);
-  const expandedProjects = useAppStore((s) => s.expandedProjects);
-  const activeWorkspacePath = useAppStore((s) => s.activeWorkspacePath);
-  const tabsByWorkspace = useAppStore((s) => s.tabsByWorkspace);
-  const activeTabByWorkspace = useAppStore((s) => s.activeTabByWorkspace);
-  const toast = useAppStore((s) => s.toast);
-
-  const hydrate = useAppStore((s) => s.hydrate);
-  const addProject = useAppStore((s) => s.addProject);
-  const removeProject = useAppStore((s) => s.removeProject);
-  const toggleProjectExpanded = useAppStore((s) => s.toggleProjectExpanded);
-  const refreshProjectGit = useAppStore((s) => s.refreshProjectGit);
-  const createWorktree = useAppStore((s) => s.createWorktree);
-  const removeWorktree = useAppStore((s) => s.removeWorktree);
-  const selectWorkspace = useAppStore((s) => s.selectWorkspace);
-  const createTab = useAppStore((s) => s.createTab);
-  const closeTab = useAppStore((s) => s.closeTab);
-  const renameTab = useAppStore((s) => s.renameTab);
-  const restartTab = useAppStore((s) => s.restartTab);
-  const markTabExited = useAppStore((s) => s.markTabExited);
-  const setActiveTab = useAppStore((s) => s.setActiveTab);
-  const cycleActiveWorkspaceTab = useAppStore((s) => s.cycleActiveWorkspaceTab);
-  const selectActiveWorkspaceTabByIndex = useAppStore(
-    (s) => s.selectActiveWorkspaceTabByIndex,
+  const {
+    initialized,
+    projects,
+    repoInfoByProjectId,
+    activeWorkspacePath,
+    tabsByWorkspace,
+    activeTabByWorkspace,
+  } = useAppStore(
+    useShallow((s) => ({
+      initialized: s.initialized,
+      projects: s.projects,
+      repoInfoByProjectId: s.repoInfoByProjectId,
+      activeWorkspacePath: s.activeWorkspacePath,
+      tabsByWorkspace: s.tabsByWorkspace,
+      activeTabByWorkspace: s.activeTabByWorkspace,
+    })),
   );
 
   const [createWtProject, setCreateWtProject] = useState<Project | null>(null);
@@ -45,75 +41,106 @@ export function App() {
     worktree: WorktreeInfo;
   } | null>(null);
 
+  const modalOpenRef = useRef(false);
+  modalOpenRef.current = createWtProject !== null || removeWtTarget !== null;
+
   useEffect(() => {
-    hydrate();
-  }, [hydrate]);
+    useAppStore.getState().hydrate();
+  }, []);
 
   const handleAddProject = useCallback(async () => {
     const folder = await pickFolder();
     if (folder) {
-      await addProject(folder);
+      await useAppStore.getState().addProject(folder);
     }
-  }, [addProject]);
+  }, []);
 
-  // Global keyboard shortcuts (macOS Cmd / Ctrl).
+  const handleOpenCreateWorktree = useCallback((project: Project) => {
+    setCreateWtProject(project);
+  }, []);
+
+  const handleOpenRemoveWorktree = useCallback(
+    (project: Project, worktree: WorktreeInfo) => {
+      setRemoveWtTarget({ project, worktree });
+    },
+    [],
+  );
+
+  const handleCloseCreateModal = useCallback(() => {
+    setCreateWtProject(null);
+  }, []);
+
+  const handleCloseRemoveModal = useCallback(() => {
+    setRemoveWtTarget(null);
+  }, []);
+
+  // Single capture-phase shortcut listener intercepts global Cmd shortcuts
+  // before xterm receives them, without coupling to xterm internals.
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (!e.metaKey) return;
-      // Ignore shortcuts while typing in inputs/modals.
+      if (modalOpenRef.current) return;
+
+      const shortcut = matchGlobalShortcut(e);
+      if (!shortcut) return;
+
       const target = e.target as HTMLElement | null;
-      const inInput =
-        target &&
+      const inFormControl =
+        target !== null &&
         (target.tagName === "INPUT" ||
           target.tagName === "TEXTAREA" ||
           target.tagName === "SELECT") &&
-        !target.classList.contains("xterm-helper-textarea");
-      if (inInput) return;
+        !target.closest(".xterm");
+      if (inFormControl) return;
 
-      const key = e.key.toLowerCase();
+      const store = useAppStore.getState();
 
-      if (key === "o") {
+      if (shortcut.type === "addProject") {
         e.preventDefault();
+        e.stopPropagation();
         handleAddProject();
         return;
       }
 
-      if (!activeWorkspacePath) return;
+      const wsPath = store.activeWorkspacePath;
+      if (!wsPath) return;
 
-      if (key === "t") {
-        e.preventDefault();
-        createTab(activeWorkspacePath);
-      } else if (key === "w") {
-        const activeTabId = activeTabByWorkspace[activeWorkspacePath];
-        if (activeTabId) {
+      switch (shortcut.type) {
+        case "newTab":
           e.preventDefault();
-          closeTab(activeWorkspacePath, activeTabId);
+          e.stopPropagation();
+          store.createTab(wsPath);
+          break;
+        case "closeTab": {
+          const activeTabId = store.activeTabByWorkspace[wsPath];
+          if (activeTabId) {
+            e.preventDefault();
+            e.stopPropagation();
+            store.closeTab(wsPath, activeTabId);
+          }
+          break;
         }
-      } else if (e.shiftKey && key === "[") {
-        e.preventDefault();
-        cycleActiveWorkspaceTab(-1);
-      } else if (e.shiftKey && key === "]") {
-        e.preventDefault();
-        cycleActiveWorkspaceTab(1);
-      } else if (key >= "1" && key <= "9") {
-        e.preventDefault();
-        selectActiveWorkspaceTabByIndex(Number(key) - 1);
+        case "prevTab":
+          e.preventDefault();
+          e.stopPropagation();
+          store.cycleActiveWorkspaceTab(-1);
+          break;
+        case "nextTab":
+          e.preventDefault();
+          e.stopPropagation();
+          store.cycleActiveWorkspaceTab(1);
+          break;
+        case "selectTab":
+          e.preventDefault();
+          e.stopPropagation();
+          store.selectActiveWorkspaceTabByIndex(shortcut.index);
+          break;
       }
     };
 
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [
-    activeWorkspacePath,
-    activeTabByWorkspace,
-    closeTab,
-    createTab,
-    cycleActiveWorkspaceTab,
-    handleAddProject,
-    selectActiveWorkspaceTabByIndex,
-  ]);
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, [handleAddProject]);
 
-  // Resolve metadata (name + branch) for the currently selected workspace.
   const activeWorkspaceMeta = useMemo(() => {
     if (!activeWorkspacePath) return null;
 
@@ -134,21 +161,19 @@ export function App() {
       }
     }
 
-    const parts = activeWorkspacePath.split(/[\\/]/);
     return {
-      name: parts[parts.length - 1] || activeWorkspacePath,
+      name: baseName(activeWorkspacePath),
       branch: null,
     };
   }, [activeWorkspacePath, projects, repoInfoByProjectId]);
 
   const activeWorkspaceTabs = activeWorkspacePath
-    ? (tabsByWorkspace[activeWorkspacePath] ?? [])
-    : [];
+    ? (tabsByWorkspace[activeWorkspacePath] ?? EMPTY_TABS)
+    : EMPTY_TABS;
   const activeTabId = activeWorkspacePath
     ? (activeTabByWorkspace[activeWorkspacePath] ?? null)
     : null;
 
-  // Flatten all open tabs across all workspaces so background shells stay alive.
   const allTabs = useMemo(
     () => Object.values(tabsByWorkspace).flat(),
     [tabsByWorkspace],
@@ -165,20 +190,9 @@ export function App() {
   return (
     <div className="flex h-full w-full overflow-hidden bg-[#0d1015] text-zinc-100">
       <Sidebar
-        projects={projects}
-        repoInfoByProjectId={repoInfoByProjectId}
-        expandedProjects={expandedProjects}
-        activeWorkspacePath={activeWorkspacePath}
-        tabsByWorkspace={tabsByWorkspace}
         onAddProject={handleAddProject}
-        onRemoveProject={(project) => removeProject(project.id)}
-        onToggleExpand={toggleProjectExpanded}
-        onRefreshGit={refreshProjectGit}
-        onSelectWorkspace={selectWorkspace}
-        onOpenCreateWorktree={(project) => setCreateWtProject(project)}
-        onOpenRemoveWorktree={(project, worktree) =>
-          setRemoveWtTarget({ project, worktree })
-        }
+        onOpenCreateWorktree={handleOpenCreateWorktree}
+        onOpenRemoveWorktree={handleOpenRemoveWorktree}
       />
 
       <main className="relative flex min-w-0 flex-1 flex-col bg-[#0d1015]">
@@ -192,12 +206,6 @@ export function App() {
               branchName={activeWorkspaceMeta?.branch ?? null}
               tabs={activeWorkspaceTabs}
               activeTabId={activeTabId}
-              onSelectTab={(tabId) => setActiveTab(activeWorkspacePath, tabId)}
-              onCreateTab={() => createTab(activeWorkspacePath)}
-              onCloseTab={(tabId) => closeTab(activeWorkspacePath, tabId)}
-              onRenameTab={(tabId, title) =>
-                renameTab(activeWorkspacePath, tabId, title)
-              }
             />
 
             <div className="relative min-h-0 flex-1">
@@ -207,7 +215,9 @@ export function App() {
                   <p>Nenhuma aba de terminal aberta neste workspace.</p>
                   <button
                     type="button"
-                    onClick={() => createTab(activeWorkspacePath)}
+                    onClick={() =>
+                      useAppStore.getState().createTab(activeWorkspacePath)
+                    }
                     className="inline-flex items-center gap-1.5 rounded-lg bg-sky-500/15 px-3 py-1.5 font-medium text-sky-300 transition hover:bg-sky-500/25"
                   >
                     <Plus className="h-3.5 w-3.5" />
@@ -216,39 +226,34 @@ export function App() {
                 </div>
               )}
 
-              {allTabs.map((tab) => {
-                const isActive =
-                  tab.workspacePath === activeWorkspacePath &&
-                  tab.id === activeTabId;
-                return (
-                  <TerminalPane
-                    key={tab.id}
-                    tab={tab}
-                    isActive={isActive}
-                    onExit={(code) =>
-                      markTabExited(tab.workspacePath, tab.id, code)
-                    }
-                    onRestart={() => restartTab(tab.workspacePath, tab.id)}
-                  />
-                );
-              })}
+              {allTabs.map((tab) => (
+                <TerminalPane
+                  key={tab.id}
+                  tab={tab}
+                  isActive={
+                    tab.workspacePath === activeWorkspacePath &&
+                    tab.id === activeTabId
+                  }
+                />
+              ))}
             </div>
           </>
         )}
 
-        {toast && (
-          <div className="pointer-events-none absolute bottom-4 right-4 z-40 rounded-lg border border-zinc-700/80 bg-[#151a24]/95 px-3.5 py-2 text-xs text-zinc-200 shadow-xl">
-            {toast}
-          </div>
-        )}
+        <Toast />
       </main>
 
       {createWtProject && (
         <CreateWorktreeModal
           project={createWtProject}
-          onClose={() => setCreateWtProject(null)}
+          worktreesDir={
+            repoInfoByProjectId[createWtProject.id]?.worktreesDir ?? null
+          }
+          onClose={handleCloseCreateModal}
           onCreate={async (branchName, baseRef) => {
-            await createWorktree(createWtProject.id, branchName, baseRef);
+            await useAppStore
+              .getState()
+              .createWorktree(createWtProject.id, branchName, baseRef);
           }}
         />
       )}
@@ -257,9 +262,9 @@ export function App() {
         <RemoveWorktreeModal
           project={removeWtTarget.project}
           worktree={removeWtTarget.worktree}
-          onClose={() => setRemoveWtTarget(null)}
+          onClose={handleCloseRemoveModal}
           onConfirm={async (force, deleteBranch) => {
-            await removeWorktree({
+            await useAppStore.getState().removeWorktree({
               projectId: removeWtTarget.project.id,
               worktreePath: removeWtTarget.worktree.path,
               force,

@@ -1,24 +1,22 @@
-import { useEffect, useRef } from "react";
+import { memo, useCallback, useEffect, useRef } from "react";
 import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import { WebLinksAddon } from "@xterm/addon-web-links";
 import { WebglAddon } from "@xterm/addon-webgl";
 import { RotateCw } from "lucide-react";
 import {
-  decodeBase64ToBytes,
   openExternalUrl,
   ptyKill,
   ptyResize,
   ptySpawn,
   ptyWrite,
 } from "../lib/tauri";
+import { consumePreKilledTab, useAppStore } from "../store/useAppStore";
 import type { TerminalTab } from "../types";
 
 interface TerminalPaneProps {
   tab: TerminalTab;
   isActive: boolean;
-  onExit: (exitCode: number | null) => void;
-  onRestart: () => void;
 }
 
 const TERMINAL_THEME = {
@@ -46,46 +44,62 @@ const TERMINAL_THEME = {
   brightWhite: "#f8fafc",
 };
 
-export function TerminalPane({
+export const TerminalPane = memo(function TerminalPane({
   tab,
   isActive,
-  onExit,
-  onRestart,
 }: TerminalPaneProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const termRef = useRef<Terminal | null>(null);
   const fitAddonRef = useRef<FitAddon | null>(null);
+  const webglAddonRef = useRef<WebglAddon | null>(null);
+  const resizeRafRef = useRef<number>(0);
   const lastSizeRef = useRef<{ cols: number; rows: number }>({
     cols: 0,
     rows: 0,
   });
-  const onExitRef = useRef(onExit);
-  onExitRef.current = onExit;
+  const isActiveRef = useRef(isActive);
+  isActiveRef.current = isActive;
 
-  const syncSize = () => {
-    const container = containerRef.current;
-    const term = termRef.current;
-    const fitAddon = fitAddonRef.current;
-    if (!container || !term || !fitAddon) return;
-    if (container.offsetWidth === 0 || container.offsetHeight === 0) return;
+  const syncSize = useCallback(
+    (focusAfter = false) => {
+      const container = containerRef.current;
+      const term = termRef.current;
+      const fitAddon = fitAddonRef.current;
+      if (!container || !term || !fitAddon) return;
+      if (container.offsetWidth === 0 || container.offsetHeight === 0) return;
 
-    try {
-      fitAddon.fit();
-    } catch {
-      return;
-    }
+      try {
+        fitAddon.fit();
+      } catch {
+        return;
+      }
 
-    const cols = term.cols;
-    const rows = term.rows;
-    if (
-      cols > 1 &&
-      rows > 1 &&
-      (lastSizeRef.current.cols !== cols || lastSizeRef.current.rows !== rows)
-    ) {
-      lastSizeRef.current = { cols, rows };
-      ptyResize(tab.id, cols, rows).catch(() => {});
-    }
-  };
+      const { cols, rows } = term;
+      if (
+        cols > 1 &&
+        rows > 1 &&
+        (lastSizeRef.current.cols !== cols || lastSizeRef.current.rows !== rows)
+      ) {
+        lastSizeRef.current = { cols, rows };
+        ptyResize(tab.id, cols, rows).catch(() => {});
+      }
+
+      if (focusAfter) {
+        term.focus();
+      }
+    },
+    [tab.id],
+  );
+
+  const scheduleSyncSize = useCallback(
+    (focusAfter = false) => {
+      window.cancelAnimationFrame(resizeRafRef.current);
+      resizeRafRef.current = window.requestAnimationFrame(() => {
+        syncSize(focusAfter);
+      });
+    },
+    [syncSize],
+  );
 
   useEffect(() => {
     const container = containerRef.current;
@@ -113,40 +127,22 @@ export function TerminalPane({
     term.loadAddon(webLinksAddon);
     term.open(container);
 
-    // Try WebGL acceleration, gracefully falling back to DOM renderer on context limits.
-    try {
-      const webglAddon = new WebglAddon();
-      webglAddon.onContextLoss(() => {
-        webglAddon.dispose();
-      });
-      term.loadAddon(webglAddon);
-    } catch {
-      // Default renderer works fine as fallback.
-    }
-
-    // Allow global app shortcuts to bubble while preserving terminal control keys.
+    // Handle terminal-local keys; global app shortcuts are intercepted in capture phase by App.
     term.attachCustomKeyEventHandler((event) => {
       if (event.type !== "keydown") return true;
+      const key = event.key.toLowerCase();
 
-      const isMod = event.metaKey || (event.ctrlKey && event.shiftKey);
-      if (event.metaKey) {
-        const key = event.key.toLowerCase();
+      if (event.metaKey && !event.ctrlKey && !event.altKey && !event.shiftKey) {
         if (key === "k") {
           term.clear();
           return false;
         }
-        if (
-          key === "t" ||
-          key === "w" ||
-          key === "o" ||
-          (event.shiftKey && (key === "[" || key === "]")) ||
-          (key >= "1" && key <= "9")
-        ) {
+        if (key === "v") {
           return false;
         }
       }
 
-      if (isMod && event.key.toLowerCase() === "v") {
+      if (event.ctrlKey && event.shiftKey && key === "v") {
         return false;
       }
 
@@ -162,16 +158,15 @@ export function TerminalPane({
     });
 
     let disposed = false;
-    let rafId = 0;
 
-    // Fit once mounted, then spawn the Rust PTY session.
-    rafId = window.requestAnimationFrame(() => {
+    const spawnFrame = window.requestAnimationFrame(() => {
       if (disposed) return;
       try {
         fitAddon.fit();
       } catch {
         // Fallback dimensions if hidden at mount.
       }
+
       const initialCols = Math.max(term.cols || 80, 20);
       const initialRows = Math.max(term.rows || 24, 5);
       lastSizeRef.current = { cols: initialCols, rows: initialRows };
@@ -179,62 +174,99 @@ export function TerminalPane({
       ptySpawn(tab.id, tab.workspacePath, initialCols, initialRows, (event) => {
         if (disposed) return;
         if (event.kind === "data") {
-          const bytes = decodeBase64ToBytes(event.data);
-          term.write(bytes);
+          term.write(event.data);
         } else if (event.kind === "exit") {
           term.write(
             `\r\n\x1b[90m[Processo encerrado${
               event.exitCode !== null ? ` com código ${event.exitCode}` : ""
             }]\x1b[0m\r\n`,
           );
-          onExitRef.current(event.exitCode);
+          useAppStore
+            .getState()
+            .markTabExited(tab.workspacePath, tab.id, event.exitCode);
         }
       }).catch((err) => {
         if (!disposed) {
-          term.write(`\r\n\x1b[31mErro ao iniciar PTY: ${String(err)}\x1b[0m\r\n`);
-          onExitRef.current(1);
+          term.write(
+            `\r\n\x1b[31mErro ao iniciar PTY: ${String(err)}\x1b[0m\r\n`,
+          );
+          useAppStore.getState().markTabExited(tab.workspacePath, tab.id, 1);
         }
       });
 
-      if (isActive) {
+      if (isActiveRef.current) {
         term.focus();
       }
     });
 
     const resizeObserver = new ResizeObserver(() => {
-      if (disposed) return;
-      window.cancelAnimationFrame(rafId);
-      rafId = window.requestAnimationFrame(() => {
-        if (!disposed) {
-          syncSize();
-        }
-      });
+      if (!disposed) {
+        scheduleSyncSize(false);
+      }
     });
     resizeObserver.observe(container);
 
     return () => {
       disposed = true;
-      window.cancelAnimationFrame(rafId);
+      window.cancelAnimationFrame(spawnFrame);
+      window.cancelAnimationFrame(resizeRafRef.current);
       resizeObserver.disconnect();
       dataDisposable.dispose();
+      try {
+        webglAddonRef.current?.dispose();
+      } catch {
+        // Ignore if WebGL context was already lost.
+      }
+      webglAddonRef.current = null;
       term.dispose();
       termRef.current = null;
       fitAddonRef.current = null;
-      ptyKill(tab.id).catch(() => {});
-    };
-    // Re-run only when tab identity or restartNonce changes.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [tab.id, tab.workspacePath, tab.restartNonce]);
 
+      if (!consumePreKilledTab(tab.id)) {
+        ptyKill(tab.id).catch(() => {});
+      }
+    };
+  }, [tab.id, tab.workspacePath, tab.restartNonce, scheduleSyncSize]);
+
+  // Keep at most one active WebGL context app-wide; coalesce resize + focus on activation.
   useEffect(() => {
-    if (!isActive) return;
-    const frame = window.requestAnimationFrame(() => {
-      syncSize();
-      termRef.current?.focus();
-    });
-    return () => window.cancelAnimationFrame(frame);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isActive]);
+    const term = termRef.current;
+    if (!term) return;
+
+    if (!isActive) {
+      if (webglAddonRef.current) {
+        try {
+          webglAddonRef.current.dispose();
+        } catch {
+          // Ignore if already disposed on context loss.
+        }
+        webglAddonRef.current = null;
+      }
+      return;
+    }
+
+    if (!webglAddonRef.current) {
+      try {
+        const webgl = new WebglAddon();
+        webgl.onContextLoss(() => {
+          webgl.dispose();
+          if (webglAddonRef.current === webgl) {
+            webglAddonRef.current = null;
+          }
+        });
+        term.loadAddon(webgl);
+        webglAddonRef.current = webgl;
+      } catch {
+        // Default renderer works cleanly as fallback.
+      }
+    }
+
+    scheduleSyncSize(true);
+  }, [isActive, tab.restartNonce, scheduleSyncSize]);
+
+  const handleRestart = () => {
+    useAppStore.getState().restartTab(tab.workspacePath, tab.id);
+  };
 
   return (
     <div
@@ -251,7 +283,7 @@ export function TerminalPane({
           </span>
           <button
             type="button"
-            onClick={onRestart}
+            onClick={handleRestart}
             className="inline-flex items-center gap-1.5 rounded-md bg-sky-500/15 px-2.5 py-1 font-medium text-sky-300 transition hover:bg-sky-500/25"
           >
             <RotateCw className="h-3.5 w-3.5" />
@@ -261,4 +293,4 @@ export function TerminalPane({
       )}
     </div>
   );
-}
+});

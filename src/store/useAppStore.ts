@@ -1,12 +1,13 @@
 import { create } from "zustand";
+import { baseName } from "../lib/paths";
 import {
+  canonicalizeDirectory,
   gitCreateWorktree,
   gitInspectRepo,
   gitRemoveWorktree,
   loadPersistedState,
   ptyKill,
   savePersistedState,
-  validateDirectory,
 } from "../lib/tauri";
 import type { Project, RepoInfo, TerminalTab, WorktreeInfo } from "../types";
 
@@ -14,19 +15,18 @@ interface AppStore {
   initialized: boolean;
   projects: Project[];
   repoInfoByProjectId: Record<string, RepoInfo>;
-  expandedProjects: Record<string, boolean>;
+  collapsedProjects: Record<string, boolean>;
   activeWorkspacePath: string | null;
   tabsByWorkspace: Record<string, TerminalTab[]>;
   activeTabByWorkspace: Record<string, string>;
   toast: string | null;
 
   hydrate: () => Promise<void>;
-  clearToast: () => void;
   showToast: (message: string) => void;
 
   addProject: (folderPath: string) => Promise<void>;
   removeProject: (projectId: string) => Promise<void>;
-  toggleProjectExpanded: (projectId: string) => void;
+  toggleProjectCollapsed: (projectId: string) => void;
   refreshProjectGit: (projectId: string) => Promise<void>;
 
   createWorktree: (
@@ -43,8 +43,8 @@ interface AppStore {
   }) => Promise<void>;
 
   selectWorkspace: (workspacePath: string) => void;
-  createTab: (workspacePath: string, title?: string) => TerminalTab;
-  closeTab: (workspacePath: string, tabId: string) => Promise<void>;
+  createTab: (workspacePath: string) => void;
+  closeTab: (workspacePath: string, tabId: string) => void;
   renameTab: (workspacePath: string, tabId: string, title: string) => void;
   restartTab: (workspacePath: string, tabId: string) => void;
   markTabExited: (
@@ -57,38 +57,106 @@ interface AppStore {
   selectActiveWorkspaceTabByIndex: (index: number) => void;
 }
 
-function makeId(prefix: string): string {
-  if (typeof crypto !== "undefined" && "randomUUID" in crypto) {
-    return `${prefix}_${crypto.randomUUID()}`;
+const preKilledTabIds = new Set<string>();
+
+export function consumePreKilledTab(tabId: string): boolean {
+  return preKilledTabIds.delete(tabId);
+}
+
+function makeTab(workspacePath: string, existingCount: number): TerminalTab {
+  return {
+    id: `term_${crypto.randomUUID()}`,
+    workspacePath,
+    title: `Terminal ${existingCount + 1}`,
+    status: "running",
+    exitCode: null,
+    restartNonce: 0,
+  };
+}
+
+function updateWorkspaceTab(
+  tabsByWorkspace: Record<string, TerminalTab[]>,
+  workspacePath: string,
+  tabId: string,
+  updater: (tab: TerminalTab) => TerminalTab,
+): Record<string, TerminalTab[]> {
+  const tabs = tabsByWorkspace[workspacePath];
+  if (!tabs) return tabsByWorkspace;
+  return {
+    ...tabsByWorkspace,
+    [workspacePath]: tabs.map((tab) => (tab.id === tabId ? updater(tab) : tab)),
+  };
+}
+
+function omitKeys<T>(
+  record: Record<string, T>,
+  keys: Iterable<string>,
+): Record<string, T> {
+  const next = { ...record };
+  for (const key of keys) {
+    delete next[key];
   }
-  return `${prefix}_${Date.now()}_${Math.random().toString(36).slice(2, 9)}`;
+  return next;
 }
 
-function baseName(folderPath: string): string {
-  const cleaned = folderPath.replace(/[\\/]+$/, "");
-  const parts = cleaned.split(/[\\/]/);
-  return parts[parts.length - 1] || folderPath;
+function activateWorkspacePatch(
+  state: Pick<AppStore, "tabsByWorkspace" | "activeTabByWorkspace">,
+  workspacePath: string,
+): Pick<
+  AppStore,
+  "activeWorkspacePath" | "tabsByWorkspace" | "activeTabByWorkspace"
+> {
+  const existingTabs = state.tabsByWorkspace[workspacePath] ?? [];
+  if (existingTabs.length === 0) {
+    const tab = makeTab(workspacePath, 0);
+    return {
+      activeWorkspacePath: workspacePath,
+      tabsByWorkspace: { ...state.tabsByWorkspace, [workspacePath]: [tab] },
+      activeTabByWorkspace: {
+        ...state.activeTabByWorkspace,
+        [workspacePath]: tab.id,
+      },
+    };
+  }
+
+  return {
+    activeWorkspacePath: workspacePath,
+    tabsByWorkspace: state.tabsByWorkspace,
+    activeTabByWorkspace: state.activeTabByWorkspace[workspacePath]
+      ? state.activeTabByWorkspace
+      : {
+          ...state.activeTabByWorkspace,
+          [workspacePath]: existingTabs[0].id,
+        },
+  };
 }
 
-function persist(projects: Project[], lastWorkspacePath: string | null) {
-  savePersistedState({ projects, lastWorkspacePath }).catch((err) => {
-    console.error("Failed to save state:", err);
-  });
+async function killTabsForWorkspaces(
+  tabsByWorkspace: Record<string, TerminalTab[]>,
+  workspacePaths: Iterable<string>,
+): Promise<void> {
+  const kills: Promise<void>[] = [];
+  for (const wsPath of workspacePaths) {
+    for (const tab of tabsByWorkspace[wsPath] ?? []) {
+      preKilledTabIds.add(tab.id);
+      kills.push(ptyKill(tab.id).catch(() => {}));
+    }
+  }
+  await Promise.all(kills);
 }
 
 let toastTimer: number | null = null;
+let persistQueue: Promise<void> = Promise.resolve();
 
 export const useAppStore = create<AppStore>((set, get) => ({
   initialized: false,
   projects: [],
   repoInfoByProjectId: {},
-  expandedProjects: {},
+  collapsedProjects: {},
   activeWorkspacePath: null,
   tabsByWorkspace: {},
   activeTabByWorkspace: {},
   toast: null,
-
-  clearToast: () => set({ toast: null }),
 
   showToast: (message: string) => {
     if (toastTimer) {
@@ -104,48 +172,57 @@ export const useAppStore = create<AppStore>((set, get) => ({
   hydrate: async () => {
     try {
       const saved = await loadPersistedState();
-      const expanded: Record<string, boolean> = {};
-      for (const project of saved.projects) {
-        expanded[project.id] = true;
-      }
 
-      set({
-        projects: saved.projects,
-        expandedProjects: expanded,
+      // Canonicalize persisted paths and resolve initial workspace immediately
+      // without blocking first terminal on git inspections.
+      const [canonicalProjects, canonicalLast] = await Promise.all([
+        Promise.all(
+          saved.projects.map(async (project) => {
+            const canon = await canonicalizeDirectory(project.path);
+            return canon ? { ...project, path: canon } : project;
+          }),
+        ),
+        saved.lastWorkspacePath
+          ? canonicalizeDirectory(saved.lastWorkspacePath)
+          : Promise.resolve(null),
+      ]);
+
+      const targetWorkspace = canonicalLast ?? canonicalProjects[0]?.path ?? null;
+
+      set((state) => ({
+        projects: canonicalProjects,
         initialized: true,
-      });
+        ...(targetWorkspace
+          ? activateWorkspacePatch(state, targetWorkspace)
+          : { activeWorkspacePath: null }),
+      }));
 
-      // Inspect git info for all saved projects in parallel.
-      await Promise.all(
-        saved.projects.map(async (project) => {
-          try {
-            const info = await gitInspectRepo(project.path);
-            set((state) => ({
-              repoInfoByProjectId: {
-                ...state.repoInfoByProjectId,
-                [project.id]: info,
-              },
-            }));
-          } catch (err) {
-            console.error(`Failed to inspect repo ${project.path}:`, err);
-          }
-        }),
-      );
+      // Inspect git repos in parallel in the background, committing once.
+      if (canonicalProjects.length > 0) {
+        const entries = await Promise.all(
+          canonicalProjects.map(async (project) => {
+            try {
+              const info = await gitInspectRepo(project.path);
+              return [project.id, info] as const;
+            } catch (err) {
+              console.error(`Failed to inspect repo ${project.path}:`, err);
+              return null;
+            }
+          }),
+        );
 
-      // Restore last active workspace if valid, or fall back to first project.
-      let targetWorkspace = saved.lastWorkspacePath;
-      if (targetWorkspace) {
-        const valid = await validateDirectory(targetWorkspace).catch(() => false);
-        if (!valid) {
-          targetWorkspace = null;
+        const nextRepoInfo: Record<string, RepoInfo> = {};
+        for (const entry of entries) {
+          if (entry) nextRepoInfo[entry[0]] = entry[1];
         }
-      }
-      if (!targetWorkspace && saved.projects.length > 0) {
-        targetWorkspace = saved.projects[0].path;
-      }
-
-      if (targetWorkspace) {
-        get().selectWorkspace(targetWorkspace);
+        if (Object.keys(nextRepoInfo).length > 0) {
+          set((state) => ({
+            repoInfoByProjectId: {
+              ...state.repoInfoByProjectId,
+              ...nextRepoInfo,
+            },
+          }));
+        }
       }
     } catch (err) {
       console.error("Failed to hydrate state:", err);
@@ -154,8 +231,11 @@ export const useAppStore = create<AppStore>((set, get) => ({
   },
 
   addProject: async (folderPath: string) => {
-    const normalized = folderPath.replace(/[\\/]+$/, "");
-    const existing = get().projects.find((p) => p.path === normalized);
+    const canonical =
+      (await canonicalizeDirectory(folderPath)) ??
+      folderPath.replace(/[\\/]+$/, "");
+
+    const existing = get().projects.find((p) => p.path === canonical);
     if (existing) {
       get().selectWorkspace(existing.path);
       get().showToast(`Projeto "${existing.name}" já está na lista.`);
@@ -163,20 +243,16 @@ export const useAppStore = create<AppStore>((set, get) => ({
     }
 
     const project: Project = {
-      id: makeId("proj"),
-      name: baseName(normalized),
-      path: normalized,
-      addedAt: Date.now(),
+      id: `proj_${crypto.randomUUID()}`,
+      name: baseName(canonical),
+      path: canonical,
     };
 
-    const nextProjects = [...get().projects, project];
     set((state) => ({
-      projects: nextProjects,
-      expandedProjects: { ...state.expandedProjects, [project.id]: true },
+      projects: [...state.projects, project],
+      ...activateWorkspacePatch(state, project.path),
     }));
 
-    persist(nextProjects, project.path);
-    get().selectWorkspace(project.path);
     await get().refreshProjectGit(project.id);
   },
 
@@ -187,58 +263,56 @@ export const useAppStore = create<AppStore>((set, get) => ({
 
     const repoInfo = state.repoInfoByProjectId[projectId];
     const workspacePaths = new Set<string>([project.path]);
-    if (repoInfo?.worktrees) {
-      for (const wt of repoInfo.worktrees) {
-        workspacePaths.add(wt.path);
+    for (const wt of repoInfo?.worktrees ?? []) {
+      workspacePaths.add(wt.path);
+    }
+
+    await killTabsForWorkspaces(state.tabsByWorkspace, workspacePaths);
+
+    set((current) => {
+      const nextProjects = current.projects.filter((p) => p.id !== projectId);
+      const nextTabsByWorkspace = omitKeys(
+        current.tabsByWorkspace,
+        workspacePaths,
+      );
+      const nextActiveTabByWorkspace = omitKeys(
+        current.activeTabByWorkspace,
+        workspacePaths,
+      );
+      const nextRepoInfo = omitKeys(current.repoInfoByProjectId, [projectId]);
+      const nextCollapsed = omitKeys(current.collapsedProjects, [projectId]);
+
+      const shouldFallback =
+        current.activeWorkspacePath !== null &&
+        workspacePaths.has(current.activeWorkspacePath);
+      const nextActive = shouldFallback
+        ? (nextProjects[0]?.path ?? null)
+        : current.activeWorkspacePath;
+
+      const base = {
+        projects: nextProjects,
+        repoInfoByProjectId: nextRepoInfo,
+        collapsedProjects: nextCollapsed,
+        tabsByWorkspace: nextTabsByWorkspace,
+        activeTabByWorkspace: nextActiveTabByWorkspace,
+      };
+
+      if (shouldFallback && nextActive) {
+        return {
+          ...base,
+          ...activateWorkspacePatch(base, nextActive),
+        };
       }
-    }
 
-    // Kill all PTYs tied to this project and its worktrees.
-    const killPromises: Promise<void>[] = [];
-    for (const wsPath of workspacePaths) {
-      const tabs = state.tabsByWorkspace[wsPath] ?? [];
-      for (const tab of tabs) {
-        killPromises.push(ptyKill(tab.id).catch(() => {}));
-      }
-    }
-    await Promise.all(killPromises);
-
-    const nextProjects = state.projects.filter((p) => p.id !== projectId);
-    const nextTabsByWorkspace = { ...state.tabsByWorkspace };
-    const nextActiveTabByWorkspace = { ...state.activeTabByWorkspace };
-    for (const wsPath of workspacePaths) {
-      delete nextTabsByWorkspace[wsPath];
-      delete nextActiveTabByWorkspace[wsPath];
-    }
-
-    const nextRepoInfo = { ...state.repoInfoByProjectId };
-    delete nextRepoInfo[projectId];
-
-    let nextActiveWorkspace = state.activeWorkspacePath;
-    if (nextActiveWorkspace && workspacePaths.has(nextActiveWorkspace)) {
-      nextActiveWorkspace = nextProjects[0]?.path ?? null;
-    }
-
-    set({
-      projects: nextProjects,
-      repoInfoByProjectId: nextRepoInfo,
-      tabsByWorkspace: nextTabsByWorkspace,
-      activeTabByWorkspace: nextActiveTabByWorkspace,
-      activeWorkspacePath: nextActiveWorkspace,
+      return { ...base, activeWorkspacePath: nextActive };
     });
-
-    persist(nextProjects, nextActiveWorkspace);
-
-    if (nextActiveWorkspace) {
-      get().selectWorkspace(nextActiveWorkspace);
-    }
   },
 
-  toggleProjectExpanded: (projectId: string) => {
+  toggleProjectCollapsed: (projectId: string) => {
     set((state) => ({
-      expandedProjects: {
-        ...state.expandedProjects,
-        [projectId]: !(state.expandedProjects[projectId] ?? true),
+      collapsedProjects: {
+        ...state.collapsedProjects,
+        [projectId]: !state.collapsedProjects[projectId],
       },
     }));
   },
@@ -265,19 +339,32 @@ export const useAppStore = create<AppStore>((set, get) => ({
       throw new Error("Projeto não encontrado.");
     }
 
-    const created = await gitCreateWorktree({
+    const { worktree, worktrees } = await gitCreateWorktree({
       repoPath: project.path,
       branchName,
       baseRef,
     });
 
-    await get().refreshProjectGit(projectId);
-    set((state) => ({
-      expandedProjects: { ...state.expandedProjects, [projectId]: true },
-    }));
-    get().selectWorkspace(created.path);
-    get().showToast(`Worktree "${created.branch ?? branchName}" criada.`);
-    return created;
+    set((state) => {
+      const existingInfo = state.repoInfoByProjectId[projectId];
+      const nextCollapsed = state.collapsedProjects[projectId]
+        ? omitKeys(state.collapsedProjects, [projectId])
+        : state.collapsedProjects;
+
+      return {
+        collapsedProjects: nextCollapsed,
+        repoInfoByProjectId: existingInfo
+          ? {
+              ...state.repoInfoByProjectId,
+              [projectId]: { ...existingInfo, worktrees },
+            }
+          : state.repoInfoByProjectId,
+        ...activateWorkspacePatch(state, worktree.path),
+      };
+    });
+
+    get().showToast(`Worktree "${worktree.branch ?? branchName}" criada.`);
+    return worktree;
   },
 
   removeWorktree: async ({
@@ -292,8 +379,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
     if (!project) return;
 
     // Kill open terminals inside this worktree first so handles aren't locked.
-    const tabs = state.tabsByWorkspace[worktreePath] ?? [];
-    await Promise.all(tabs.map((t) => ptyKill(t.id).catch(() => {})));
+    await killTabsForWorkspaces(state.tabsByWorkspace, [worktreePath]);
 
     await gitRemoveWorktree({
       repoPath: project.path,
@@ -303,77 +389,75 @@ export const useAppStore = create<AppStore>((set, get) => ({
       branchName,
     });
 
-    const nextTabsByWorkspace = { ...get().tabsByWorkspace };
-    const nextActiveTabByWorkspace = { ...get().activeTabByWorkspace };
-    delete nextTabsByWorkspace[worktreePath];
-    delete nextActiveTabByWorkspace[worktreePath];
+    set((current) => {
+      const nextTabsByWorkspace = omitKeys(current.tabsByWorkspace, [
+        worktreePath,
+      ]);
+      const nextActiveTabByWorkspace = omitKeys(current.activeTabByWorkspace, [
+        worktreePath,
+      ]);
+      const existingInfo = current.repoInfoByProjectId[projectId];
+      const nextRepoInfo = existingInfo
+        ? {
+            ...current.repoInfoByProjectId,
+            [projectId]: {
+              ...existingInfo,
+              worktrees: existingInfo.worktrees.filter(
+                (wt) => wt.path !== worktreePath,
+              ),
+            },
+          }
+        : current.repoInfoByProjectId;
 
-    const fallbackWorkspace =
-      get().activeWorkspacePath === worktreePath
-        ? project.path
-        : get().activeWorkspacePath;
+      const base = {
+        repoInfoByProjectId: nextRepoInfo,
+        tabsByWorkspace: nextTabsByWorkspace,
+        activeTabByWorkspace: nextActiveTabByWorkspace,
+      };
 
-    set({
-      tabsByWorkspace: nextTabsByWorkspace,
-      activeTabByWorkspace: nextActiveTabByWorkspace,
-      activeWorkspacePath: fallbackWorkspace,
+      if (current.activeWorkspacePath === worktreePath) {
+        return {
+          ...base,
+          ...activateWorkspacePatch(base, project.path),
+        };
+      }
+
+      return base;
     });
 
-    await get().refreshProjectGit(projectId);
-    if (fallbackWorkspace) {
-      get().selectWorkspace(fallbackWorkspace);
-    }
     get().showToast("Worktree removida.");
   },
 
   selectWorkspace: (workspacePath: string) => {
-    const state = get();
-    const existingTabs = state.tabsByWorkspace[workspacePath] ?? [];
+    set((state) => {
+      if (
+        state.activeWorkspacePath === workspacePath &&
+        (state.tabsByWorkspace[workspacePath]?.length ?? 0) > 0
+      ) {
+        return state;
+      }
+      return activateWorkspacePatch(state, workspacePath);
+    });
+  },
 
-    set({ activeWorkspacePath: workspacePath });
-    persist(state.projects, workspacePath);
-
-    if (existingTabs.length === 0) {
-      get().createTab(workspacePath);
-    } else if (!state.activeTabByWorkspace[workspacePath]) {
-      set((s) => ({
-        activeTabByWorkspace: {
-          ...s.activeTabByWorkspace,
-          [workspacePath]: existingTabs[0].id,
+  createTab: (workspacePath: string) => {
+    set((state) => {
+      const existingTabs = state.tabsByWorkspace[workspacePath] ?? [];
+      const tab = makeTab(workspacePath, existingTabs.length);
+      return {
+        tabsByWorkspace: {
+          ...state.tabsByWorkspace,
+          [workspacePath]: [...existingTabs, tab],
         },
-      }));
-    }
+        activeTabByWorkspace: {
+          ...state.activeTabByWorkspace,
+          [workspacePath]: tab.id,
+        },
+      };
+    });
   },
 
-  createTab: (workspacePath: string, title?: string) => {
-    const existingTabs = get().tabsByWorkspace[workspacePath] ?? [];
-    const nextIndex = existingTabs.length + 1;
-    const tab: TerminalTab = {
-      id: makeId("term"),
-      workspacePath,
-      title: title?.trim() || `Terminal ${nextIndex}`,
-      status: "running",
-      exitCode: null,
-      restartNonce: 0,
-    };
-
-    set((state) => ({
-      tabsByWorkspace: {
-        ...state.tabsByWorkspace,
-        [workspacePath]: [...(state.tabsByWorkspace[workspacePath] ?? []), tab],
-      },
-      activeTabByWorkspace: {
-        ...state.activeTabByWorkspace,
-        [workspacePath]: tab.id,
-      },
-    }));
-
-    return tab;
-  },
-
-  closeTab: async (workspacePath: string, tabId: string) => {
-    await ptyKill(tabId).catch(() => {});
-
+  closeTab: (workspacePath: string, tabId: string) => {
     set((state) => {
       const currentTabs = state.tabsByWorkspace[workspacePath] ?? [];
       const idx = currentTabs.findIndex((t) => t.id === tabId);
@@ -384,8 +468,8 @@ export const useAppStore = create<AppStore>((set, get) => ({
 
       if (state.activeTabByWorkspace[workspacePath] === tabId) {
         if (remaining.length > 0) {
-          const fallback = remaining[Math.min(idx, remaining.length - 1)];
-          nextActiveTabByWorkspace[workspacePath] = fallback.id;
+          nextActiveTabByWorkspace[workspacePath] =
+            remaining[Math.min(idx, remaining.length - 1)].id;
         } else {
           delete nextActiveTabByWorkspace[workspacePath];
         }
@@ -404,52 +488,63 @@ export const useAppStore = create<AppStore>((set, get) => ({
   renameTab: (workspacePath: string, tabId: string, title: string) => {
     const trimmed = title.trim();
     if (!trimmed) return;
-    set((state) => ({
-      tabsByWorkspace: {
-        ...state.tabsByWorkspace,
-        [workspacePath]: (state.tabsByWorkspace[workspacePath] ?? []).map((t) =>
-          t.id === tabId ? { ...t, title: trimmed } : t,
+    set((state) => {
+      const current = state.tabsByWorkspace[workspacePath]?.find(
+        (t) => t.id === tabId,
+      );
+      if (!current || current.title === trimmed) return state;
+      return {
+        tabsByWorkspace: updateWorkspaceTab(
+          state.tabsByWorkspace,
+          workspacePath,
+          tabId,
+          (t) => ({ ...t, title: trimmed }),
         ),
-      },
-    }));
+      };
+    });
   },
 
   restartTab: (workspacePath: string, tabId: string) => {
     set((state) => ({
-      tabsByWorkspace: {
-        ...state.tabsByWorkspace,
-        [workspacePath]: (state.tabsByWorkspace[workspacePath] ?? []).map((t) =>
-          t.id === tabId
-            ? {
-                ...t,
-                status: "running",
-                exitCode: null,
-                restartNonce: t.restartNonce + 1,
-              }
-            : t,
-        ),
-      },
+      tabsByWorkspace: updateWorkspaceTab(
+        state.tabsByWorkspace,
+        workspacePath,
+        tabId,
+        (t) => ({
+          ...t,
+          status: "running",
+          exitCode: null,
+          restartNonce: t.restartNonce + 1,
+        }),
+      ),
     }));
   },
 
-  markTabExited: (workspacePath: string, tabId: string, exitCode: number | null) => {
+  markTabExited: (
+    workspacePath: string,
+    tabId: string,
+    exitCode: number | null,
+  ) => {
     set((state) => ({
-      tabsByWorkspace: {
-        ...state.tabsByWorkspace,
-        [workspacePath]: (state.tabsByWorkspace[workspacePath] ?? []).map((t) =>
-          t.id === tabId ? { ...t, status: "exited", exitCode } : t,
-        ),
-      },
+      tabsByWorkspace: updateWorkspaceTab(
+        state.tabsByWorkspace,
+        workspacePath,
+        tabId,
+        (t) => ({ ...t, status: "exited", exitCode }),
+      ),
     }));
   },
 
   setActiveTab: (workspacePath: string, tabId: string) => {
-    set((state) => ({
-      activeTabByWorkspace: {
-        ...state.activeTabByWorkspace,
-        [workspacePath]: tabId,
-      },
-    }));
+    set((state) => {
+      if (state.activeTabByWorkspace[workspacePath] === tabId) return state;
+      return {
+        activeTabByWorkspace: {
+          ...state.activeTabByWorkspace,
+          [workspacePath]: tabId,
+        },
+      };
+    });
   },
 
   cycleActiveWorkspaceTab: (delta: number) => {
@@ -475,3 +570,25 @@ export const useAppStore = create<AppStore>((set, get) => ({
     }
   },
 }));
+
+// Single serialized persistence pipeline reacting to persisted-state changes
+// only after initial hydration completes.
+useAppStore.subscribe((state, prev) => {
+  if (!state.initialized || !prev.initialized) return;
+  if (
+    state.projects === prev.projects &&
+    state.activeWorkspacePath === prev.activeWorkspacePath
+  ) {
+    return;
+  }
+
+  const snapshot = {
+    projects: state.projects,
+    lastWorkspacePath: state.activeWorkspacePath,
+  };
+  persistQueue = persistQueue
+    .then(() => savePersistedState(snapshot))
+    .catch((err) => {
+      console.error("Failed to save state:", err);
+    });
+});

@@ -22,7 +22,7 @@ pub fn run() {
             git::git_remove_worktree,
             store::load_state,
             store::save_state,
-            store::validate_directory,
+            store::canonicalize_directory,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
