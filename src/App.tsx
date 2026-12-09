@@ -8,6 +8,7 @@ import { RemoveWorktreeModal } from "./components/RemoveWorktreeModal";
 import { Sidebar } from "./components/Sidebar";
 import { TabBar } from "./components/TabBar";
 import { TerminalViewport } from "./components/TerminalViewport";
+import { ThemeModal } from "./components/ThemeModal";
 import { Toast } from "./components/Toast";
 import { baseName } from "./lib/paths";
 import { matchGlobalShortcut } from "./lib/shortcuts";
@@ -36,6 +37,7 @@ export function App() {
     })),
   );
 
+  const [themeModalOpen, setThemeModalOpen] = useState(false);
   const [emojiProject, setEmojiProject] = useState<Project | null>(null);
   const [createWtProject, setCreateWtProject] = useState<Project | null>(null);
   const [removeWtTarget, setRemoveWtTarget] = useState<{
@@ -45,6 +47,7 @@ export function App() {
 
   const modalOpenRef = useRef(false);
   modalOpenRef.current =
+    themeModalOpen ||
     emojiProject !== null ||
     createWtProject !== null ||
     removeWtTarget !== null;
@@ -60,6 +63,14 @@ export function App() {
     if (folder) {
       await useAppStore.getState().addProject(folder);
     }
+  }, []);
+
+  const handleOpenThemeModal = useCallback(() => {
+    setThemeModalOpen(true);
+  }, []);
+
+  const handleCloseThemeModal = useCallback(() => {
+    setThemeModalOpen(false);
   }, []);
 
   const handleOpenEmojiPicker = useCallback((project: Project) => {
@@ -196,22 +207,23 @@ export function App() {
 
   if (!initialized) {
     return (
-      <div className="flex h-full w-full items-center justify-center bg-[#0d1015] text-xs text-zinc-500">
+      <div className="flex h-full w-full items-center justify-center bg-app text-xs text-fg-muted">
         Carregando...
       </div>
     );
   }
 
   return (
-    <div className="flex h-full w-full overflow-hidden bg-[#0d1015] text-zinc-100">
+    <div className="flex h-full w-full overflow-hidden bg-app text-fg">
       <Sidebar
         onAddProject={handleAddProject}
+        onOpenThemeModal={handleOpenThemeModal}
         onOpenEmojiPicker={handleOpenEmojiPicker}
         onOpenCreateWorktree={handleOpenCreateWorktree}
         onOpenRemoveWorktree={handleOpenRemoveWorktree}
       />
 
-      <main className="relative flex min-w-0 flex-1 flex-col bg-[#0d1015]">
+      <main className="relative flex min-w-0 flex-1 flex-col bg-app">
         {!activeWorkspacePath ? (
           <EmptyState onAddProject={handleAddProject} />
         ) : (
@@ -229,15 +241,15 @@ export function App() {
               {activeTab ? (
                 <TerminalViewport tab={activeTab} />
               ) : (
-                <div className="flex h-full w-full flex-col items-center justify-center gap-3 text-xs text-zinc-500">
-                  <Terminal className="h-7 w-7 text-zinc-600" />
+                <div className="flex h-full w-full flex-col items-center justify-center gap-3 text-xs text-fg-muted">
+                  <Terminal className="h-7 w-7 text-fg-muted" />
                   <p>Nenhuma aba de terminal aberta neste workspace.</p>
                   <button
                     type="button"
                     onClick={() =>
                       useAppStore.getState().createTab(activeWorkspacePath)
                     }
-                    className="inline-flex items-center gap-1.5 rounded-lg bg-sky-500/15 px-3 py-1.5 font-medium text-sky-300 transition hover:bg-sky-500/25"
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-accent-soft px-3 py-1.5 font-medium text-accent-text transition hover:bg-accent-soft-hover"
                   >
                     <Plus className="h-3.5 w-3.5" />
                     Abrir terminal (⌘T)
@@ -250,6 +262,8 @@ export function App() {
 
         <Toast />
       </main>
+
+      {themeModalOpen && <ThemeModal onClose={handleCloseThemeModal} />}
 
       {emojiProject && (
         <ProjectEmojiModal

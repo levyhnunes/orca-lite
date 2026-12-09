@@ -37,24 +37,24 @@ export function RemoveWorktreeModal({
   return (
     <Modal
       title={`Remover Worktree — ${project.emoji ? `${project.emoji} ` : ""}${project.name}`}
-      icon={<AlertTriangle className="h-4 w-4 text-amber-400" />}
+      icon={<AlertTriangle className="h-4 w-4 text-amber-500" />}
       error={error}
       onClose={onClose}
     >
-      <p className="text-xs leading-relaxed text-zinc-400">
+      <p className="text-xs leading-relaxed text-fg-muted">
         Isso fechará os terminais abertos nesta worktree e removerá o diretório:
       </p>
-      <div className="mt-2 truncate rounded-lg border border-zinc-800 bg-[#0b0e13] px-3 py-2 font-mono text-[11px] text-zinc-300">
+      <div className="mt-2 truncate rounded-lg border border-line-subtle bg-input px-3 py-2 font-mono text-[11px] text-fg-secondary">
         {worktree.path}
       </div>
 
-      <div className="mt-4 space-y-2.5 text-xs text-zinc-300">
+      <div className="mt-4 space-y-2.5 text-xs text-fg-secondary">
         <label className="flex cursor-pointer items-center gap-2">
           <input
             type="checkbox"
             checked={force}
             onChange={(e) => setForce(e.target.checked)}
-            className="rounded border-zinc-700 bg-zinc-900 accent-sky-500"
+            className="rounded border-line bg-input accent-accent"
           />
           <span>Forçar remoção (--force) caso existam alterações pendentes</span>
         </label>
@@ -65,11 +65,11 @@ export function RemoveWorktreeModal({
               type="checkbox"
               checked={deleteBranch}
               onChange={(e) => setDeleteBranch(e.target.checked)}
-              className="rounded border-zinc-700 bg-zinc-900 accent-sky-500"
+              className="rounded border-line bg-input accent-accent"
             />
             <span>
               Também apagar branch local{" "}
-              <code className="rounded bg-zinc-800 px-1 py-0.5 font-mono text-[11px] text-sky-300">
+              <code className="rounded bg-badge px-1 py-0.5 font-mono text-[11px] text-accent-text">
                 {worktree.branch}
               </code>
             </span>
@@ -82,7 +82,7 @@ export function RemoveWorktreeModal({
           type="button"
           onClick={onClose}
           disabled={loading}
-          className="rounded-lg px-3 py-1.5 text-xs font-medium text-zinc-400 hover:bg-zinc-800 hover:text-zinc-200"
+          className="rounded-lg px-3 py-1.5 text-xs font-medium text-fg-muted hover:bg-surface-hover hover:text-fg"
         >
           Cancelar
         </button>

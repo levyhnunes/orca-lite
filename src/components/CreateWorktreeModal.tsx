@@ -64,13 +64,13 @@ export function CreateWorktreeModal({
   return (
     <Modal
       title={`Nova Git Worktree — ${project.emoji ? `${project.emoji} ` : ""}${project.name}`}
-      icon={<GitFork className="h-4 w-4 text-emerald-400" />}
+      icon={<GitFork className="h-4 w-4 text-worktree-icon" />}
       error={error}
       onClose={onClose}
     >
       <form onSubmit={handleSubmit} className="space-y-4">
         <div>
-          <label className="mb-1.5 block text-xs font-medium text-zinc-300">
+          <label className="mb-1.5 block text-xs font-medium text-fg-secondary">
             Nome da branch
           </label>
           <input
@@ -79,10 +79,10 @@ export function CreateWorktreeModal({
             value={branchName}
             onChange={(e) => setBranchName(e.target.value)}
             placeholder="ex: feat/novo-terminal"
-            className="w-full rounded-lg border border-zinc-700 bg-[#0b0e13] px-3 py-2 font-mono text-xs text-zinc-100 outline-none focus:border-sky-500"
+            className="w-full rounded-lg border border-line bg-input px-3 py-2 font-mono text-xs text-fg outline-none focus:border-accent"
           />
           {branchExists && (
-            <p className="mt-1 text-[11px] text-sky-400">
+            <p className="mt-1 text-[11px] text-accent-text">
               Branch local existente — será feito checkout direto nela.
             </p>
           )}
@@ -90,13 +90,13 @@ export function CreateWorktreeModal({
 
         {!branchExists && branches.length > 0 && (
           <div>
-            <label className="mb-1.5 block text-xs font-medium text-zinc-300">
+            <label className="mb-1.5 block text-xs font-medium text-fg-secondary">
               Branch base (opcional)
             </label>
             <select
               value={baseRef}
               onChange={(e) => setBaseRef(e.target.value)}
-              className="w-full rounded-lg border border-zinc-700 bg-[#0b0e13] px-3 py-2 font-mono text-xs text-zinc-100 outline-none focus:border-sky-500"
+              className="w-full rounded-lg border border-line bg-input px-3 py-2 font-mono text-xs text-fg outline-none focus:border-accent"
             >
               <option value="">HEAD atual</option>
               {branches.map((b) => (
@@ -109,11 +109,11 @@ export function CreateWorktreeModal({
         )}
 
         <div
-          className="truncate rounded-lg border border-zinc-800/80 bg-[#0b0e13] px-3 py-2 text-[11px] text-zinc-400"
+          className="truncate rounded-lg border border-line-subtle bg-input px-3 py-2 text-[11px] text-fg-muted"
           title={previewPath}
         >
-          <span className="text-zinc-500">Destino: </span>
-          <span className="font-mono text-zinc-300">{previewPath}</span>
+          <span className="text-fg-muted">Destino: </span>
+          <span className="font-mono text-fg-secondary">{previewPath}</span>
         </div>
 
         <div className="flex items-center justify-end gap-2 pt-1">
@@ -121,14 +121,14 @@ export function CreateWorktreeModal({
             type="button"
             onClick={onClose}
             disabled={loading}
-            className="rounded-lg px-3 py-1.5 text-xs font-medium text-zinc-400 hover:bg-zinc-800 hover:text-zinc-200"
+            className="rounded-lg px-3 py-1.5 text-xs font-medium text-fg-muted hover:bg-surface-hover hover:text-fg"
           >
             Cancelar
           </button>
           <button
             type="submit"
             disabled={loading}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-sky-500 px-3.5 py-1.5 text-xs font-semibold text-slate-950 transition hover:bg-sky-400 disabled:opacity-60"
+            className="inline-flex items-center gap-1.5 rounded-lg bg-accent px-3.5 py-1.5 text-xs font-semibold text-accent-fg transition hover:bg-accent-hover disabled:opacity-60"
           >
             {loading && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
             Criar worktree

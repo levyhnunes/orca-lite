@@ -1,9 +1,174 @@
 @import "tailwindcss";
 @import "@xterm/xterm/css/xterm.css";
 
+@theme inline {
+  --color-app: var(--bg-app);
+  --color-terminal: var(--bg-terminal, var(--bg-app));
+  --color-sidebar: var(--bg-sidebar);
+  --color-header: var(--bg-header);
+  --color-surface: var(--bg-surface);
+  --color-surface-hover: var(--bg-surface-hover);
+  --color-surface-active: var(--bg-surface-active);
+  --color-badge: var(--bg-badge);
+  --color-input: var(--bg-input);
+  --color-line-subtle: var(--line-subtle);
+  --color-line: var(--line-default);
+  --color-line-strong: var(--line-strong);
+  --color-fg: var(--text-primary);
+  --color-fg-secondary: var(--text-secondary);
+  --color-fg-muted: var(--text-muted);
+  --color-accent: var(--accent);
+  --color-accent-hover: var(--accent-hover);
+  --color-accent-fg: var(--accent-fg);
+  --color-accent-soft: var(--accent-soft);
+  --color-accent-soft-hover: var(--accent-soft-hover);
+  --color-accent-ring: var(--accent-ring);
+  --color-accent-text: var(--accent-text);
+  --color-accent-icon: var(--accent-icon);
+  --color-worktree-icon: var(--worktree-icon);
+  --color-danger-soft: var(--danger-soft);
+  --color-danger-text: var(--danger-text);
+}
+
 :root {
-  color-scheme: dark;
   font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "Segoe UI", sans-serif;
+}
+
+:root,
+[data-theme="midnight"] {
+  color-scheme: dark;
+
+  --bg-app: #0d1015;
+  --bg-terminal: var(--bg-app);
+  --bg-sidebar: #0b0e13;
+  --bg-header: #11151d;
+  --bg-surface: #12161f;
+  --bg-surface-hover: rgba(39, 39, 42, 0.58);
+  --bg-surface-active: #1b2230;
+  --bg-badge: rgba(39, 39, 42, 0.9);
+  --bg-input: #0b0e13;
+  --line-subtle: rgba(39, 39, 42, 0.78);
+  --line-default: #27272a;
+  --line-strong: #3f3f46;
+  --text-primary: #f4f4f5;
+  --text-secondary: #d4d4d8;
+  --text-muted: #71717a;
+  --accent: #0ea5e9;
+  --accent-hover: #38bdf8;
+  --accent-fg: #020617;
+  --accent-soft: rgba(14, 165, 233, 0.15);
+  --accent-soft-hover: rgba(14, 165, 233, 0.25);
+  --accent-ring: rgba(14, 165, 233, 0.35);
+  --accent-text: #7dd3fc;
+  --accent-icon: #38bdf8;
+  --worktree-icon: #34d399;
+  --danger-soft: rgba(239, 68, 68, 0.16);
+  --danger-text: #fca5a5;
+  --scrollbar-thumb: rgba(148, 163, 184, 0.2);
+  --scrollbar-thumb-hover: rgba(148, 163, 184, 0.35);
+}
+
+[data-theme="obsidian"] {
+  color-scheme: dark;
+
+  --bg-app: #08080a;
+  --bg-terminal: var(--bg-app);
+  --bg-sidebar: #050507;
+  --bg-header: #0d0d11;
+  --bg-surface: #111116;
+  --bg-surface-hover: rgba(255, 255, 255, 0.06);
+  --bg-surface-active: #1a1826;
+  --bg-badge: rgba(255, 255, 255, 0.08);
+  --bg-input: #070709;
+  --line-subtle: rgba(255, 255, 255, 0.08);
+  --line-default: #22222a;
+  --line-strong: #343442;
+  --text-primary: #fafafa;
+  --text-secondary: #d4d4d8;
+  --text-muted: #787886;
+  --accent: #8b5cf6;
+  --accent-hover: #a78bfa;
+  --accent-fg: #ffffff;
+  --accent-soft: rgba(139, 92, 246, 0.18);
+  --accent-soft-hover: rgba(139, 92, 246, 0.28);
+  --accent-ring: rgba(167, 139, 250, 0.38);
+  --accent-text: #c4b5fd;
+  --accent-icon: #a78bfa;
+  --worktree-icon: #34d399;
+  --danger-soft: rgba(239, 68, 68, 0.16);
+  --danger-text: #fca5a5;
+  --scrollbar-thumb: rgba(161, 161, 170, 0.2);
+  --scrollbar-thumb-hover: rgba(161, 161, 170, 0.36);
+}
+
+[data-theme="nordic"] {
+  color-scheme: dark;
+
+  --bg-app: #1e2430;
+  --bg-terminal: var(--bg-app);
+  --bg-sidebar: #191e28;
+  --bg-header: #242b38;
+  --bg-surface: #262e3d;
+  --bg-surface-hover: rgba(76, 86, 106, 0.38);
+  --bg-surface-active: #2f384a;
+  --bg-badge: rgba(76, 86, 106, 0.45);
+  --bg-input: #1b212c;
+  --line-subtle: rgba(76, 86, 106, 0.42);
+  --line-default: #3b4559;
+  --line-strong: #4c566a;
+  --text-primary: #eceff4;
+  --text-secondary: #d8dee9;
+  --text-muted: #8893a7;
+  --accent: #88c0d0;
+  --accent-hover: #9fd0de;
+  --accent-fg: #191e28;
+  --accent-soft: rgba(136, 192, 208, 0.16);
+  --accent-soft-hover: rgba(136, 192, 208, 0.26);
+  --accent-ring: rgba(136, 192, 208, 0.38);
+  --accent-text: #8fbcbb;
+  --accent-icon: #88c0d0;
+  --worktree-icon: #a3be8c;
+  --danger-soft: rgba(191, 97, 106, 0.22);
+  --danger-text: #e0828b;
+  --scrollbar-thumb: rgba(216, 222, 233, 0.18);
+  --scrollbar-thumb-hover: rgba(216, 222, 233, 0.32);
+}
+
+[data-theme="paper"] {
+  color-scheme: light;
+
+  --bg-app: #ffffff;
+  --bg-terminal: var(--bg-app);
+  --bg-sidebar: #f3f5f8;
+  --bg-header: #f8fafc;
+  --bg-surface: #ffffff;
+  --bg-surface-hover: rgba(15, 23, 42, 0.06);
+  --bg-surface-active: #ffffff;
+  --bg-badge: rgba(15, 23, 42, 0.07);
+  --bg-input: #f8fafc;
+  --line-subtle: #e2e8f0;
+  --line-default: #cbd5e1;
+  --line-strong: #94a3b8;
+  --text-primary: #0f172a;
+  --text-secondary: #334155;
+  --text-muted: #64748b;
+  --accent: #0284c7;
+  --accent-hover: #0369a1;
+  --accent-fg: #ffffff;
+  --accent-soft: rgba(2, 132, 199, 0.11);
+  --accent-soft-hover: rgba(2, 132, 199, 0.18);
+  --accent-ring: rgba(2, 132, 199, 0.32);
+  --accent-text: #0369a1;
+  --accent-icon: #0284c7;
+  --worktree-icon: #059669;
+  --danger-soft: rgba(220, 38, 38, 0.1);
+  --danger-text: #dc2626;
+  --scrollbar-thumb: rgba(15, 23, 42, 0.16);
+  --scrollbar-thumb-hover: rgba(15, 23, 42, 0.3);
+}
+
+[data-terminal-theme="native"] {
+  --bg-terminal: #000000;
 }
 
 html,
@@ -14,11 +179,11 @@ body,
   margin: 0;
   padding: 0;
   overflow: hidden;
-  background-color: #0d1015;
-  color: #e4e4e7;
+  background-color: var(--bg-app);
+  color: var(--text-primary);
 }
 
-/* Subtle dark scrollbars */
+/* Subtle theme-aware scrollbars */
 ::-webkit-scrollbar {
   width: 6px;
   height: 6px;
@@ -29,12 +194,12 @@ body,
 }
 
 ::-webkit-scrollbar-thumb {
-  background: rgba(148, 163, 184, 0.2);
+  background: var(--scrollbar-thumb);
   border-radius: 9999px;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: rgba(148, 163, 184, 0.35);
+  background: var(--scrollbar-thumb-hover);
 }
 
 /* xterm padding and clean viewport */

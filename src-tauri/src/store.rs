@@ -19,6 +19,10 @@ pub struct Project {
 pub struct PersistedState {
     pub projects: Vec<Project>,
     pub last_workspace_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub theme: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub terminal_default_theme: bool,
 }
 
 fn state_file_path(app: &AppHandle) -> Result<PathBuf, String> {
@@ -88,6 +92,8 @@ mod tests {
         let state: PersistedState = serde_json::from_str(raw).expect("should parse legacy JSON");
         assert_eq!(state.projects.len(), 1);
         assert_eq!(state.projects[0].emoji, None);
+        assert_eq!(state.theme, None);
+        assert!(!state.terminal_default_theme);
     }
 
     #[test]
@@ -108,13 +114,19 @@ mod tests {
                 },
             ],
             last_workspace_path: Some("/tmp/orca-lite".into()),
+            theme: Some("nordic".into()),
+            terminal_default_theme: true,
         };
 
         let json = serde_json::to_string(&state).expect("should serialize");
         assert!(json.contains("\"emoji\":\"🐋\""));
         assert!(!json.contains("\"emoji\":null"));
+        assert!(json.contains("\"theme\":\"nordic\""));
+        assert!(json.contains("\"terminalDefaultTheme\":true"));
 
         let parsed: PersistedState = serde_json::from_str(&json).expect("should deserialize");
         assert_eq!(parsed.projects, state.projects);
+        assert_eq!(parsed.theme.as_deref(), Some("nordic"));
+        assert!(parsed.terminal_default_theme);
     }
 }

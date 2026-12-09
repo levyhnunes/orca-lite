@@ -10,10 +10,26 @@ import {
   savePersistedState,
 } from "../lib/tauri";
 import { terminalSessions } from "../lib/terminalSessions";
-import type { Project, RepoInfo, TerminalTab, WorktreeInfo } from "../types";
+import {
+  applyDocumentTheme,
+  cacheThemePrefs,
+  DEFAULT_THEME_ID,
+  INITIAL_THEME_PREFS,
+  isThemeId,
+  resolveTerminalTheme,
+} from "../lib/themes";
+import type {
+  Project,
+  RepoInfo,
+  TerminalTab,
+  ThemeId,
+  WorktreeInfo,
+} from "../types";
 
 interface AppStore {
   initialized: boolean;
+  theme: ThemeId;
+  terminalDefaultTheme: boolean;
   projects: Project[];
   repoInfoByProjectId: Record<string, RepoInfo>;
   collapsedProjects: Record<string, boolean>;
@@ -23,6 +39,8 @@ interface AppStore {
   toast: string | null;
 
   hydrate: () => Promise<void>;
+  setTheme: (theme: ThemeId) => void;
+  setTerminalDefaultTheme: (useDefault: boolean) => void;
   showToast: (message: string) => void;
 
   addProject: (folderPath: string) => Promise<void>;
@@ -145,6 +163,8 @@ let hydrating = false;
 
 export const useAppStore = create<AppStore>((set, get) => ({
   initialized: false,
+  theme: INITIAL_THEME_PREFS.theme,
+  terminalDefaultTheme: INITIAL_THEME_PREFS.terminalDefaultTheme,
   projects: [],
   repoInfoByProjectId: {},
   collapsedProjects: {},
@@ -152,6 +172,18 @@ export const useAppStore = create<AppStore>((set, get) => ({
   tabsByWorkspace: {},
   activeTabByWorkspace: {},
   toast: null,
+
+  setTheme: (theme: ThemeId) => {
+    set((state) => (state.theme === theme ? state : { theme }));
+  },
+
+  setTerminalDefaultTheme: (useDefault: boolean) => {
+    set((state) =>
+      state.terminalDefaultTheme === useDefault
+        ? state
+        : { terminalDefaultTheme: useDefault },
+    );
+  },
 
   showToast: (message: string) => {
     if (toastTimer) {
@@ -182,10 +214,17 @@ export const useAppStore = create<AppStore>((set, get) => ({
           : Promise.resolve(null),
       ]);
 
+      const resolvedTheme = isThemeId(saved.theme)
+        ? saved.theme
+        : DEFAULT_THEME_ID;
+      const resolvedTerminalDefault = Boolean(saved.terminalDefaultTheme);
+
       const targetWorkspace =
         canonicalLast ?? canonicalProjects[0]?.path ?? null;
 
       set((state) => ({
+        theme: resolvedTheme,
+        terminalDefaultTheme: resolvedTerminalDefault,
         projects: canonicalProjects,
         initialized: true,
         ...(targetWorkspace
@@ -599,13 +638,43 @@ terminalSessions.setExitHandler((workspacePath, tabId, exitCode) => {
   useAppStore.getState().markTabExited(workspacePath, tabId, exitCode);
 });
 
+// Apply initial cached theme once before first paint (without rewriting localStorage).
+applyDocumentTheme(
+  INITIAL_THEME_PREFS.theme,
+  INITIAL_THEME_PREFS.terminalDefaultTheme,
+);
+terminalSessions.setTheme(
+  resolveTerminalTheme(
+    INITIAL_THEME_PREFS.theme,
+    INITIAL_THEME_PREFS.terminalDefaultTheme,
+  ),
+);
+
+// Single reactive theme pipeline syncing DOM, xterm, and boot cache.
+useAppStore.subscribe((state, prev) => {
+  if (
+    state.theme === prev.theme &&
+    state.terminalDefaultTheme === prev.terminalDefaultTheme
+  ) {
+    return;
+  }
+
+  applyDocumentTheme(state.theme, state.terminalDefaultTheme);
+  terminalSessions.setTheme(
+    resolveTerminalTheme(state.theme, state.terminalDefaultTheme),
+  );
+  cacheThemePrefs(state.theme, state.terminalDefaultTheme);
+});
+
 // Single serialized persistence pipeline reacting to persisted-state changes
 // only after initial hydration completes.
 useAppStore.subscribe((state, prev) => {
   if (!state.initialized || !prev.initialized) return;
   if (
     state.projects === prev.projects &&
-    state.activeWorkspacePath === prev.activeWorkspacePath
+    state.activeWorkspacePath === prev.activeWorkspacePath &&
+    state.theme === prev.theme &&
+    state.terminalDefaultTheme === prev.terminalDefaultTheme
   ) {
     return;
   }
@@ -613,6 +682,8 @@ useAppStore.subscribe((state, prev) => {
   const snapshot = {
     projects: state.projects,
     lastWorkspacePath: state.activeWorkspacePath,
+    theme: state.theme,
+    terminalDefaultTheme: state.terminalDefaultTheme,
   };
   persistQueue = persistQueue
     .then(() => savePersistedState(snapshot))

@@ -76,12 +76,12 @@ export function ProjectEmojiModal({
   return (
     <Modal
       title={`Emoji do Projeto — ${project.name}`}
-      icon={<Smile className="h-4 w-4 text-sky-400" />}
+      icon={<Smile className="h-4 w-4 text-accent-icon" />}
       onClose={onClose}
     >
       <div className="space-y-4">
         <form onSubmit={handleSubmit} className="space-y-1.5">
-          <label className="block text-xs font-medium text-zinc-300">
+          <label className="block text-xs font-medium text-fg-secondary">
             Mais emojis
           </label>
           <div className="flex items-center gap-2">
@@ -92,22 +92,22 @@ export function ProjectEmojiModal({
               value={customInput}
               onChange={handleInputChange}
               placeholder="Escolha ou cole um emoji..."
-              className="min-w-0 flex-1 rounded-lg border border-zinc-700 bg-[#0b0e13] px-3 py-2 text-xs text-zinc-100 outline-none focus:border-sky-500"
+              className="min-w-0 flex-1 rounded-lg border border-line bg-input px-3 py-2 text-xs text-fg outline-none focus:border-accent"
             />
             <button
               type="button"
               onMouseDown={(e) => e.preventDefault()}
               onClick={handleOpenNativePicker}
               title="Abrir seletor de emojis do sistema (⌃⌘Espaço)"
-              className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-2 text-xs font-medium text-zinc-200 transition hover:border-sky-500/60 hover:bg-zinc-800 hover:text-zinc-100"
+              className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-line bg-input px-2.5 py-2 text-xs font-medium text-fg-secondary transition hover:border-accent-ring hover:bg-surface-hover hover:text-fg"
             >
-              <SmilePlus className="h-3.5 w-3.5 text-amber-300" />
+              <SmilePlus className="h-3.5 w-3.5 text-amber-500" />
               Abrir seletor
             </button>
             <button
               type="submit"
               disabled={!previewEmoji}
-              className="shrink-0 rounded-lg bg-sky-500 px-3 py-2 text-xs font-semibold text-slate-950 transition hover:bg-sky-400 disabled:cursor-not-allowed disabled:opacity-50"
+              className="shrink-0 rounded-lg bg-accent px-3 py-2 text-xs font-semibold text-accent-fg transition hover:bg-accent-hover disabled:cursor-not-allowed disabled:opacity-50"
             >
               Aplicar
             </button>
@@ -115,7 +115,7 @@ export function ProjectEmojiModal({
         </form>
 
         <div>
-          <div className="mb-2 text-xs font-medium text-zinc-400">
+          <div className="mb-2 text-xs font-medium text-fg-muted">
             Sugestões rápidas
           </div>
           <div className="grid grid-cols-8 gap-1.5">
@@ -129,8 +129,8 @@ export function ProjectEmojiModal({
                   title={`Usar ${emoji}`}
                   className={`flex h-9 items-center justify-center rounded-lg text-base transition ${
                     isSelected
-                      ? "bg-sky-500/20 ring-1 ring-inset ring-sky-500/60"
-                      : "bg-[#0b0e13] hover:bg-zinc-800"
+                      ? "bg-accent-soft ring-1 ring-inset ring-accent-ring"
+                      : "bg-input hover:bg-surface-hover"
                   }`}
                 >
                   {emoji}
@@ -145,7 +145,7 @@ export function ProjectEmojiModal({
             <button
               type="button"
               onClick={handleRemove}
-              className="inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium text-red-300 transition hover:bg-red-500/15"
+              className="inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium text-danger-text transition hover:bg-danger-soft"
             >
               <Trash2 className="h-3.5 w-3.5" />
               Remover emoji
@@ -157,7 +157,7 @@ export function ProjectEmojiModal({
           <button
             type="button"
             onClick={onClose}
-            className="rounded-lg px-3 py-1.5 text-xs font-medium text-zinc-400 hover:bg-zinc-800 hover:text-zinc-200"
+            className="rounded-lg px-3 py-1.5 text-xs font-medium text-fg-muted hover:bg-surface-hover hover:text-fg"
           >
             Fechar
           </button>

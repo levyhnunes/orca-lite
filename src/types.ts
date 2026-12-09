@@ -1,3 +1,5 @@
+export type ThemeId = "midnight" | "obsidian" | "nordic" | "paper";
+
 export interface Project {
   id: string;
   name: string;
@@ -8,6 +10,8 @@ export interface Project {
 export interface PersistedState {
   projects: Project[];
   lastWorkspacePath: string | null;
+  theme?: ThemeId;
+  terminalDefaultTheme?: boolean;
 }
 
 export interface WorktreeInfo {

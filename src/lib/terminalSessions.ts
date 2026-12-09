@@ -1,4 +1,4 @@
-import { Terminal } from "@xterm/xterm";
+import { Terminal, type ITheme } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import { WebLinksAddon } from "@xterm/addon-web-links";
 import { WebglAddon } from "@xterm/addon-webgl";
@@ -12,31 +12,6 @@ import {
 
 const BACKGROUND_FLUSH_MS = 120;
 
-const TERMINAL_THEME = {
-  background: "#0d1015",
-  foreground: "#e4e7ef",
-  cursor: "#38bdf8",
-  cursorAccent: "#0d1015",
-  selectionBackground: "rgba(56, 189, 248, 0.28)",
-  selectionInactiveBackground: "rgba(148, 163, 184, 0.18)",
-  black: "#181c24",
-  red: "#f87171",
-  green: "#4ade80",
-  yellow: "#facc15",
-  blue: "#60a5fa",
-  magenta: "#c084fc",
-  cyan: "#22d3ee",
-  white: "#e2e8f0",
-  brightBlack: "#64748b",
-  brightRed: "#fca5a5",
-  brightGreen: "#86efac",
-  brightYellow: "#fde047",
-  brightBlue: "#93c5fd",
-  brightMagenta: "#d8b4fe",
-  brightCyan: "#67e8f9",
-  brightWhite: "#f8fafc",
-};
-
 export type ExitCallback = (
   workspacePath: string,
   tabId: string,
@@ -49,6 +24,7 @@ interface TerminalSession {
   ptyId: string | null;
   hostEl: HTMLDivElement;
   term: Terminal;
+  appliedTheme: ITheme;
   fitAddon: FitAddon;
   webglAddon: WebglAddon | null;
   opened: boolean;
@@ -66,9 +42,20 @@ interface TerminalSession {
 class TerminalSessionManager {
   private sessions = new Map<string, TerminalSession>();
   private onExitCallback: ExitCallback | null = null;
+  private currentTheme: ITheme = {};
 
   setExitHandler(cb: ExitCallback): void {
     this.onExitCallback = cb;
+  }
+
+  setTheme(theme: ITheme): void {
+    if (this.currentTheme === theme) return;
+    this.currentTheme = theme;
+    for (const session of this.sessions.values()) {
+      if (session.disposed || !session.attached) continue;
+      session.term.options.theme = theme;
+      session.appliedTheme = theme;
+    }
   }
 
   private getOrCreate(tabId: string, workspacePath: string): TerminalSession {
@@ -92,7 +79,7 @@ class TerminalSessionManager {
       scrollback: 10000,
       macOptionIsMeta: true,
       allowProposedApi: true,
-      theme: TERMINAL_THEME,
+      theme: this.currentTheme,
     });
 
     const fitAddon = new FitAddon();
@@ -130,6 +117,7 @@ class TerminalSessionManager {
       ptyId: null,
       hostEl,
       term,
+      appliedTheme: this.currentTheme,
       fitAddon,
       webglAddon: null,
       opened: false,
@@ -342,6 +330,11 @@ class TerminalSessionManager {
       }
     } else {
       this.flushOutput(session);
+    }
+
+    if (session.appliedTheme !== this.currentTheme) {
+      session.term.options.theme = this.currentTheme;
+      session.appliedTheme = this.currentTheme;
     }
 
     this.attachWebgl(session);
