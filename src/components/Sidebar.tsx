@@ -8,6 +8,7 @@ import {
   GitBranch,
   GitFork,
   RefreshCw,
+  SmilePlus,
   Trash2,
 } from "lucide-react";
 import { useShallow } from "zustand/react/shallow";
@@ -16,6 +17,7 @@ import type { Project, RepoInfo, TerminalTab, WorktreeInfo } from "../types";
 
 interface SidebarProps {
   onAddProject: () => void;
+  onOpenEmojiPicker: (project: Project) => void;
   onOpenCreateWorktree: (project: Project) => void;
   onOpenRemoveWorktree: (project: Project, worktree: WorktreeInfo) => void;
 }
@@ -26,6 +28,7 @@ interface ProjectItemProps {
   isExpanded: boolean;
   activeWorkspacePath: string | null;
   tabsByWorkspace: Record<string, TerminalTab[]>;
+  onOpenEmojiPicker: (project: Project) => void;
   onOpenCreateWorktree: (project: Project) => void;
   onOpenRemoveWorktree: (project: Project, worktree: WorktreeInfo) => void;
 }
@@ -36,6 +39,7 @@ function ProjectItem({
   isExpanded,
   activeWorkspacePath,
   tabsByWorkspace,
+  onOpenEmojiPicker,
   onOpenCreateWorktree,
   onOpenRemoveWorktree,
 }: ProjectItemProps) {
@@ -80,11 +84,27 @@ function ProjectItem({
           )}
         </button>
 
-        {isGit ? (
-          <FolderGit2 className="h-3.5 w-3.5 shrink-0 text-sky-400/90" />
-        ) : (
-          <FolderOpen className="h-3.5 w-3.5 shrink-0 text-zinc-400" />
-        )}
+        <button
+          type="button"
+          onClick={(e) => {
+            e.stopPropagation();
+            onOpenEmojiPicker(project);
+          }}
+          title={
+            project.emoji
+              ? "Alterar emoji do projeto"
+              : "Escolher emoji do projeto"
+          }
+          className="flex h-5 w-5 shrink-0 items-center justify-center rounded transition hover:bg-zinc-700/70"
+        >
+          {project.emoji ? (
+            <span className="text-[14px] leading-none">{project.emoji}</span>
+          ) : isGit ? (
+            <FolderGit2 className="h-3.5 w-3.5 text-sky-400/90" />
+          ) : (
+            <FolderOpen className="h-3.5 w-3.5 text-zinc-400" />
+          )}
+        </button>
 
         <div className="min-w-0 flex-1">
           <div className="truncate font-medium leading-tight">
@@ -107,6 +127,17 @@ function ProjectItem({
         )}
 
         <div className="hidden shrink-0 items-center gap-0.5 group-hover:flex">
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              onOpenEmojiPicker(project);
+            }}
+            title={project.emoji ? "Alterar emoji" : "Definir emoji"}
+            className="rounded p-1 text-zinc-400 hover:bg-zinc-700/80 hover:text-amber-300"
+          >
+            <SmilePlus className="h-3 w-3" />
+          </button>
           {isGit && (
             <>
               <button
@@ -206,6 +237,7 @@ function ProjectItem({
 
 export const Sidebar = memo(function Sidebar({
   onAddProject,
+  onOpenEmojiPicker,
   onOpenCreateWorktree,
   onOpenRemoveWorktree,
 }: SidebarProps) {
@@ -265,6 +297,7 @@ export const Sidebar = memo(function Sidebar({
               isExpanded={!collapsedProjects[project.id]}
               activeWorkspacePath={activeWorkspacePath}
               tabsByWorkspace={tabsByWorkspace}
+              onOpenEmojiPicker={onOpenEmojiPicker}
               onOpenCreateWorktree={onOpenCreateWorktree}
               onOpenRemoveWorktree={onOpenRemoveWorktree}
             />

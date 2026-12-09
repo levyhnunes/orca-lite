@@ -3,6 +3,7 @@ import { Plus, Terminal } from "lucide-react";
 import { useShallow } from "zustand/react/shallow";
 import { CreateWorktreeModal } from "./components/CreateWorktreeModal";
 import { EmptyState } from "./components/EmptyState";
+import { ProjectEmojiModal } from "./components/ProjectEmojiModal";
 import { RemoveWorktreeModal } from "./components/RemoveWorktreeModal";
 import { Sidebar } from "./components/Sidebar";
 import { TabBar } from "./components/TabBar";
@@ -35,6 +36,7 @@ export function App() {
     })),
   );
 
+  const [emojiProject, setEmojiProject] = useState<Project | null>(null);
   const [createWtProject, setCreateWtProject] = useState<Project | null>(null);
   const [removeWtTarget, setRemoveWtTarget] = useState<{
     project: Project;
@@ -42,17 +44,26 @@ export function App() {
   } | null>(null);
 
   const modalOpenRef = useRef(false);
-  modalOpenRef.current = createWtProject !== null || removeWtTarget !== null;
+  modalOpenRef.current =
+    emojiProject !== null ||
+    createWtProject !== null ||
+    removeWtTarget !== null;
 
   useEffect(() => {
-    useAppStore.getState().hydrate();
-  }, []);
+    if (!initialized) {
+      useAppStore.getState().hydrate();
+    }
+  }, [initialized]);
 
   const handleAddProject = useCallback(async () => {
     const folder = await pickFolder();
     if (folder) {
       await useAppStore.getState().addProject(folder);
     }
+  }, []);
+
+  const handleOpenEmojiPicker = useCallback((project: Project) => {
+    setEmojiProject(project);
   }, []);
 
   const handleOpenCreateWorktree = useCallback((project: Project) => {
@@ -65,6 +76,10 @@ export function App() {
     },
     [],
   );
+
+  const handleCloseEmojiModal = useCallback(() => {
+    setEmojiProject(null);
+  }, []);
 
   const handleCloseCreateModal = useCallback(() => {
     setCreateWtProject(null);
@@ -149,6 +164,7 @@ export function App() {
       if (project.path === activeWorkspacePath) {
         return {
           name: project.name,
+          emoji: project.emoji ?? null,
           branch: repoInfo?.currentBranch ?? null,
         };
       }
@@ -156,6 +172,7 @@ export function App() {
       if (wt) {
         return {
           name: project.name,
+          emoji: project.emoji ?? null,
           branch: wt.branch ?? (wt.isDetached ? wt.head : null),
         };
       }
@@ -163,6 +180,7 @@ export function App() {
 
     return {
       name: baseName(activeWorkspacePath),
+      emoji: null,
       branch: null,
     };
   }, [activeWorkspacePath, projects, repoInfoByProjectId]);
@@ -188,6 +206,7 @@ export function App() {
     <div className="flex h-full w-full overflow-hidden bg-[#0d1015] text-zinc-100">
       <Sidebar
         onAddProject={handleAddProject}
+        onOpenEmojiPicker={handleOpenEmojiPicker}
         onOpenCreateWorktree={handleOpenCreateWorktree}
         onOpenRemoveWorktree={handleOpenRemoveWorktree}
       />
@@ -199,6 +218,7 @@ export function App() {
           <>
             <TabBar
               workspaceName={activeWorkspaceMeta?.name ?? ""}
+              workspaceEmoji={activeWorkspaceMeta?.emoji ?? null}
               workspacePath={activeWorkspacePath}
               branchName={activeWorkspaceMeta?.branch ?? null}
               tabs={activeWorkspaceTabs}
@@ -230,6 +250,16 @@ export function App() {
 
         <Toast />
       </main>
+
+      {emojiProject && (
+        <ProjectEmojiModal
+          project={emojiProject}
+          onClose={handleCloseEmojiModal}
+          onSelect={(emoji) => {
+            useAppStore.getState().setProjectEmoji(emojiProject.id, emoji);
+          }}
+        />
+      )}
 
       {createWtProject && (
         <CreateWorktreeModal

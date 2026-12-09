@@ -4,12 +4,14 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use tauri::{AppHandle, Manager};
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Project {
     pub id: String,
     pub name: String,
     pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub emoji: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -68,4 +70,51 @@ pub async fn canonicalize_directory(path: String) -> Option<String> {
     .await
     .ok()
     .flatten()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deserializes_legacy_state_without_emoji() {
+        let raw = r#"{
+            "projects": [
+                { "id": "proj_1", "name": "orca-lite", "path": "/tmp/orca-lite" }
+            ],
+            "lastWorkspacePath": "/tmp/orca-lite"
+        }"#;
+
+        let state: PersistedState = serde_json::from_str(raw).expect("should parse legacy JSON");
+        assert_eq!(state.projects.len(), 1);
+        assert_eq!(state.projects[0].emoji, None);
+    }
+
+    #[test]
+    fn serializes_and_deserializes_project_emoji() {
+        let state = PersistedState {
+            projects: vec![
+                Project {
+                    id: "proj_1".into(),
+                    name: "orca-lite".into(),
+                    path: "/tmp/orca-lite".into(),
+                    emoji: Some("🐋".into()),
+                },
+                Project {
+                    id: "proj_2".into(),
+                    name: "plain".into(),
+                    path: "/tmp/plain".into(),
+                    emoji: None,
+                },
+            ],
+            last_workspace_path: Some("/tmp/orca-lite".into()),
+        };
+
+        let json = serde_json::to_string(&state).expect("should serialize");
+        assert!(json.contains("\"emoji\":\"🐋\""));
+        assert!(!json.contains("\"emoji\":null"));
+
+        let parsed: PersistedState = serde_json::from_str(&json).expect("should deserialize");
+        assert_eq!(parsed.projects, state.projects);
+    }
 }

@@ -2,6 +2,7 @@ export interface Project {
   id: string;
   name: string;
   path: string;
+  emoji?: string;
 }
 
 export interface PersistedState {

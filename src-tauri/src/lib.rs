@@ -5,6 +5,27 @@ mod store;
 use pty::PtyManager;
 use tauri::Manager;
 
+#[tauri::command]
+fn open_emoji_picker(app: tauri::AppHandle) -> Result<bool, String> {
+    #[cfg(target_os = "macos")]
+    {
+        app.run_on_main_thread(|| {
+            if let Some(mtm) = objc2::MainThreadMarker::new() {
+                let ns_app = objc2_app_kit::NSApplication::sharedApplication(mtm);
+                ns_app.orderFrontCharacterPalette(None);
+            }
+        })
+        .map_err(|e| format!("Failed to open emoji picker: {e}"))?;
+        return Ok(true);
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = app;
+        Ok(false)
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -23,6 +44,7 @@ pub fn run() {
             store::load_state,
             store::save_state,
             store::canonicalize_directory,
+            open_emoji_picker,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")

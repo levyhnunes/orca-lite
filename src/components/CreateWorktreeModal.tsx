@@ -63,7 +63,7 @@ export function CreateWorktreeModal({
 
   return (
     <Modal
-      title={`Nova Git Worktree — ${project.name}`}
+      title={`Nova Git Worktree — ${project.emoji ? `${project.emoji} ` : ""}${project.name}`}
       icon={<GitFork className="h-4 w-4 text-emerald-400" />}
       error={error}
       onClose={onClose}

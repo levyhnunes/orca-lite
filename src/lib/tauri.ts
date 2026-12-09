@@ -40,6 +40,10 @@ export function canonicalizeDirectory(path: string): Promise<string | null> {
   return invoke<string | null>("canonicalize_directory", { path });
 }
 
+export function openNativeEmojiPicker(): Promise<boolean> {
+  return invoke<boolean>("open_emoji_picker");
+}
+
 export function gitInspectRepo(path: string): Promise<RepoInfo> {
   return invoke<RepoInfo>("git_inspect_repo", { path });
 }

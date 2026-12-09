@@ -5,6 +5,7 @@ import type { TerminalTab } from "../types";
 
 interface TabBarProps {
   workspaceName: string;
+  workspaceEmoji: string | null;
   workspacePath: string;
   branchName: string | null;
   tabs: TerminalTab[];
@@ -13,6 +14,7 @@ interface TabBarProps {
 
 export const TabBar = memo(function TabBar({
   workspaceName,
+  workspaceEmoji,
   workspacePath,
   branchName,
   tabs,
@@ -117,8 +119,13 @@ export const TabBar = memo(function TabBar({
         className="hidden shrink-0 items-center gap-2 pr-2 text-xs text-zinc-400 sm:flex"
         title={workspacePath}
       >
-        <span className="max-w-[160px] truncate font-medium text-zinc-300">
-          {workspaceName}
+        <span className="flex max-w-[180px] items-center gap-1.5 font-medium text-zinc-300">
+          {workspaceEmoji && (
+            <span className="shrink-0 text-sm leading-none">
+              {workspaceEmoji}
+            </span>
+          )}
+          <span className="truncate">{workspaceName}</span>
         </span>
         {branchName && (
           <span className="inline-flex max-w-[160px] items-center gap-1 rounded-md border border-zinc-700/60 bg-zinc-800/60 px-2 py-0.5 font-mono text-[11px] text-sky-300">

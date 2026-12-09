@@ -36,7 +36,7 @@ export function RemoveWorktreeModal({
 
   return (
     <Modal
-      title={`Remover Worktree — ${project.name}`}
+      title={`Remover Worktree — ${project.emoji ? `${project.emoji} ` : ""}${project.name}`}
       icon={<AlertTriangle className="h-4 w-4 text-amber-400" />}
       error={error}
       onClose={onClose}

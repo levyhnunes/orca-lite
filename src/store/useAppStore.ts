@@ -1,4 +1,5 @@
 import { create } from "zustand";
+import { extractFirstGrapheme } from "../lib/emoji";
 import { baseName } from "../lib/paths";
 import {
   canonicalizeDirectory,
@@ -26,6 +27,7 @@ interface AppStore {
 
   addProject: (folderPath: string) => Promise<void>;
   removeProject: (projectId: string) => Promise<void>;
+  setProjectEmoji: (projectId: string, emoji: string | null) => void;
   toggleProjectCollapsed: (projectId: string) => void;
   refreshProjectGit: (projectId: string) => Promise<void>;
 
@@ -139,6 +141,7 @@ function collectTabIds(
 
 let toastTimer: number | null = null;
 let persistQueue: Promise<void> = Promise.resolve();
+let hydrating = false;
 
 export const useAppStore = create<AppStore>((set, get) => ({
   initialized: false,
@@ -162,6 +165,8 @@ export const useAppStore = create<AppStore>((set, get) => ({
   },
 
   hydrate: async () => {
+    if (hydrating || get().initialized) return;
+    hydrating = true;
     try {
       const saved = await loadPersistedState();
 
@@ -217,6 +222,8 @@ export const useAppStore = create<AppStore>((set, get) => ({
     } catch (err) {
       console.error("Failed to hydrate state:", err);
       set({ initialized: true });
+    } finally {
+      hydrating = false;
     }
   },
 
@@ -297,6 +304,27 @@ export const useAppStore = create<AppStore>((set, get) => ({
       }
 
       return { ...base, activeWorkspacePath: nextActive };
+    });
+  },
+
+  setProjectEmoji: (projectId: string, emoji: string | null) => {
+    const normalized = emoji ? extractFirstGrapheme(emoji) : null;
+    set((state) => {
+      const current = state.projects.find((p) => p.id === projectId);
+      if (!current) return state;
+      if ((current.emoji ?? null) === normalized) return state;
+
+      return {
+        projects: state.projects.map((p) => {
+          if (p.id !== projectId) return p;
+          if (normalized) {
+            return { ...p, emoji: normalized };
+          }
+          const next: Project = { ...p };
+          delete next.emoji;
+          return next;
+        }),
+      };
     });
   },
 
