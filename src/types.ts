@@ -35,7 +35,6 @@ export interface TerminalTab {
   title: string;
   status: "running" | "exited";
   exitCode: number | null;
-  restartNonce: number;
 }
 
 export type PtyEvent =

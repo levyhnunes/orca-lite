@@ -1,17 +1,101 @@
 use portable_pty::{native_pty_system, ChildKiller, CommandBuilder, MasterPty, PtySize};
 use std::collections::HashMap;
 use std::io::{Read, Write};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
+use std::time::{Duration, Instant};
 use tauri::ipc::{Channel, InvokeResponseBody};
 use tauri::State;
 
 const FRAME_DATA: u8 = 0;
 const FRAME_EXIT: u8 = 1;
 
+const IDLE_IMMEDIATE_MS: u64 = 16;
+const BURST_COALESCE_MS: u64 = 4;
+const MAX_BATCH_BYTES: usize = 65_536;
+
+#[derive(Debug, PartialEq, Eq)]
+enum PushAction {
+    SendNow(Vec<u8>),
+    ScheduleFlush,
+    Buffered,
+}
+
+struct CoalesceBuffer {
+    buf: Vec<u8>,
+    last_flush: Option<Instant>,
+    flush_scheduled: bool,
+    closed: bool,
+}
+
+impl CoalesceBuffer {
+    fn new() -> Self {
+        Self {
+            buf: Vec::new(),
+            last_flush: None,
+            flush_scheduled: false,
+            closed: false,
+        }
+    }
+
+    fn push(&mut self, data: &[u8], now: Instant) -> PushAction {
+        if self.closed || data.is_empty() {
+            return PushAction::Buffered;
+        }
+
+        let is_idle = self
+            .last_flush
+            .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_millis(IDLE_IMMEDIATE_MS));
+
+        if self.buf.is_empty() && is_idle && data.len() < MAX_BATCH_BYTES {
+            let mut frame = Vec::with_capacity(1 + data.len());
+            frame.push(FRAME_DATA);
+            frame.extend_from_slice(data);
+            self.last_flush = Some(now);
+            return PushAction::SendNow(frame);
+        }
+
+        if self.buf.is_empty() {
+            self.buf.push(FRAME_DATA);
+        }
+        self.buf.extend_from_slice(data);
+
+        if self.buf.len() - 1 >= MAX_BATCH_BYTES {
+            let frame = std::mem::take(&mut self.buf);
+            self.last_flush = Some(now);
+            self.flush_scheduled = false;
+            return PushAction::SendNow(frame);
+        }
+
+        if !self.flush_scheduled {
+            self.flush_scheduled = true;
+            PushAction::ScheduleFlush
+        } else {
+            PushAction::Buffered
+        }
+    }
+
+    fn take_scheduled(&mut self, now: Instant) -> Option<Vec<u8>> {
+        self.flush_scheduled = false;
+        if self.closed || self.buf.len() <= 1 {
+            return None;
+        }
+        self.last_flush = Some(now);
+        Some(std::mem::take(&mut self.buf))
+    }
+
+    fn flush_and_close(&mut self) -> Option<Vec<u8>> {
+        self.closed = true;
+        self.flush_scheduled = false;
+        if self.buf.len() <= 1 {
+            self.buf.clear();
+            return None;
+        }
+        Some(std::mem::take(&mut self.buf))
+    }
+}
+
 struct PtySession {
-    generation: u64,
     master: Mutex<Box<dyn MasterPty + Send>>,
     writer: Mutex<Box<dyn Write + Send>>,
     killer: Mutex<Box<dyn ChildKiller + Send + Sync>>,
@@ -27,7 +111,6 @@ impl PtySession {
 #[derive(Default)]
 pub struct PtyManager {
     sessions: Arc<Mutex<HashMap<String, Arc<PtySession>>>>,
-    next_generation: AtomicU64,
 }
 
 impl PtyManager {
@@ -86,7 +169,6 @@ pub async fn pty_spawn(
     manager: State<'_, PtyManager>,
 ) -> Result<(), String> {
     let sessions_map = Arc::clone(&manager.sessions);
-    let generation = manager.next_generation.fetch_add(1, Ordering::Relaxed);
 
     tauri::async_runtime::spawn_blocking(move || {
         let pty_system = native_pty_system();
@@ -132,7 +214,6 @@ pub async fn pty_spawn(
             .map_err(|e| format!("Failed to take PTY writer: {e}"))?;
 
         let session = Arc::new(PtySession {
-            generation,
             master: Mutex::new(pair.master),
             writer: Mutex::new(writer),
             killer: Mutex::new(killer),
@@ -141,24 +222,51 @@ pub async fn pty_spawn(
         let previous = sessions_map
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .insert(id.clone(), session);
+            .insert(id.clone(), Arc::clone(&session));
         if let Some(old) = previous {
             old.kill();
         }
 
         thread::spawn(move || {
-            let mut buf = [0u8; 16384];
-            buf[0] = FRAME_DATA;
+            let coalescer = Arc::new(Mutex::new(CoalesceBuffer::new()));
+            let mut read_buf = vec![0u8; MAX_BATCH_BYTES];
 
             loop {
-                match reader.read(&mut buf[1..]) {
+                match reader.read(&mut read_buf) {
                     Ok(0) => break,
                     Ok(n) => {
-                        if on_event
-                            .send(InvokeResponseBody::Raw(buf[..1 + n].to_vec()))
-                            .is_err()
-                        {
-                            break;
+                        // Hold the coalescer lock across Channel::send so immediate,
+                        // scheduled, and exit frames are strictly FIFO-ordered.
+                        let mut guard = coalescer
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner);
+                        match guard.push(&read_buf[..n], Instant::now()) {
+                            PushAction::SendNow(frame) => {
+                                if on_event.send(InvokeResponseBody::Raw(frame)).is_err() {
+                                    guard.closed = true;
+                                    break;
+                                }
+                            }
+                            PushAction::ScheduleFlush => {
+                                let coalescer_ref = Arc::clone(&coalescer);
+                                let channel_ref = on_event.clone();
+                                tauri::async_runtime::spawn(async move {
+                                    tokio::time::sleep(Duration::from_millis(BURST_COALESCE_MS))
+                                        .await;
+                                    let mut guard = coalescer_ref
+                                        .lock()
+                                        .unwrap_or_else(PoisonError::into_inner);
+                                    if let Some(frame) = guard.take_scheduled(Instant::now()) {
+                                        if channel_ref
+                                            .send(InvokeResponseBody::Raw(frame))
+                                            .is_err()
+                                        {
+                                            guard.closed = true;
+                                        }
+                                    }
+                                });
+                            }
+                            PushAction::Buffered => {}
                         }
                     }
                     Err(_) => break,
@@ -171,14 +279,23 @@ pub async fn pty_spawn(
             if let Some(code) = exit_code {
                 exit_frame.extend_from_slice(&code.to_le_bytes());
             }
-            let _ = on_event.send(InvokeResponseBody::Raw(exit_frame));
+
+            {
+                let mut guard = coalescer
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                if let Some(remaining) = guard.flush_and_close() {
+                    let _ = on_event.send(InvokeResponseBody::Raw(remaining));
+                }
+                let _ = on_event.send(InvokeResponseBody::Raw(exit_frame));
+            }
 
             let mut sessions = sessions_map
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
             if sessions
                 .get(&id)
-                .is_some_and(|current| current.generation == generation)
+                .is_some_and(|current| Arc::ptr_eq(current, &session))
             {
                 sessions.remove(&id);
             }
@@ -251,4 +368,78 @@ pub async fn pty_kill(id: String, manager: State<'_, PtyManager>) -> Result<(), 
         .map_err(|e| format!("PTY kill task failed: {e}"))?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn interactive_chunks_send_immediately_when_idle() {
+        let mut cb = CoalesceBuffer::new();
+        let t0 = Instant::now();
+
+        let action = cb.push(b"ls", t0);
+        assert_eq!(action, PushAction::SendNow(vec![FRAME_DATA, b'l', b's']));
+
+        let t1 = t0 + Duration::from_millis(IDLE_IMMEDIATE_MS);
+        let action2 = cb.push(b"\n", t1);
+        assert_eq!(action2, PushAction::SendNow(vec![FRAME_DATA, b'\n']));
+    }
+
+    #[test]
+    fn burst_chunks_coalesce_into_single_scheduled_frame() {
+        let mut cb = CoalesceBuffer::new();
+        let t0 = Instant::now();
+
+        // First interactive chunk sends immediately.
+        assert!(matches!(cb.push(b"a", t0), PushAction::SendNow(_)));
+
+        // Rapid follow-ups within IDLE_IMMEDIATE_MS coalesce.
+        let t1 = t0 + Duration::from_millis(1);
+        assert_eq!(cb.push(b"bc", t1), PushAction::ScheduleFlush);
+        assert_eq!(cb.push(b"de", t1), PushAction::Buffered);
+
+        let flushed = cb
+            .take_scheduled(t1 + Duration::from_millis(BURST_COALESCE_MS))
+            .expect("expected coalesced frame");
+        assert_eq!(flushed, vec![FRAME_DATA, b'b', b'c', b'd', b'e']);
+        assert_eq!(cb.take_scheduled(t1 + Duration::from_millis(8)), None);
+    }
+
+    #[test]
+    fn reaching_max_batch_bytes_flushes_immediately() {
+        let mut cb = CoalesceBuffer::new();
+        let t0 = Instant::now();
+        assert!(matches!(cb.push(b"init", t0), PushAction::SendNow(_)));
+
+        let t1 = t0 + Duration::from_millis(1);
+        let half = vec![b'x'; MAX_BATCH_BYTES / 2];
+        assert_eq!(cb.push(&half, t1), PushAction::ScheduleFlush);
+
+        let action = cb.push(&half, t1);
+        match action {
+            PushAction::SendNow(frame) => {
+                assert_eq!(frame[0], FRAME_DATA);
+                assert_eq!(frame.len(), 1 + MAX_BATCH_BYTES);
+            }
+            other => panic!("expected SendNow, got {other:?}"),
+        }
+        assert!(!cb.flush_scheduled);
+    }
+
+    #[test]
+    fn flush_and_close_drains_remaining_and_blocks_scheduled_flush() {
+        let mut cb = CoalesceBuffer::new();
+        let t0 = Instant::now();
+        assert!(matches!(cb.push(b"1", t0), PushAction::SendNow(_)));
+
+        let t1 = t0 + Duration::from_millis(1);
+        assert_eq!(cb.push(b"tail", t1), PushAction::ScheduleFlush);
+
+        let drained = cb.flush_and_close().expect("expected remaining bytes");
+        assert_eq!(drained, vec![FRAME_DATA, b't', b'a', b'i', b'l']);
+        assert_eq!(cb.take_scheduled(t1 + Duration::from_millis(4)), None);
+        assert_eq!(cb.push(b"after", t1 + Duration::from_millis(5)), PushAction::Buffered);
+    }
 }

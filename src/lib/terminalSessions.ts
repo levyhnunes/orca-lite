@@ -1,0 +1,443 @@
+import { Terminal } from "@xterm/xterm";
+import { FitAddon } from "@xterm/addon-fit";
+import { WebLinksAddon } from "@xterm/addon-web-links";
+import { WebglAddon } from "@xterm/addon-webgl";
+import {
+  openExternalUrl,
+  ptyKill,
+  ptyResize,
+  ptySpawn,
+  ptyWrite,
+} from "./tauri";
+
+const BACKGROUND_FLUSH_MS = 120;
+
+const TERMINAL_THEME = {
+  background: "#0d1015",
+  foreground: "#e4e7ef",
+  cursor: "#38bdf8",
+  cursorAccent: "#0d1015",
+  selectionBackground: "rgba(56, 189, 248, 0.28)",
+  selectionInactiveBackground: "rgba(148, 163, 184, 0.18)",
+  black: "#181c24",
+  red: "#f87171",
+  green: "#4ade80",
+  yellow: "#facc15",
+  blue: "#60a5fa",
+  magenta: "#c084fc",
+  cyan: "#22d3ee",
+  white: "#e2e8f0",
+  brightBlack: "#64748b",
+  brightRed: "#fca5a5",
+  brightGreen: "#86efac",
+  brightYellow: "#fde047",
+  brightBlue: "#93c5fd",
+  brightMagenta: "#d8b4fe",
+  brightCyan: "#67e8f9",
+  brightWhite: "#f8fafc",
+};
+
+export type ExitCallback = (
+  workspacePath: string,
+  tabId: string,
+  exitCode: number | null,
+) => void;
+
+interface TerminalSession {
+  tabId: string;
+  workspacePath: string;
+  ptyId: string | null;
+  hostEl: HTMLDivElement;
+  term: Terminal;
+  fitAddon: FitAddon;
+  webglAddon: WebglAddon | null;
+  opened: boolean;
+  attached: boolean;
+  disposed: boolean;
+  resizeObserver: ResizeObserver | null;
+  resizeRafId: number;
+  lastSize: { cols: number; rows: number };
+  pendingChunks: Uint8Array[];
+  pendingBytes: number;
+  flushHandle: number | null;
+  flushMode: "raf" | "timer" | null;
+}
+
+class TerminalSessionManager {
+  private sessions = new Map<string, TerminalSession>();
+  private onExitCallback: ExitCallback | null = null;
+
+  setExitHandler(cb: ExitCallback): void {
+    this.onExitCallback = cb;
+  }
+
+  private getOrCreate(tabId: string, workspacePath: string): TerminalSession {
+    const existing = this.sessions.get(tabId);
+    if (existing && !existing.disposed) {
+      return existing;
+    }
+
+    const hostEl = document.createElement("div");
+    hostEl.style.width = "100%";
+    hostEl.style.height = "100%";
+    hostEl.style.overflow = "hidden";
+
+    const term = new Terminal({
+      cursorBlink: true,
+      cursorStyle: "bar",
+      fontFamily:
+        '"JetBrains Mono", "SF Mono", "Fira Code", Menlo, Monaco, "Courier New", monospace',
+      fontSize: 13,
+      lineHeight: 1.25,
+      scrollback: 10000,
+      macOptionIsMeta: true,
+      allowProposedApi: true,
+      theme: TERMINAL_THEME,
+    });
+
+    const fitAddon = new FitAddon();
+    const webLinksAddon = new WebLinksAddon((_event, uri) => {
+      openExternalUrl(uri);
+    });
+    term.loadAddon(fitAddon);
+    term.loadAddon(webLinksAddon);
+
+    // Handle terminal-local keys; global Cmd shortcuts are intercepted in capture phase by App.
+    term.attachCustomKeyEventHandler((event) => {
+      if (event.type !== "keydown") return true;
+      const key = event.key.toLowerCase();
+
+      if (event.metaKey && !event.ctrlKey && !event.altKey && !event.shiftKey) {
+        if (key === "k") {
+          term.clear();
+          return false;
+        }
+        if (key === "v") {
+          return false;
+        }
+      }
+
+      if (event.ctrlKey && event.shiftKey && key === "v") {
+        return false;
+      }
+
+      return true;
+    });
+
+    const session: TerminalSession = {
+      tabId,
+      workspacePath,
+      ptyId: null,
+      hostEl,
+      term,
+      fitAddon,
+      webglAddon: null,
+      opened: false,
+      attached: false,
+      disposed: false,
+      resizeObserver: null,
+      resizeRafId: 0,
+      lastSize: { cols: 0, rows: 0 },
+      pendingChunks: [],
+      pendingBytes: 0,
+      flushHandle: null,
+      flushMode: null,
+    };
+
+    term.onData((data) => {
+      if (!session.disposed && session.ptyId) {
+        ptyWrite(session.ptyId, data).catch(() => {});
+      }
+    });
+
+    this.sessions.set(tabId, session);
+    return session;
+  }
+
+  private clearScheduledFlush(session: TerminalSession): void {
+    if (session.flushHandle === null) return;
+    if (session.flushMode === "raf") {
+      window.cancelAnimationFrame(session.flushHandle);
+    } else if (session.flushMode === "timer") {
+      window.clearTimeout(session.flushHandle);
+    }
+    session.flushHandle = null;
+    session.flushMode = null;
+  }
+
+  private enqueueOutput(session: TerminalSession, data: Uint8Array): void {
+    if (session.disposed || data.length === 0) return;
+
+    session.pendingChunks.push(data);
+    session.pendingBytes += data.length;
+
+    if (session.attached) {
+      if (session.flushMode === "timer") {
+        this.clearScheduledFlush(session);
+      }
+      if (session.flushHandle === null) {
+        session.flushMode = "raf";
+        session.flushHandle = window.requestAnimationFrame(() => {
+          this.flushOutput(session);
+        });
+      }
+    } else if (session.flushHandle === null) {
+      session.flushMode = "timer";
+      session.flushHandle = window.setTimeout(() => {
+        this.flushOutput(session);
+      }, BACKGROUND_FLUSH_MS);
+    }
+  }
+
+  private flushOutput(session: TerminalSession): void {
+    this.clearScheduledFlush(session);
+    if (
+      session.disposed ||
+      !session.opened ||
+      session.pendingChunks.length === 0
+    ) {
+      return;
+    }
+
+    const chunks = session.pendingChunks;
+    const totalBytes = session.pendingBytes;
+    session.pendingChunks = [];
+    session.pendingBytes = 0;
+
+    if (chunks.length === 1) {
+      session.term.write(chunks[0]);
+      return;
+    }
+
+    const merged = new Uint8Array(totalBytes);
+    let offset = 0;
+    for (const chunk of chunks) {
+      merged.set(chunk, offset);
+      offset += chunk.length;
+    }
+    session.term.write(merged);
+  }
+
+  private syncSize(session: TerminalSession, focusAfter = false): void {
+    if (session.disposed || !session.attached || !session.opened) return;
+    if (session.hostEl.offsetWidth === 0 || session.hostEl.offsetHeight === 0) {
+      return;
+    }
+
+    try {
+      session.fitAddon.fit();
+    } catch {
+      return;
+    }
+
+    const { cols, rows } = session.term;
+    if (
+      cols > 1 &&
+      rows > 1 &&
+      (session.lastSize.cols !== cols || session.lastSize.rows !== rows)
+    ) {
+      session.lastSize = { cols, rows };
+      if (session.ptyId) {
+        ptyResize(session.ptyId, cols, rows).catch(() => {});
+      }
+    }
+
+    if (focusAfter) {
+      session.term.focus();
+    }
+  }
+
+  private scheduleSyncSize(session: TerminalSession, focusAfter = false): void {
+    window.cancelAnimationFrame(session.resizeRafId);
+    session.resizeRafId = window.requestAnimationFrame(() => {
+      this.syncSize(session, focusAfter);
+    });
+  }
+
+  private attachWebgl(session: TerminalSession): void {
+    if (session.webglAddon || session.disposed || !session.opened) return;
+    try {
+      const webgl = new WebglAddon();
+      webgl.onContextLoss(() => {
+        try {
+          webgl.dispose();
+        } catch {
+          // Ignore double-dispose on context loss.
+        }
+        if (session.webglAddon === webgl) {
+          session.webglAddon = null;
+        }
+      });
+      session.term.loadAddon(webgl);
+      session.webglAddon = webgl;
+    } catch {
+      // Fallback gracefully to default DOM renderer.
+    }
+  }
+
+  private disposeWebgl(session: TerminalSession): void {
+    if (!session.webglAddon) return;
+    const webgl = session.webglAddon;
+    session.webglAddon = null;
+    try {
+      webgl.dispose();
+    } catch {
+      // Ignore if context was already lost.
+    }
+  }
+
+  private spawnPty(session: TerminalSession): void {
+    const ptyId = `pty_${crypto.randomUUID()}`;
+    session.ptyId = ptyId;
+
+    const cols = Math.max(session.term.cols || 80, 20);
+    const rows = Math.max(session.term.rows || 24, 5);
+    session.lastSize = { cols, rows };
+
+    ptySpawn(ptyId, session.workspacePath, cols, rows, (event) => {
+      if (session.disposed || session.ptyId !== ptyId) return;
+
+      if (event.kind === "data") {
+        this.enqueueOutput(session, event.data);
+      } else if (event.kind === "exit") {
+        this.flushOutput(session);
+        session.term.write(
+          `\r\n\x1b[90m[Processo encerrado${
+            event.exitCode !== null ? ` com código ${event.exitCode}` : ""
+          }]\x1b[0m\r\n`,
+        );
+        this.onExitCallback?.(
+          session.workspacePath,
+          session.tabId,
+          event.exitCode,
+        );
+      }
+    }).catch((err) => {
+      if (session.disposed || session.ptyId !== ptyId) return;
+      session.term.write(
+        `\r\n\x1b[31mErro ao iniciar PTY: ${String(err)}\x1b[0m\r\n`,
+      );
+      this.onExitCallback?.(session.workspacePath, session.tabId, 1);
+    });
+  }
+
+  attach(tabId: string, workspacePath: string, mountEl: HTMLElement): void {
+    const session = this.getOrCreate(tabId, workspacePath);
+
+    if (session.hostEl.parentElement !== mountEl) {
+      mountEl.replaceChildren(session.hostEl);
+    }
+    session.attached = true;
+
+    if (!session.opened) {
+      session.term.open(session.hostEl);
+      session.opened = true;
+      try {
+        session.fitAddon.fit();
+      } catch {
+        // Fallback dimensions handled in spawnPty.
+      }
+      if (!session.ptyId) {
+        this.spawnPty(session);
+      }
+    } else {
+      this.flushOutput(session);
+    }
+
+    this.attachWebgl(session);
+
+    session.resizeObserver?.disconnect();
+    session.resizeObserver = new ResizeObserver(() => {
+      if (!session.disposed && session.attached) {
+        this.scheduleSyncSize(session, false);
+      }
+    });
+    session.resizeObserver.observe(mountEl);
+
+    this.scheduleSyncSize(session, true);
+  }
+
+  detach(tabId: string): void {
+    const session = this.sessions.get(tabId);
+    if (!session || session.disposed) return;
+
+    session.attached = false;
+    window.cancelAnimationFrame(session.resizeRafId);
+    session.resizeObserver?.disconnect();
+    session.resizeObserver = null;
+    this.disposeWebgl(session);
+
+    if (session.flushMode === "raf") {
+      this.clearScheduledFlush(session);
+      if (session.pendingChunks.length > 0) {
+        session.flushMode = "timer";
+        session.flushHandle = window.setTimeout(() => {
+          this.flushOutput(session);
+        }, BACKGROUND_FLUSH_MS);
+      }
+    }
+
+    session.hostEl.remove();
+  }
+
+  restart(tabId: string): void {
+    const session = this.sessions.get(tabId);
+    if (!session || session.disposed) return;
+
+    const oldPtyId = session.ptyId;
+    session.ptyId = null;
+    if (oldPtyId) {
+      ptyKill(oldPtyId).catch(() => {});
+    }
+
+    this.clearScheduledFlush(session);
+    session.pendingChunks = [];
+    session.pendingBytes = 0;
+
+    if (session.opened) {
+      session.term.reset();
+      try {
+        session.fitAddon.fit();
+      } catch {
+        // Ignore if currently detached.
+      }
+    }
+
+    this.spawnPty(session);
+    if (session.attached) {
+      session.term.focus();
+    }
+  }
+
+  async destroy(tabId: string): Promise<void> {
+    const session = this.sessions.get(tabId);
+    if (!session) return;
+
+    this.sessions.delete(tabId);
+    session.disposed = true;
+    session.attached = false;
+
+    const ptyId = session.ptyId;
+    session.ptyId = null;
+
+    this.clearScheduledFlush(session);
+    session.pendingChunks = [];
+    session.pendingBytes = 0;
+    window.cancelAnimationFrame(session.resizeRafId);
+    session.resizeObserver?.disconnect();
+    session.resizeObserver = null;
+    this.disposeWebgl(session);
+    session.term.dispose();
+    session.hostEl.remove();
+
+    if (ptyId) {
+      await ptyKill(ptyId).catch(() => {});
+    }
+  }
+
+  async destroyMany(tabIds: string[]): Promise<void> {
+    await Promise.all(tabIds.map((id) => this.destroy(id)));
+  }
+}
+
+export const terminalSessions = new TerminalSessionManager();

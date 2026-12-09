@@ -1,0 +1,51 @@
+import { memo, useEffect, useRef } from "react";
+import { RotateCw } from "lucide-react";
+import { terminalSessions } from "../lib/terminalSessions";
+import { useAppStore } from "../store/useAppStore";
+import type { TerminalTab } from "../types";
+
+interface TerminalViewportProps {
+  tab: TerminalTab;
+}
+
+export const TerminalViewport = memo(function TerminalViewport({
+  tab,
+}: TerminalViewportProps) {
+  const mountRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    const mountEl = mountRef.current;
+    if (!mountEl) return;
+
+    terminalSessions.attach(tab.id, tab.workspacePath, mountEl);
+    return () => {
+      terminalSessions.detach(tab.id);
+    };
+  }, [tab.id, tab.workspacePath]);
+
+  const handleRestart = () => {
+    useAppStore.getState().restartTab(tab.workspacePath, tab.id);
+  };
+
+  return (
+    <div className="relative flex h-full w-full flex-col bg-[#0d1015]">
+      <div ref={mountRef} className="min-h-0 flex-1 overflow-hidden" />
+      {tab.status === "exited" && (
+        <div className="flex items-center justify-between border-t border-zinc-800/80 bg-[#131720] px-4 py-2 text-xs text-zinc-400">
+          <span>
+            Shell encerrado
+            {tab.exitCode !== null ? ` (código ${tab.exitCode})` : ""}.
+          </span>
+          <button
+            type="button"
+            onClick={handleRestart}
+            className="inline-flex items-center gap-1.5 rounded-md bg-sky-500/15 px-2.5 py-1 font-medium text-sky-300 transition hover:bg-sky-500/25"
+          >
+            <RotateCw className="h-3.5 w-3.5" />
+            Reiniciar terminal
+          </button>
+        </div>
+      )}
+    </div>
+  );
+});

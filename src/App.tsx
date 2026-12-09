@@ -6,7 +6,7 @@ import { EmptyState } from "./components/EmptyState";
 import { RemoveWorktreeModal } from "./components/RemoveWorktreeModal";
 import { Sidebar } from "./components/Sidebar";
 import { TabBar } from "./components/TabBar";
-import { TerminalPane } from "./components/TerminalPane";
+import { TerminalViewport } from "./components/TerminalViewport";
 import { Toast } from "./components/Toast";
 import { baseName } from "./lib/paths";
 import { matchGlobalShortcut } from "./lib/shortcuts";
@@ -173,11 +173,8 @@ export function App() {
   const activeTabId = activeWorkspacePath
     ? (activeTabByWorkspace[activeWorkspacePath] ?? null)
     : null;
-
-  const allTabs = useMemo(
-    () => Object.values(tabsByWorkspace).flat(),
-    [tabsByWorkspace],
-  );
+  const activeTab =
+    activeWorkspaceTabs.find((t) => t.id === activeTabId) ?? null;
 
   if (!initialized) {
     return (
@@ -209,7 +206,9 @@ export function App() {
             />
 
             <div className="relative min-h-0 flex-1">
-              {activeWorkspaceTabs.length === 0 && (
+              {activeTab ? (
+                <TerminalViewport tab={activeTab} />
+              ) : (
                 <div className="flex h-full w-full flex-col items-center justify-center gap-3 text-xs text-zinc-500">
                   <Terminal className="h-7 w-7 text-zinc-600" />
                   <p>Nenhuma aba de terminal aberta neste workspace.</p>
@@ -225,17 +224,6 @@ export function App() {
                   </button>
                 </div>
               )}
-
-              {allTabs.map((tab) => (
-                <TerminalPane
-                  key={tab.id}
-                  tab={tab}
-                  isActive={
-                    tab.workspacePath === activeWorkspacePath &&
-                    tab.id === activeTabId
-                  }
-                />
-              ))}
             </div>
           </>
         )}

@@ -6,9 +6,9 @@ import {
   gitInspectRepo,
   gitRemoveWorktree,
   loadPersistedState,
-  ptyKill,
   savePersistedState,
 } from "../lib/tauri";
+import { terminalSessions } from "../lib/terminalSessions";
 import type { Project, RepoInfo, TerminalTab, WorktreeInfo } from "../types";
 
 interface AppStore {
@@ -57,12 +57,6 @@ interface AppStore {
   selectActiveWorkspaceTabByIndex: (index: number) => void;
 }
 
-const preKilledTabIds = new Set<string>();
-
-export function consumePreKilledTab(tabId: string): boolean {
-  return preKilledTabIds.delete(tabId);
-}
-
 function makeTab(workspacePath: string, existingCount: number): TerminalTab {
   return {
     id: `term_${crypto.randomUUID()}`,
@@ -70,7 +64,6 @@ function makeTab(workspacePath: string, existingCount: number): TerminalTab {
     title: `Terminal ${existingCount + 1}`,
     status: "running",
     exitCode: null,
-    restartNonce: 0,
   };
 }
 
@@ -131,18 +124,17 @@ function activateWorkspacePatch(
   };
 }
 
-async function killTabsForWorkspaces(
+function collectTabIds(
   tabsByWorkspace: Record<string, TerminalTab[]>,
   workspacePaths: Iterable<string>,
-): Promise<void> {
-  const kills: Promise<void>[] = [];
+): string[] {
+  const ids: string[] = [];
   for (const wsPath of workspacePaths) {
     for (const tab of tabsByWorkspace[wsPath] ?? []) {
-      preKilledTabIds.add(tab.id);
-      kills.push(ptyKill(tab.id).catch(() => {}));
+      ids.push(tab.id);
     }
   }
-  await Promise.all(kills);
+  return ids;
 }
 
 let toastTimer: number | null = null;
@@ -173,8 +165,6 @@ export const useAppStore = create<AppStore>((set, get) => ({
     try {
       const saved = await loadPersistedState();
 
-      // Canonicalize persisted paths and resolve initial workspace immediately
-      // without blocking first terminal on git inspections.
       const [canonicalProjects, canonicalLast] = await Promise.all([
         Promise.all(
           saved.projects.map(async (project) => {
@@ -187,7 +177,8 @@ export const useAppStore = create<AppStore>((set, get) => ({
           : Promise.resolve(null),
       ]);
 
-      const targetWorkspace = canonicalLast ?? canonicalProjects[0]?.path ?? null;
+      const targetWorkspace =
+        canonicalLast ?? canonicalProjects[0]?.path ?? null;
 
       set((state) => ({
         projects: canonicalProjects,
@@ -197,7 +188,6 @@ export const useAppStore = create<AppStore>((set, get) => ({
           : { activeWorkspacePath: null }),
       }));
 
-      // Inspect git repos in parallel in the background, committing once.
       if (canonicalProjects.length > 0) {
         const entries = await Promise.all(
           canonicalProjects.map(async (project) => {
@@ -267,7 +257,9 @@ export const useAppStore = create<AppStore>((set, get) => ({
       workspacePaths.add(wt.path);
     }
 
-    await killTabsForWorkspaces(state.tabsByWorkspace, workspacePaths);
+    await terminalSessions.destroyMany(
+      collectTabIds(state.tabsByWorkspace, workspacePaths),
+    );
 
     set((current) => {
       const nextProjects = current.projects.filter((p) => p.id !== projectId);
@@ -378,8 +370,10 @@ export const useAppStore = create<AppStore>((set, get) => ({
     const project = state.projects.find((p) => p.id === projectId);
     if (!project) return;
 
-    // Kill open terminals inside this worktree first so handles aren't locked.
-    await killTabsForWorkspaces(state.tabsByWorkspace, [worktreePath]);
+    // Destroy open sessions inside this worktree before git removes the directory.
+    await terminalSessions.destroyMany(
+      collectTabIds(state.tabsByWorkspace, [worktreePath]),
+    );
 
     await gitRemoveWorktree({
       repoPath: project.path,
@@ -458,6 +452,8 @@ export const useAppStore = create<AppStore>((set, get) => ({
   },
 
   closeTab: (workspacePath: string, tabId: string) => {
+    void terminalSessions.destroy(tabId);
+
     set((state) => {
       const currentTabs = state.tabsByWorkspace[workspacePath] ?? [];
       const idx = currentTabs.findIndex((t) => t.id === tabId);
@@ -514,10 +510,10 @@ export const useAppStore = create<AppStore>((set, get) => ({
           ...t,
           status: "running",
           exitCode: null,
-          restartNonce: t.restartNonce + 1,
         }),
       ),
     }));
+    terminalSessions.restart(tabId);
   },
 
   markTabExited: (
@@ -570,6 +566,10 @@ export const useAppStore = create<AppStore>((set, get) => ({
     }
   },
 }));
+
+terminalSessions.setExitHandler((workspacePath, tabId, exitCode) => {
+  useAppStore.getState().markTabExited(workspacePath, tabId, exitCode);
+});
 
 // Single serialized persistence pipeline reacting to persisted-state changes
 // only after initial hydration completes.
