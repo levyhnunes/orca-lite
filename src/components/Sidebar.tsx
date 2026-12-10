@@ -1,4 +1,4 @@
-import { memo } from "react";
+import { memo, useMemo } from "react";
 import {
   ChevronDown,
   ChevronRight,
@@ -14,6 +14,9 @@ import {
 } from "lucide-react";
 import { useShallow } from "zustand/react/shallow";
 import { useAppStore } from "../store/useAppStore";
+import { ProjectFilterMenu } from "./ProjectFilterMenu";
+
+export { PROJECT_FILTER_BUTTON_ID } from "./ProjectFilterMenu";
 import type { Project, RepoInfo, TerminalTab, WorktreeInfo } from "../types";
 
 interface SidebarProps {
@@ -250,6 +253,7 @@ export const Sidebar = memo(function Sidebar({
     collapsedProjects,
     activeWorkspacePath,
     tabsByWorkspace,
+    projectFilterIds,
   } = useAppStore(
     useShallow((s) => ({
       projects: s.projects,
@@ -257,8 +261,17 @@ export const Sidebar = memo(function Sidebar({
       collapsedProjects: s.collapsedProjects,
       activeWorkspacePath: s.activeWorkspacePath,
       tabsByWorkspace: s.tabsByWorkspace,
+      projectFilterIds: s.projectFilterIds,
     })),
   );
+
+  // No project checked in the filter = show every project.
+  const visibleProjects = useMemo(() => {
+    if (projectFilterIds.length === 0) return projects;
+    const selected = new Set(projectFilterIds);
+    const filtered = projects.filter((p) => selected.has(p.id));
+    return filtered.length > 0 ? filtered : projects;
+  }, [projects, projectFilterIds]);
 
   return (
     <aside className="flex h-full w-64 shrink-0 select-none flex-col border-r border-line-subtle bg-sidebar">
@@ -292,17 +305,21 @@ export const Sidebar = memo(function Sidebar({
         </div>
       </div>
 
-      <div className="flex-1 space-y-1 overflow-y-auto px-2 py-2.5">
-        <div className="px-2 pb-1 text-[10px] font-semibold uppercase tracking-wider text-fg-muted">
+      <div className="flex shrink-0 items-center justify-between pt-2.5 pr-3 pb-1 pl-4">
+        <span className="text-[10px] font-semibold uppercase tracking-wider text-fg-muted">
           Projetos
-        </div>
+        </span>
+        <ProjectFilterMenu />
+      </div>
+
+      <div className="flex-1 space-y-1 overflow-y-auto px-2 pb-2.5">
 
         {projects.length === 0 ? (
           <div className="px-2 py-6 text-center text-xs text-fg-muted">
             Nenhum projeto adicionado ainda.
           </div>
         ) : (
-          projects.map((project) => (
+          visibleProjects.map((project) => (
             <ProjectItem
               key={project.id}
               project={project}

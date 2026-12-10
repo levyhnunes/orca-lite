@@ -30,6 +30,8 @@ interface AppStore {
   initialized: boolean;
   theme: ThemeId;
   terminalDefaultTheme: boolean;
+  /** Project ids selected in the sidebar filter; empty = show every project. */
+  projectFilterIds: string[];
   projects: Project[];
   repoInfoByProjectId: Record<string, RepoInfo>;
   collapsedProjects: Record<string, boolean>;
@@ -41,6 +43,8 @@ interface AppStore {
   hydrate: () => Promise<void>;
   setTheme: (theme: ThemeId) => void;
   setTerminalDefaultTheme: (useDefault: boolean) => void;
+  toggleProjectFilter: (projectId: string) => void;
+  clearProjectFilter: () => void;
   showToast: (message: string) => void;
 
   addProject: (folderPath: string) => Promise<void>;
@@ -144,6 +148,13 @@ function activateWorkspacePatch(
   };
 }
 
+/** Adds a project to an active sidebar filter so selecting it never hides it. */
+function revealInFilter(filterIds: string[], projectId: string): string[] {
+  return filterIds.length === 0 || filterIds.includes(projectId)
+    ? filterIds
+    : [...filterIds, projectId];
+}
+
 function collectTabIds(
   tabsByWorkspace: Record<string, TerminalTab[]>,
   workspacePaths: Iterable<string>,
@@ -165,6 +176,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
   initialized: false,
   theme: INITIAL_THEME_PREFS.theme,
   terminalDefaultTheme: INITIAL_THEME_PREFS.terminalDefaultTheme,
+  projectFilterIds: [],
   projects: [],
   repoInfoByProjectId: {},
   collapsedProjects: {},
@@ -182,6 +194,20 @@ export const useAppStore = create<AppStore>((set, get) => ({
       state.terminalDefaultTheme === useDefault
         ? state
         : { terminalDefaultTheme: useDefault },
+    );
+  },
+
+  toggleProjectFilter: (projectId: string) => {
+    set((state) => ({
+      projectFilterIds: state.projectFilterIds.includes(projectId)
+        ? state.projectFilterIds.filter((id) => id !== projectId)
+        : [...state.projectFilterIds, projectId],
+    }));
+  },
+
+  clearProjectFilter: () => {
+    set((state) =>
+      state.projectFilterIds.length === 0 ? state : { projectFilterIds: [] },
     );
   },
 
@@ -225,6 +251,9 @@ export const useAppStore = create<AppStore>((set, get) => ({
       set((state) => ({
         theme: resolvedTheme,
         terminalDefaultTheme: resolvedTerminalDefault,
+        projectFilterIds: (saved.projectFilterIds ?? []).filter((id) =>
+          canonicalProjects.some((p) => p.id === id),
+        ),
         projects: canonicalProjects,
         initialized: true,
         ...(targetWorkspace
@@ -273,6 +302,9 @@ export const useAppStore = create<AppStore>((set, get) => ({
 
     const existing = get().projects.find((p) => p.path === canonical);
     if (existing) {
+      set((state) => ({
+        projectFilterIds: revealInFilter(state.projectFilterIds, existing.id),
+      }));
       get().selectWorkspace(existing.path);
       get().showToast(`Projeto "${existing.name}" já está na lista.`);
       return;
@@ -286,6 +318,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
 
     set((state) => ({
       projects: [...state.projects, project],
+      projectFilterIds: revealInFilter(state.projectFilterIds, project.id),
       ...activateWorkspacePatch(state, project.path),
     }));
 
@@ -320,15 +353,24 @@ export const useAppStore = create<AppStore>((set, get) => ({
       const nextRepoInfo = omitKeys(current.repoInfoByProjectId, [projectId]);
       const nextCollapsed = omitKeys(current.collapsedProjects, [projectId]);
 
+      const nextFilterIds = current.projectFilterIds.includes(projectId)
+        ? current.projectFilterIds.filter((id) => id !== projectId)
+        : current.projectFilterIds;
+
       const shouldFallback =
         current.activeWorkspacePath !== null &&
         workspacePaths.has(current.activeWorkspacePath);
+      // Fall back to a project the sidebar filter still shows.
+      const fallbackProject =
+        nextProjects.find((p) => nextFilterIds.includes(p.id)) ??
+        nextProjects[0];
       const nextActive = shouldFallback
-        ? (nextProjects[0]?.path ?? null)
+        ? (fallbackProject?.path ?? null)
         : current.activeWorkspacePath;
 
       const base = {
         projects: nextProjects,
+        projectFilterIds: nextFilterIds,
         repoInfoByProjectId: nextRepoInfo,
         collapsedProjects: nextCollapsed,
         tabsByWorkspace: nextTabsByWorkspace,
@@ -674,7 +716,8 @@ useAppStore.subscribe((state, prev) => {
     state.projects === prev.projects &&
     state.activeWorkspacePath === prev.activeWorkspacePath &&
     state.theme === prev.theme &&
-    state.terminalDefaultTheme === prev.terminalDefaultTheme
+    state.terminalDefaultTheme === prev.terminalDefaultTheme &&
+    state.projectFilterIds === prev.projectFilterIds
   ) {
     return;
   }
@@ -684,6 +727,7 @@ useAppStore.subscribe((state, prev) => {
     lastWorkspacePath: state.activeWorkspacePath,
     theme: state.theme,
     terminalDefaultTheme: state.terminalDefaultTheme,
+    projectFilterIds: state.projectFilterIds,
   };
   persistQueue = persistQueue
     .then(() => savePersistedState(snapshot))

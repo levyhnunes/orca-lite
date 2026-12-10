@@ -23,6 +23,9 @@ pub struct PersistedState {
     pub theme: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub terminal_default_theme: bool,
+    /// Project ids selected in the sidebar filter; empty = show every project.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub project_filter_ids: Vec<String>,
 }
 
 fn state_file_path(app: &AppHandle) -> Result<PathBuf, String> {
@@ -94,6 +97,7 @@ mod tests {
         assert_eq!(state.projects[0].emoji, None);
         assert_eq!(state.theme, None);
         assert!(!state.terminal_default_theme);
+        assert!(state.project_filter_ids.is_empty());
     }
 
     #[test]
@@ -116,6 +120,7 @@ mod tests {
             last_workspace_path: Some("/tmp/orca-lite".into()),
             theme: Some("nordic".into()),
             terminal_default_theme: true,
+            project_filter_ids: vec!["proj_1".into()],
         };
 
         let json = serde_json::to_string(&state).expect("should serialize");
@@ -123,10 +128,12 @@ mod tests {
         assert!(!json.contains("\"emoji\":null"));
         assert!(json.contains("\"theme\":\"nordic\""));
         assert!(json.contains("\"terminalDefaultTheme\":true"));
+        assert!(json.contains("\"projectFilterIds\":[\"proj_1\"]"));
 
         let parsed: PersistedState = serde_json::from_str(&json).expect("should deserialize");
         assert_eq!(parsed.projects, state.projects);
         assert_eq!(parsed.theme.as_deref(), Some("nordic"));
         assert!(parsed.terminal_default_theme);
+        assert_eq!(parsed.project_filter_ids, vec!["proj_1".to_string()]);
     }
 }

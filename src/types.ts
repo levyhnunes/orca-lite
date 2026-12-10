@@ -12,6 +12,8 @@ export interface PersistedState {
   lastWorkspacePath: string | null;
   theme?: ThemeId;
   terminalDefaultTheme?: boolean;
+  /** Project ids selected in the sidebar filter; empty = show every project. */
+  projectFilterIds?: string[];
 }
 
 export interface WorktreeInfo {

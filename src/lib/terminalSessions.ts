@@ -159,6 +159,20 @@ class TerminalSessionManager {
   private onExitCallback: ExitCallback | null = null;
   private currentTheme: ITheme = {};
 
+  /**
+   * Pastes text into the attached (visible) terminal, the same way a clipboard paste
+   * would (bracketed paste when the app enabled it). Returns false when none is attached.
+   */
+  pasteIntoActive(text: string): boolean {
+    for (const session of this.sessions.values()) {
+      if (session.disposed || !session.attached || !session.opened) continue;
+      session.term.paste(text);
+      session.term.focus();
+      return true;
+    }
+    return false;
+  }
+
   setExitHandler(cb: ExitCallback): void {
     this.onExitCallback = cb;
   }

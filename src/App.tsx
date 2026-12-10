@@ -1,18 +1,20 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Plus, Terminal } from "lucide-react";
+import { listen, TauriEvent } from "@tauri-apps/api/event";
 import { useShallow } from "zustand/react/shallow";
 import { CreateWorktreeModal } from "./components/CreateWorktreeModal";
 import { EmptyState } from "./components/EmptyState";
 import { ProjectEmojiModal } from "./components/ProjectEmojiModal";
 import { RemoveWorktreeModal } from "./components/RemoveWorktreeModal";
-import { Sidebar } from "./components/Sidebar";
+import { PROJECT_FILTER_BUTTON_ID, Sidebar } from "./components/Sidebar";
 import { TabBar } from "./components/TabBar";
 import { TerminalViewport } from "./components/TerminalViewport";
 import { ThemeModal } from "./components/ThemeModal";
 import { Toast } from "./components/Toast";
-import { baseName } from "./lib/paths";
+import { baseName, shellEscapePath } from "./lib/paths";
 import { matchGlobalShortcut } from "./lib/shortcuts";
 import { pickFolder } from "./lib/tauri";
+import { terminalSessions } from "./lib/terminalSessions";
 import { useAppStore } from "./store/useAppStore";
 import type { Project, TerminalTab, WorktreeInfo } from "./types";
 
@@ -100,6 +102,31 @@ export function App() {
     setRemoveWtTarget(null);
   }, []);
 
+  // Files dropped on the window are pasted into the visible terminal as escaped paths,
+  // like native macOS terminals (Claude Code reads dropped screenshots this way).
+  // Tauri intercepts native file drops, so HTML drop events never see them.
+  useEffect(() => {
+    let unlisten: (() => void) | undefined;
+    let disposed = false;
+    listen<{ paths: string[] }>(TauriEvent.DRAG_DROP, (event) => {
+      if (modalOpenRef.current) return;
+      const { paths } = event.payload;
+      if (paths.length === 0) return;
+      terminalSessions.pasteIntoActive(
+        `${paths.map(shellEscapePath).join(" ")} `,
+      );
+    })
+      .then((fn) => {
+        if (disposed) fn();
+        else unlisten = fn;
+      })
+      .catch((err) => console.error("Failed to listen for file drops:", err));
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, []);
+
   // Single capture-phase shortcut listener intercepts global Cmd shortcuts
   // before xterm receives them, without coupling to xterm internals.
   useEffect(() => {
@@ -124,6 +151,17 @@ export function App() {
         e.preventDefault();
         e.stopPropagation();
         handleAddProject();
+        return;
+      }
+
+      if (shortcut.type === "openProjectFilter") {
+        // A programmatic click (detail 0) opens the menu with the project list expanded.
+        const button = document.getElementById(PROJECT_FILTER_BUTTON_ID);
+        if (button) {
+          e.preventDefault();
+          e.stopPropagation();
+          button.click();
+        }
         return;
       }
 
@@ -179,7 +217,9 @@ export function App() {
           branch: repoInfo?.currentBranch ?? null,
         };
       }
-      const wt = repoInfo?.worktrees.find((w) => w.path === activeWorkspacePath);
+      const wt = repoInfo?.worktrees.find(
+        (w) => w.path === activeWorkspacePath,
+      );
       if (wt) {
         return {
           name: project.name,
