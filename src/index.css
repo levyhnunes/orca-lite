@@ -202,12 +202,10 @@ body,
   background: var(--scrollbar-thumb-hover);
 }
 
-/* xterm padding and clean viewport */
+/* xterm clean viewport (padding lives on mount container so viewport matches canvas height) */
 .xterm {
   height: 100%;
   width: 100%;
-  padding: 8px 10px 6px 12px;
-  box-sizing: border-box;
 }
 
 .xterm-viewport {

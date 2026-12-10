@@ -11,6 +11,121 @@ import {
 } from "./tauri";
 
 const BACKGROUND_FLUSH_MS = 120;
+const WHEEL_GESTURE_GAP_MS = 200;
+const IS_MAC =
+  typeof navigator !== "undefined" &&
+  /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent);
+// xterm CoreMouseButton.WHEEL / CoreMouseAction.UP|DOWN (const enums, not exported).
+const MOUSE_BUTTON_WHEEL = 4;
+const MOUSE_ACTION_UP = 0;
+const MOUSE_ACTION_DOWN = 1;
+
+interface MouseReportCoords {
+  col: number;
+  row: number;
+  x: number;
+  y: number;
+}
+
+/**
+ * Private xterm internals used by the wheel handler. xterm is pinned to ~5.5 in
+ * package.json because of this; if a release renames them, the handler falls back
+ * to xterm's native wheel behavior.
+ */
+interface XtermWheelInternals {
+  screenElement: HTMLElement;
+  viewport: { getLinesScrolled(ev: WheelEvent): number };
+  _mouseService: {
+    getMouseReportCoords(
+      ev: MouseEvent,
+      el: HTMLElement,
+    ): MouseReportCoords | undefined;
+  };
+  coreMouseService: {
+    readonly areMouseEventsActive: boolean;
+    triggerMouseEvent(
+      e: MouseReportCoords & {
+        button: number;
+        action: number;
+        ctrl: boolean;
+        alt: boolean;
+        shift: boolean;
+      },
+    ): boolean;
+  };
+}
+
+function resolveWheelInternals(term: Terminal): XtermWheelInternals | null {
+  const core = (term as unknown as { _core?: Partial<XtermWheelInternals> })
+    ._core;
+  return core?.screenElement &&
+    core.viewport &&
+    core._mouseService &&
+    core.coreMouseService
+    ? (core as XtermWheelInternals)
+    : null;
+}
+
+/**
+ * Wheel handling, by terminal state:
+ * - App enabled mouse tracking (Claude Code, htop, vim with mouse=a): send one wheel
+ *   report per scrolled line. xterm 5.5 sends a single report per wheel event no
+ *   matter how many lines it represents, so TUIs that scroll their own content feel
+ *   very slow.
+ * - Alternate buffer without mouse tracking (less, man, vim): send one arrow key per
+ *   line, like xterm does natively.
+ * - Normal buffer: scrollLines() instead of DOM scrollTop, avoiding WKWebView's
+ *   integer scrollTop truncation.
+ * In every state the first tick of a gesture moves at least one line, like native
+ * terminals. Line counts come from xterm's own getLinesScrolled (scroll sensitivity,
+ * fast-scroll modifier, real cell height, fractional remainder).
+ */
+function createWheelHandler(term: Terminal): (ev: WheelEvent) => boolean {
+  let core: XtermWheelInternals | null | undefined; // resolved on first event (after open)
+  let lastWheelTime = -Infinity;
+
+  return (ev) => {
+    if (ev.ctrlKey) return false;
+    if (ev.deltaY === 0 || ev.shiftKey) return true;
+
+    if (core === undefined) core = resolveWheelInternals(term);
+    if (!core) return true;
+
+    const newGesture = ev.timeStamp - lastWheelTime > WHEEL_GESTURE_GAP_MS;
+    lastWheelTime = ev.timeStamp;
+    let lines = Math.trunc(core.viewport.getLinesScrolled(ev)); // line/page modes can be fractional
+    if (lines === 0 && newGesture) lines = Math.sign(ev.deltaY);
+    if (ev.cancelable) ev.preventDefault();
+    if (lines === 0) return false;
+
+    const count = Math.min(Math.abs(lines), term.rows);
+
+    if (!core.coreMouseService.areMouseEventsActive) {
+      if (term.buffer.active.type === "normal") {
+        term.scrollLines(lines);
+      } else {
+        const prefix = term.modes.applicationCursorKeysMode ? "\x1bO" : "\x1b[";
+        term.input((prefix + (lines < 0 ? "A" : "B")).repeat(count), true);
+      }
+      return false;
+    }
+
+    const pos = core._mouseService.getMouseReportCoords(ev, core.screenElement);
+    if (!pos) return false;
+    const report = {
+      ...pos,
+      button: MOUSE_BUTTON_WHEEL,
+      action: lines < 0 ? MOUSE_ACTION_UP : MOUSE_ACTION_DOWN,
+      ctrl: ev.ctrlKey,
+      alt: ev.altKey,
+      shift: ev.shiftKey,
+    };
+    for (let i = 0; i < count; i++) {
+      core.coreMouseService.triggerMouseEvent(report);
+    }
+    return false;
+  };
+}
 
 export type ExitCallback = (
   workspacePath: string,
@@ -77,6 +192,9 @@ class TerminalSessionManager {
       fontSize: 13,
       lineHeight: 1.25,
       scrollback: 10000,
+      scrollSensitivity: IS_MAC ? 3 : 1,
+      fastScrollSensitivity: 5,
+      smoothScrollDuration: 0,
       macOptionIsMeta: true,
       allowProposedApi: true,
       theme: this.currentTheme,
@@ -131,6 +249,8 @@ class TerminalSessionManager {
       flushHandle: null,
       flushMode: null,
     };
+
+    term.attachCustomWheelEventHandler(createWheelHandler(term));
 
     term.onData((data) => {
       if (!session.disposed && session.ptyId) {

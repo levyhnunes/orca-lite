@@ -29,7 +29,10 @@ export const TerminalViewport = memo(function TerminalViewport({
 
   return (
     <div className="relative flex h-full w-full flex-col bg-terminal">
-      <div ref={mountRef} className="min-h-0 flex-1 overflow-hidden" />
+      <div
+        ref={mountRef}
+        className="min-h-0 flex-1 overflow-hidden pt-2 pr-2.5 pb-1.5 pl-3"
+      />
       {tab.status === "exited" && (
         <div className="flex items-center justify-between border-t border-line-subtle bg-header px-4 py-2 text-xs text-fg-muted">
           <span>
