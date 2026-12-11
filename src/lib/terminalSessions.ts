@@ -20,6 +20,21 @@ const MOUSE_BUTTON_WHEEL = 4;
 const MOUSE_ACTION_UP = 0;
 const MOUSE_ACTION_DOWN = 1;
 
+// Mouse-tracking TUIs (Claude Code, vim, htop, tmux) typically scroll ~3 lines per wheel report.
+const LINES_PER_MOUSE_REPORT = 3;
+// On macOS, WKWebView sends small pixel deltas (~4-12px) for slow mouse wheel notches and ramps
+// aggressively (80-250px+) via HID acceleration on fast spins. Apply gentle low-speed gain, then
+// C1-smooth logarithmic compression above `knee` so fast wheel spins stay controllable.
+const NORMAL_PIXEL_GAIN = IS_MAC ? 2.5 : 1;
+const NORMAL_KNEE = 4;
+const NORMAL_MAX_LINES = 16;
+
+const TUI_PIXEL_GAIN = IS_MAC ? 1.8 : 1 / LINES_PER_MOUSE_REPORT;
+const TUI_KNEE = 1;
+const TUI_MAX_REPORTS = 4;
+
+const FAST_SCROLL_MULTIPLIER = 3;
+
 interface MouseReportCoords {
   col: number;
   row: number;
@@ -34,7 +49,6 @@ interface MouseReportCoords {
  */
 interface XtermWheelInternals {
   screenElement: HTMLElement;
-  viewport: { getLinesScrolled(ev: WheelEvent): number };
   _mouseService: {
     getMouseReportCoords(
       ev: MouseEvent,
@@ -58,31 +72,42 @@ interface XtermWheelInternals {
 function resolveWheelInternals(term: Terminal): XtermWheelInternals | null {
   const core = (term as unknown as { _core?: Partial<XtermWheelInternals> })
     ._core;
-  return core?.screenElement &&
-    core.viewport &&
-    core._mouseService &&
-    core.coreMouseService
+  return core?.screenElement && core._mouseService && core.coreMouseService
     ? (core as XtermWheelInternals)
     : null;
 }
 
 /**
+ * Linear up to `knee`, then C1-smooth logarithmic compression up to `max`.
+ * Keeps slow/moderate scrolling responsive while taming macOS mouse-wheel acceleration spikes.
+ */
+function compressWheelMagnitude(
+  magnitude: number,
+  knee: number,
+  max: number,
+): number {
+  if (magnitude <= knee) return magnitude;
+  return Math.min(max, knee * (1 + Math.log(magnitude / knee)));
+}
+
+/**
  * Wheel handling, by terminal state:
- * - App enabled mouse tracking (Claude Code, htop, vim with mouse=a): send one wheel
- *   report per scrolled line. xterm 5.5 sends a single report per wheel event no
- *   matter how many lines it represents, so TUIs that scroll their own content feel
- *   very slow.
+ * - App enabled mouse tracking (Claude Code, htop, vim with mouse=a): convert wheel
+ *   deltas into compressed wheel reports (accounting for TUIs scrolling ~3 lines per
+ *   report) and cap bursts so fast mouse-wheel spins don't jump multiple screens.
  * - Alternate buffer without mouse tracking (less, man, vim): send one arrow key per
  *   line, like xterm does natively.
  * - Normal buffer: scrollLines() instead of DOM scrollTop, avoiding WKWebView's
  *   integer scrollTop truncation.
- * In every state the first tick of a gesture moves at least one line, like native
- * terminals. Line counts come from xterm's own getLinesScrolled (scroll sensitivity,
- * fast-scroll modifier, real cell height, fractional remainder).
+ * Maintains its own fractional accumulator, reset on gesture gaps, direction changes,
+ * and mode switches, with an immediate 1-step response on fresh gestures/reversals.
  */
 function createWheelHandler(term: Terminal): (ev: WheelEvent) => boolean {
   let core: XtermWheelInternals | null | undefined; // resolved on first event (after open)
   let lastWheelTime = -Infinity;
+  let lastDirection = 0;
+  let lastMouseTracking = false;
+  let remainder = 0;
 
   return (ev) => {
     if (ev.ctrlKey) return false;
@@ -91,37 +116,99 @@ function createWheelHandler(term: Terminal): (ev: WheelEvent) => boolean {
     if (core === undefined) core = resolveWheelInternals(term);
     if (!core) return true;
 
+    const dir = Math.sign(ev.deltaY);
+    const isMouseTracking = core.coreMouseService.areMouseEventsActive;
     const newGesture = ev.timeStamp - lastWheelTime > WHEEL_GESTURE_GAP_MS;
+    const directionChanged = lastDirection !== 0 && dir !== lastDirection;
+    const modeChanged = isMouseTracking !== lastMouseTracking;
+
+    if (newGesture || directionChanged || modeChanged) {
+      remainder = 0;
+    }
     lastWheelTime = ev.timeStamp;
-    let lines = Math.trunc(core.viewport.getLinesScrolled(ev)); // line/page modes can be fractional
-    if (lines === 0 && newGesture) lines = Math.sign(ev.deltaY);
+    lastDirection = dir;
+    lastMouseTracking = isMouseTracking;
+
+    const rows = Math.max(1, term.rows);
+    const rowHeight =
+      core.screenElement.clientHeight > 0
+        ? core.screenElement.clientHeight / rows
+        : (term.options.fontSize ?? 13) * (term.options.lineHeight ?? 1.25);
+
+    const absDelta = Math.abs(ev.deltaY);
+    const fastBoost = ev.altKey ? FAST_SCROLL_MULTIPLIER : 1;
+
+    let step: number;
+    let maxPerEvent: number;
+
+    if (ev.deltaMode === WheelEvent.DOM_DELTA_PAGE) {
+      maxPerEvent = isMouseTracking
+        ? Math.max(1, Math.ceil(rows / LINES_PER_MOUSE_REPORT))
+        : rows;
+      step = Math.min(maxPerEvent, absDelta * maxPerEvent);
+    } else {
+      const knee = isMouseTracking ? TUI_KNEE : NORMAL_KNEE;
+      const baseMax = isMouseTracking
+        ? TUI_MAX_REPORTS
+        : Math.min(NORMAL_MAX_LINES, rows);
+      maxPerEvent = ev.altKey
+        ? Math.min(baseMax * FAST_SCROLL_MULTIPLIER, rows)
+        : baseMax;
+
+      let rawUnits: number;
+      if (ev.deltaMode === WheelEvent.DOM_DELTA_PIXEL) {
+        const gain = isMouseTracking ? TUI_PIXEL_GAIN : NORMAL_PIXEL_GAIN;
+        rawUnits = (absDelta * gain) / rowHeight;
+      } else {
+        // DOM_DELTA_LINE: deltaY is already expressed in lines.
+        rawUnits = isMouseTracking
+          ? absDelta / LINES_PER_MOUSE_REPORT
+          : absDelta;
+      }
+
+      step = compressWheelMagnitude(rawUnits * fastBoost, knee, maxPerEvent);
+    }
+
+    remainder += dir * step;
+    let units = Math.trunc(remainder);
+    if (units === 0 && (newGesture || directionChanged)) {
+      units = dir;
+      remainder = 0;
+    } else if (Math.abs(units) > maxPerEvent) {
+      units = dir * maxPerEvent;
+      remainder = 0;
+    } else {
+      remainder -= units;
+    }
+
     if (ev.cancelable) ev.preventDefault();
-    if (lines === 0) return false;
+    if (units === 0) return false;
 
-    const count = Math.min(Math.abs(lines), term.rows);
+    const count = Math.abs(units);
 
-    if (!core.coreMouseService.areMouseEventsActive) {
+    if (!isMouseTracking) {
       if (term.buffer.active.type === "normal") {
-        term.scrollLines(lines);
+        term.scrollLines(units);
       } else {
         const prefix = term.modes.applicationCursorKeysMode ? "\x1bO" : "\x1b[";
-        term.input((prefix + (lines < 0 ? "A" : "B")).repeat(count), true);
+        term.input((prefix + (units < 0 ? "A" : "B")).repeat(count), true);
       }
       return false;
     }
 
     const pos = core._mouseService.getMouseReportCoords(ev, core.screenElement);
     if (!pos) return false;
-    const report = {
-      ...pos,
-      button: MOUSE_BUTTON_WHEEL,
-      action: lines < 0 ? MOUSE_ACTION_UP : MOUSE_ACTION_DOWN,
-      ctrl: ev.ctrlKey,
-      alt: ev.altKey,
-      shift: ev.shiftKey,
-    };
+    const action = units < 0 ? MOUSE_ACTION_UP : MOUSE_ACTION_DOWN;
     for (let i = 0; i < count; i++) {
-      core.coreMouseService.triggerMouseEvent(report);
+      // Fresh object each iteration: xterm's triggerMouseEvent mutates col/row in place.
+      core.coreMouseService.triggerMouseEvent({
+        ...pos,
+        button: MOUSE_BUTTON_WHEEL,
+        action,
+        ctrl: ev.ctrlKey,
+        alt: ev.altKey,
+        shift: ev.shiftKey,
+      });
     }
     return false;
   };
@@ -206,8 +293,8 @@ class TerminalSessionManager {
       fontSize: 13,
       lineHeight: 1.25,
       scrollback: 10000,
-      scrollSensitivity: IS_MAC ? 3 : 1,
-      fastScrollSensitivity: 5,
+      scrollSensitivity: IS_MAC ? 2 : 1,
+      fastScrollSensitivity: FAST_SCROLL_MULTIPLIER,
       smoothScrollDuration: 0,
       macOptionIsMeta: true,
       allowProposedApi: true,
