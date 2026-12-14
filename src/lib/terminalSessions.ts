@@ -375,6 +375,14 @@ class TerminalSessionManager {
       macOptionIsMeta: true,
       allowProposedApi: true,
       theme: this.currentTheme,
+      // OSC 8 hyperlinks (e.g. links printed by gh / Claude Code). Without this,
+      // xterm falls back to a window.confirm() "potentially dangerous" prompt.
+      linkHandler: {
+        activate: (_event, uri) => {
+          if (/^https?:\/\//i.test(uri)) openExternalUrl(uri);
+        },
+        allowNonHttpProtocols: false,
+      },
     });
 
     const fitAddon = new FitAddon();
