@@ -6,7 +6,6 @@ import {
   useRef,
   useState,
   type KeyboardEvent as ReactKeyboardEvent,
-  type PointerEvent as ReactPointerEvent,
 } from "react";
 import {
   Check,
@@ -29,6 +28,7 @@ import {
   gitPendingChanges,
   gitWorkingDiff,
 } from "../lib/tauri";
+import { useHorizontalResize } from "../lib/useHorizontalResize";
 import type {
   GitCommitDetail,
   GitCommitSummary,
@@ -41,41 +41,102 @@ type GitPanelTab = "changes" | "history";
 
 const COMMITS_PAGE_SIZE = 50;
 const MIN_PANEL_WIDTH = 400;
-const COMPACT_THRESHOLD = 660;
-const DEFAULT_PANEL_WIDTH = 720;
 
-interface GitPanelProps {
+class LruCache<K, V> {
+  private map = new Map<K, V>();
+  constructor(private readonly maxEntries: number) {}
+
+  get(key: K): V | undefined {
+    const value = this.map.get(key);
+    if (value === undefined) return undefined;
+    this.map.delete(key);
+    this.map.set(key, value);
+    return value;
+  }
+
+  set(key: K, value: V): void {
+    if (this.map.has(key)) {
+      this.map.delete(key);
+    } else if (this.map.size >= this.maxEntries) {
+      const oldest = this.map.keys().next().value;
+      if (oldest !== undefined) this.map.delete(oldest);
+    }
+    this.map.set(key, value);
+  }
+}
+
+// Immutable commit data survives workspace switches, refreshes, and panel toggles
+// while staying strictly bounded in memory.
+const commitDetailCache = new LruCache<string, GitCommitDetail>(40);
+const commitDiffCache = new LruCache<string, GitDiffResult>(40);
+
+function pluralizeFiles(count: number): string {
+  return count === 1 ? "1 arquivo alterado" : `${count} arquivos alterados`;
+}
+
+interface CommitRowProps {
+  commit: GitCommitSummary;
+  isSelected: boolean;
+  onSelect: (hash: string) => void;
+}
+
+const CommitRow = memo(function CommitRow({
+  commit,
+  isSelected,
+  onSelect,
+}: CommitRowProps) {
+  const { relativeTime, tooltip } = useMemo(
+    () => ({
+      relativeTime: formatRelativeTime(commit.timestamp),
+      tooltip: `${commit.subject}\n${commit.author} • ${formatAbsoluteTime(commit.timestamp)}`,
+    }),
+    [commit.author, commit.subject, commit.timestamp],
+  );
+
+  return (
+    <button
+      type="button"
+      onClick={() => onSelect(commit.hash)}
+      title={tooltip}
+      className={`flex w-full flex-col gap-1 border-b border-line-subtle/60 px-2.5 py-2 text-left transition ${
+        isSelected
+          ? "bg-accent-soft text-fg"
+          : "text-fg-secondary hover:bg-surface-hover hover:text-fg"
+      }`}
+    >
+      <span className="line-clamp-2 text-xs font-medium leading-snug">
+        {commit.subject}
+      </span>
+      <span className="flex items-center gap-1 truncate text-[10.5px] text-fg-muted">
+        <span className="truncate">{commit.author}</span>
+        <span>•</span>
+        <span className="shrink-0">{relativeTime}</span>
+      </span>
+    </button>
+  );
+});
+
+interface GitPanelContentProps {
   workspacePath: string;
   branchName: string | null;
+  activeTab: GitPanelTab;
+  onChangeTab: (tab: GitPanelTab) => void;
   expanded: boolean;
   onToggleExpand: () => void;
   onRefreshRepo: () => void;
   onClose: () => void;
 }
 
-function getDefaultWidth(): number {
-  if (typeof window === "undefined") return DEFAULT_PANEL_WIDTH;
-  return Math.max(
-    MIN_PANEL_WIDTH,
-    Math.min(820, Math.round(window.innerWidth * 0.54)),
-  );
-}
-
-function pluralizeFiles(count: number): string {
-  return count === 1 ? "1 arquivo alterado" : `${count} arquivos alterados`;
-}
-
-export const GitPanel = memo(function GitPanel({
+const GitPanelContent = memo(function GitPanelContent({
   workspacePath,
   branchName,
+  activeTab,
+  onChangeTab,
   expanded,
   onToggleExpand,
   onRefreshRepo,
   onClose,
-}: GitPanelProps) {
-  const [activeTab, setActiveTab] = useState<GitPanelTab>("changes");
-  const [panelWidth, setPanelWidth] = useState<number>(getDefaultWidth);
-
+}: GitPanelContentProps) {
   // Pending changes state
   const [pendingFiles, setPendingFiles] = useState<GitFileChange[]>([]);
   const [pendingLoading, setPendingLoading] = useState(true);
@@ -83,9 +144,6 @@ export const GitPanel = memo(function GitPanel({
   const [selectedPendingPath, setSelectedPendingPath] = useState<string | null>(
     null,
   );
-  const [pendingDiff, setPendingDiff] = useState<GitDiffResult | null>(null);
-  const [pendingDiffLoading, setPendingDiffLoading] = useState(false);
-  const [pendingDiffError, setPendingDiffError] = useState<string | null>(null);
 
   // History state
   const [commits, setCommits] = useState<GitCommitSummary[]>([]);
@@ -98,136 +156,63 @@ export const GitPanel = memo(function GitPanel({
   const [selectedCommitHash, setSelectedCommitHash] = useState<string | null>(
     null,
   );
-  const [commitDetail, setCommitDetail] = useState<GitCommitDetail | null>(null);
+  const [commitDetail, setCommitDetail] = useState<GitCommitDetail | null>(
+    null,
+  );
   const [commitDetailLoading, setCommitDetailLoading] = useState(false);
   const [commitDetailError, setCommitDetailError] = useState<string | null>(
     null,
   );
-
   const [selectedCommitFilePath, setSelectedCommitFilePath] = useState<
     string | null
   >(null);
-  const [commitDiff, setCommitDiff] = useState<GitDiffResult | null>(null);
-  const [commitDiffLoading, setCommitDiffLoading] = useState(false);
-  const [commitDiffError, setCommitDiffError] = useState<string | null>(null);
+
+  // Shared diff state for whichever tab is active
+  const [diffResult, setDiffResult] = useState<GitDiffResult | null>(null);
+  const [diffLoading, setDiffLoading] = useState(false);
+  const [diffError, setDiffError] = useState<string | null>(null);
 
   const [copiedHash, setCopiedHash] = useState<string | null>(null);
   const [refreshTick, setRefreshTick] = useState(0);
+  const historyLoadMoreRef = useRef(0);
 
-  // Immutable commit caches scoped to this panel instance (cleared on workspace change / refresh)
-  const commitDetailCacheRef = useRef<Map<string, GitCommitDetail>>(new Map());
-  const commitDiffCacheRef = useRef<Map<string, GitDiffResult>>(new Map());
-
-  // Monotonic request guards to ignore stale responses
-  const pendingReqRef = useRef(0);
-  const pendingDiffReqRef = useRef(0);
-  const historyReqRef = useRef(0);
-  const commitDetailReqRef = useRef(0);
-  const commitDiffReqRef = useRef(0);
-
-  const panelRef = useRef<HTMLElement | null>(null);
-  const dragCleanupRef = useRef<(() => void) | null>(null);
-
-  // Reset caches & selections when workspace changes
+  // Load pending changes on mount & manual refresh
   useEffect(() => {
-    commitDetailCacheRef.current.clear();
-    commitDiffCacheRef.current.clear();
-    setPendingFiles([]);
-    setSelectedPendingPath(null);
-    setPendingDiff(null);
-    setPendingError(null);
-    setCommits([]);
-    setCommitsHasMore(false);
-    setCommitsLoaded(false);
-    setCommitsError(null);
-    setSelectedCommitHash(null);
-    setCommitDetail(null);
-    setSelectedCommitFilePath(null);
-    setCommitDiff(null);
-  }, [workspacePath]);
-
-  // Clean up any active drag listeners on unmount
-  useEffect(() => {
-    return () => {
-      dragCleanupRef.current?.();
-    };
-  }, []);
-
-  // Load pending changes on workspace mount & manual refresh
-  useEffect(() => {
-    const reqId = ++pendingReqRef.current;
+    let cancelled = false;
     setPendingLoading(true);
     setPendingError(null);
 
     gitPendingChanges(workspacePath)
       .then((files) => {
-        if (pendingReqRef.current !== reqId) return;
+        if (cancelled) return;
         setPendingFiles(files);
-        setSelectedPendingPath((prev) => {
-          if (prev && files.some((f) => f.path === prev)) return prev;
-          return files[0]?.path ?? null;
-        });
+        setSelectedPendingPath((prev) =>
+          prev && files.some((f) => f.path === prev)
+            ? prev
+            : (files[0]?.path ?? null),
+        );
       })
       .catch((err) => {
-        if (pendingReqRef.current !== reqId) return;
+        if (cancelled) return;
         setPendingFiles([]);
         setSelectedPendingPath(null);
         setPendingError(String(err));
       })
       .finally(() => {
-        if (pendingReqRef.current === reqId) {
-          setPendingLoading(false);
-        }
+        if (!cancelled) setPendingLoading(false);
       });
+
+    return () => {
+      cancelled = true;
+    };
   }, [workspacePath, refreshTick]);
 
-  const selectedPendingFile = useMemo(
-    () => pendingFiles.find((f) => f.path === selectedPendingPath) ?? null,
-    [pendingFiles, selectedPendingPath],
-  );
-
-  // Load diff for the selected pending file
-  useEffect(() => {
-    if (activeTab !== "changes" || !selectedPendingFile) {
-      if (!selectedPendingFile) {
-        setPendingDiff(null);
-        setPendingDiffError(null);
-        setPendingDiffLoading(false);
-      }
-      return;
-    }
-
-    const reqId = ++pendingDiffReqRef.current;
-    setPendingDiffLoading(true);
-    setPendingDiffError(null);
-
-    gitWorkingDiff({
-      repoPath: workspacePath,
-      filePath: selectedPendingFile.path,
-      status: selectedPendingFile.status,
-      oldPath: selectedPendingFile.oldPath,
-    })
-      .then((result) => {
-        if (pendingDiffReqRef.current !== reqId) return;
-        setPendingDiff(result);
-      })
-      .catch((err) => {
-        if (pendingDiffReqRef.current !== reqId) return;
-        setPendingDiff(null);
-        setPendingDiffError(String(err));
-      })
-      .finally(() => {
-        if (pendingDiffReqRef.current === reqId) {
-          setPendingDiffLoading(false);
-        }
-      });
-  }, [activeTab, workspacePath, selectedPendingFile, refreshTick]);
-
-  // Lazy-load commit history when the user views the History tab (or refreshes while on it)
+  // Lazy-load commit history when viewing the History tab
   useEffect(() => {
     if (activeTab !== "history" || commitsLoaded) return;
 
-    const reqId = ++historyReqRef.current;
+    let cancelled = false;
+    historyLoadMoreRef.current++;
     setCommitsLoading(true);
     setCommitsError(null);
 
@@ -237,26 +222,29 @@ export const GitPanel = memo(function GitPanel({
       skip: 0,
     })
       .then((page) => {
-        if (historyReqRef.current !== reqId) return;
+        if (cancelled) return;
         setCommits(page.commits);
         setCommitsHasMore(page.hasMore);
         setCommitsLoaded(true);
-        setSelectedCommitHash((prev) => {
-          if (prev && page.commits.some((c) => c.hash === prev)) return prev;
-          return page.commits[0]?.hash ?? null;
-        });
+        setSelectedCommitHash((prev) =>
+          prev && page.commits.some((c) => c.hash === prev)
+            ? prev
+            : (page.commits[0]?.hash ?? null),
+        );
       })
       .catch((err) => {
-        if (historyReqRef.current !== reqId) return;
+        if (cancelled) return;
         setCommits([]);
         setCommitsHasMore(false);
         setCommitsError(String(err));
       })
       .finally(() => {
-        if (historyReqRef.current === reqId) {
-          setCommitsLoading(false);
-        }
+        if (!cancelled) setCommitsLoading(false);
       });
+
+    return () => {
+      cancelled = true;
+    };
   }, [activeTab, commitsLoaded, workspacePath]);
 
   const selectedCommit = useMemo(
@@ -264,7 +252,7 @@ export const GitPanel = memo(function GitPanel({
     [commits, selectedCommitHash],
   );
 
-  // Load changed files for selected commit (cached)
+  // Load changed files for selected commit (with LRU cache)
   useEffect(() => {
     if (activeTab !== "history" || !selectedCommitHash) {
       if (!selectedCommitHash) {
@@ -276,7 +264,7 @@ export const GitPanel = memo(function GitPanel({
     }
 
     const cacheKey = `${workspacePath}:${selectedCommitHash}`;
-    const cached = commitDetailCacheRef.current.get(cacheKey);
+    const cached = commitDetailCache.get(cacheKey);
     if (cached) {
       setCommitDetail(cached);
       setCommitDetailError(null);
@@ -289,29 +277,36 @@ export const GitPanel = memo(function GitPanel({
       return;
     }
 
-    const reqId = ++commitDetailReqRef.current;
+    let cancelled = false;
     setCommitDetailLoading(true);
     setCommitDetailError(null);
 
     gitCommitFiles(workspacePath, selectedCommitHash)
       .then((detail) => {
-        if (commitDetailReqRef.current !== reqId) return;
-        commitDetailCacheRef.current.set(cacheKey, detail);
+        if (cancelled) return;
+        commitDetailCache.set(cacheKey, detail);
         setCommitDetail(detail);
         setSelectedCommitFilePath(detail.files[0]?.path ?? null);
       })
       .catch((err) => {
-        if (commitDetailReqRef.current !== reqId) return;
+        if (cancelled) return;
         setCommitDetail(null);
         setSelectedCommitFilePath(null);
         setCommitDetailError(String(err));
       })
       .finally(() => {
-        if (commitDetailReqRef.current === reqId) {
-          setCommitDetailLoading(false);
-        }
+        if (!cancelled) setCommitDetailLoading(false);
       });
+
+    return () => {
+      cancelled = true;
+    };
   }, [activeTab, workspacePath, selectedCommitHash]);
+
+  const selectedPendingFile = useMemo(
+    () => pendingFiles.find((f) => f.path === selectedPendingPath) ?? null,
+    [pendingFiles, selectedPendingPath],
+  );
 
   const selectedCommitFile = useMemo(
     () =>
@@ -320,60 +315,87 @@ export const GitPanel = memo(function GitPanel({
     [commitDetail, selectedCommitFilePath],
   );
 
-  // Load diff for selected file in selected commit (cached)
+  const activeFile =
+    activeTab === "changes" ? selectedPendingFile : selectedCommitFile;
+
+  // Single unified diff loader for whichever tab/file is currently active.
+  // Pending diffs re-run automatically when refresh updates `pendingFiles` (fresh file objects).
   useEffect(() => {
-    if (
-      activeTab !== "history" ||
-      !selectedCommitHash ||
-      !selectedCommitFile
-    ) {
-      if (!selectedCommitFile) {
-        setCommitDiff(null);
-        setCommitDiffError(null);
-        setCommitDiffLoading(false);
+    if (!activeFile || (activeTab === "history" && !selectedCommitHash)) {
+      setDiffResult(null);
+      setDiffError(null);
+      setDiffLoading(false);
+      return;
+    }
+
+    if (activeTab === "history" && selectedCommitHash) {
+      const cacheKey = `${workspacePath}:${selectedCommitHash}:${activeFile.path}`;
+      const cached = commitDiffCache.get(cacheKey);
+      if (cached) {
+        setDiffResult(cached);
+        setDiffError(null);
+        setDiffLoading(false);
+        return;
       }
-      return;
+
+      let cancelled = false;
+      setDiffLoading(true);
+      setDiffError(null);
+
+      gitCommitDiff({
+        repoPath: workspacePath,
+        commitHash: selectedCommitHash,
+        filePath: activeFile.path,
+        oldPath: activeFile.oldPath,
+      })
+        .then((result) => {
+          if (cancelled) return;
+          commitDiffCache.set(cacheKey, result);
+          setDiffResult(result);
+        })
+        .catch((err) => {
+          if (cancelled) return;
+          setDiffResult(null);
+          setDiffError(String(err));
+        })
+        .finally(() => {
+          if (!cancelled) setDiffLoading(false);
+        });
+
+      return () => {
+        cancelled = true;
+      };
     }
 
-    const cacheKey = `${workspacePath}:${selectedCommitHash}:${selectedCommitFile.path}`;
-    const cached = commitDiffCacheRef.current.get(cacheKey);
-    if (cached) {
-      setCommitDiff(cached);
-      setCommitDiffError(null);
-      setCommitDiffLoading(false);
-      return;
-    }
+    let cancelled = false;
+    setDiffLoading(true);
+    setDiffError(null);
 
-    const reqId = ++commitDiffReqRef.current;
-    setCommitDiffLoading(true);
-    setCommitDiffError(null);
-
-    gitCommitDiff({
+    gitWorkingDiff({
       repoPath: workspacePath,
-      commitHash: selectedCommitHash,
-      filePath: selectedCommitFile.path,
-      oldPath: selectedCommitFile.oldPath,
+      filePath: activeFile.path,
+      status: activeFile.status,
+      oldPath: activeFile.oldPath,
     })
       .then((result) => {
-        if (commitDiffReqRef.current !== reqId) return;
-        commitDiffCacheRef.current.set(cacheKey, result);
-        setCommitDiff(result);
+        if (cancelled) return;
+        setDiffResult(result);
       })
       .catch((err) => {
-        if (commitDiffReqRef.current !== reqId) return;
-        setCommitDiff(null);
-        setCommitDiffError(String(err));
+        if (cancelled) return;
+        setDiffResult(null);
+        setDiffError(String(err));
       })
       .finally(() => {
-        if (commitDiffReqRef.current === reqId) {
-          setCommitDiffLoading(false);
-        }
+        if (!cancelled) setDiffLoading(false);
       });
-  }, [activeTab, workspacePath, selectedCommitHash, selectedCommitFile]);
+
+    return () => {
+      cancelled = true;
+    };
+  }, [activeTab, workspacePath, activeFile, selectedCommitHash]);
 
   const handleRefresh = useCallback(() => {
-    commitDetailCacheRef.current.clear();
-    commitDiffCacheRef.current.clear();
     setCommitsLoaded(false);
     setRefreshTick((t) => t + 1);
     onRefreshRepo();
@@ -381,7 +403,7 @@ export const GitPanel = memo(function GitPanel({
 
   const handleLoadMoreCommits = useCallback(() => {
     if (commitsLoadingMore || !commitsHasMore) return;
-    const reqId = ++historyReqRef.current;
+    const reqId = ++historyLoadMoreRef.current;
     setCommitsLoadingMore(true);
 
     gitCommitHistory({
@@ -390,16 +412,16 @@ export const GitPanel = memo(function GitPanel({
       skip: commits.length,
     })
       .then((page) => {
-        if (historyReqRef.current !== reqId) return;
+        if (historyLoadMoreRef.current !== reqId) return;
         setCommits((prev) => [...prev, ...page.commits]);
         setCommitsHasMore(page.hasMore);
       })
       .catch((err) => {
-        if (historyReqRef.current !== reqId) return;
+        if (historyLoadMoreRef.current !== reqId) return;
         setCommitsError(String(err));
       })
       .finally(() => {
-        if (historyReqRef.current === reqId) {
+        if (historyLoadMoreRef.current === reqId) {
           setCommitsLoadingMore(false);
         }
       });
@@ -425,98 +447,17 @@ export const GitPanel = memo(function GitPanel({
     setSelectedCommitFilePath(file.path);
   }, []);
 
-  const handleResizeStart = useCallback(
-    (e: ReactPointerEvent<HTMLDivElement>) => {
-      e.preventDefault();
-      const parentWidth =
-        panelRef.current?.parentElement?.clientWidth ?? window.innerWidth;
-      const startX = e.clientX;
-      const startWidth = panelRef.current?.getBoundingClientRect().width ?? panelWidth;
-      const maxWidth = Math.max(MIN_PANEL_WIDTH, Math.round(parentWidth * 0.82));
-      let rafId: number | null = null;
-      let latestWidth = startWidth;
-
-      const onPointerMove = (moveEv: PointerEvent) => {
-        latestWidth = Math.round(
-          Math.max(
-            MIN_PANEL_WIDTH,
-            Math.min(maxWidth, startWidth + (startX - moveEv.clientX)),
-          ),
-        );
-        if (rafId === null) {
-          rafId = window.requestAnimationFrame(() => {
-            rafId = null;
-            setPanelWidth(latestWidth);
-          });
-        }
-      };
-
-      const cleanup = () => {
-        if (rafId !== null) {
-          window.cancelAnimationFrame(rafId);
-          rafId = null;
-        }
-        window.removeEventListener("pointermove", onPointerMove);
-        window.removeEventListener("pointerup", cleanup);
-        window.removeEventListener("pointercancel", cleanup);
-        document.body.style.cursor = "";
-        document.body.style.userSelect = "";
-        dragCleanupRef.current = null;
-      };
-
-      document.body.style.cursor = "col-resize";
-      document.body.style.userSelect = "none";
-      window.addEventListener("pointermove", onPointerMove);
-      window.addEventListener("pointerup", cleanup);
-      window.addEventListener("pointercancel", cleanup);
-      dragCleanupRef.current = cleanup;
-    },
-    [panelWidth],
-  );
-
-  const handleKeyDown = useCallback(
-    (e: ReactKeyboardEvent<HTMLElement>) => {
-      if (e.key === "Escape") {
-        e.stopPropagation();
-        onClose();
-      }
-    },
-    [onClose],
-  );
-
   const isRefreshing =
     pendingLoading || (activeTab === "history" && commitsLoading);
-  const isCompactHistory = !expanded && panelWidth < COMPACT_THRESHOLD;
 
   return (
-    <aside
-      ref={panelRef}
-      tabIndex={-1}
-      onKeyDown={handleKeyDown}
-      style={
-        expanded ? undefined : { width: `${panelWidth}px`, maxWidth: "82%" }
-      }
-      className={
-        expanded
-          ? "relative flex h-full min-w-0 flex-1 flex-col bg-surface outline-none"
-          : "relative flex h-full shrink-0 flex-col border-l border-line-subtle bg-surface outline-none"
-      }
-    >
-      {/* Left resize handle (only when docked side-by-side) */}
-      {!expanded && (
-        <div
-          onPointerDown={handleResizeStart}
-          title="Arraste para redimensionar"
-          className="absolute top-0 bottom-0 -left-1 z-20 w-2 cursor-col-resize transition-colors hover:bg-accent/40 active:bg-accent/60"
-        />
-      )}
-
+    <>
       {/* Panel header: GitHub Desktop-style tabs + actions */}
       <div className="flex h-10 shrink-0 select-none items-center justify-between gap-2 border-b border-line-subtle bg-header px-2.5">
         <div className="flex items-center gap-1">
           <button
             type="button"
-            onClick={() => setActiveTab("changes")}
+            onClick={() => onChangeTab("changes")}
             className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-medium transition ${
               activeTab === "changes"
                 ? "bg-accent-soft text-accent-text ring-1 ring-inset ring-accent-ring"
@@ -537,7 +478,7 @@ export const GitPanel = memo(function GitPanel({
 
           <button
             type="button"
-            onClick={() => setActiveTab("history")}
+            onClick={() => onChangeTab("history")}
             className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-medium transition ${
               activeTab === "history"
                 ? "bg-accent-soft text-accent-text ring-1 ring-inset ring-accent-ring"
@@ -596,10 +537,9 @@ export const GitPanel = memo(function GitPanel({
         </div>
       </div>
 
-      {/* Body */}
-      {activeTab === "changes" ? (
-        <div className="flex min-h-0 flex-1 overflow-hidden">
-          {/* Pending files column */}
+      {/* Body: active tab's left column(s) + single shared DiffViewer */}
+      <div className="flex min-h-0 flex-1 overflow-hidden">
+        {activeTab === "changes" ? (
           <div
             className={`flex shrink-0 flex-col border-r border-line-subtle bg-sidebar ${
               expanded ? "w-72" : "w-56"
@@ -630,40 +570,17 @@ export const GitPanel = memo(function GitPanel({
                 files={pendingFiles}
                 selectedPath={selectedPendingPath}
                 onSelect={handleSelectPendingFile}
-                showStageDot={true}
               />
             )}
           </div>
-
-          {/* Pending diff column */}
-          <div className="min-w-0 flex-1">
-            <GitDiffView
-              file={selectedPendingFile}
-              diffResult={pendingDiff}
-              loading={pendingDiffLoading}
-              error={pendingDiffError}
-            />
-          </div>
-        </div>
-      ) : (
-        <div className="flex min-h-0 flex-1 overflow-hidden">
-          {/* Commits + Commit files (side-by-side when wide, stacked when compact) */}
-          <div
-            className={
-              isCompactHistory
-                ? "flex w-56 shrink-0 flex-col border-r border-line-subtle bg-sidebar"
-                : "flex shrink-0 overflow-hidden bg-sidebar"
-            }
-          >
+        ) : (
+          /* Commits + Commit files: stacked below 660px container width, side-by-side above (zero JS re-render on drag) */
+          <div className="flex w-56 shrink-0 flex-col overflow-hidden border-r border-line-subtle bg-sidebar @[660px]:w-auto @[660px]:flex-row @[660px]:border-r-0">
             {/* Column 1: Commits list */}
             <div
-              className={
-                isCompactHistory
-                  ? "flex min-h-0 flex-1 flex-col border-b border-line-subtle"
-                  : `flex shrink-0 flex-col border-r border-line-subtle ${
-                      expanded ? "w-64" : "w-52"
-                    }`
-              }
+              className={`flex min-h-0 flex-1 flex-col border-b border-line-subtle @[660px]:flex-none @[660px]:border-r @[660px]:border-b-0 ${
+                expanded ? "@[660px]:w-64" : "@[660px]:w-52"
+              }`}
             >
               <div className="flex h-9 shrink-0 items-center justify-between border-b border-line-subtle px-3 text-[11px] font-medium text-fg-muted">
                 <span>Commits</span>
@@ -690,33 +607,14 @@ export const GitPanel = memo(function GitPanel({
                 </div>
               ) : (
                 <div className="min-h-0 flex-1 overflow-y-auto">
-                  {commits.map((commit) => {
-                    const isSelected = commit.hash === selectedCommitHash;
-                    return (
-                      <button
-                        key={commit.hash}
-                        type="button"
-                        onClick={() => setSelectedCommitHash(commit.hash)}
-                        title={`${commit.subject}\n${commit.author} • ${formatAbsoluteTime(commit.timestamp)}`}
-                        className={`flex w-full flex-col gap-1 border-b border-line-subtle/60 px-2.5 py-2 text-left transition ${
-                          isSelected
-                            ? "bg-accent-soft text-fg"
-                            : "text-fg-secondary hover:bg-surface-hover hover:text-fg"
-                        }`}
-                      >
-                        <span className="line-clamp-2 text-xs font-medium leading-snug">
-                          {commit.subject}
-                        </span>
-                        <span className="flex items-center gap-1 truncate text-[10.5px] text-fg-muted">
-                          <span className="truncate">{commit.author}</span>
-                          <span>•</span>
-                          <span className="shrink-0">
-                            {formatRelativeTime(commit.timestamp)}
-                          </span>
-                        </span>
-                      </button>
-                    );
-                  })}
+                  {commits.map((commit) => (
+                    <CommitRow
+                      key={commit.hash}
+                      commit={commit}
+                      isSelected={commit.hash === selectedCommitHash}
+                      onSelect={setSelectedCommitHash}
+                    />
+                  ))}
 
                   {commitsHasMore && (
                     <div className="p-2">
@@ -739,13 +637,9 @@ export const GitPanel = memo(function GitPanel({
 
             {/* Column 2: Selected commit header + changed files */}
             <div
-              className={
-                isCompactHistory
-                  ? "flex min-h-0 flex-1 flex-col"
-                  : `flex shrink-0 flex-col border-r border-line-subtle ${
-                      expanded ? "w-64" : "w-52"
-                    }`
-              }
+              className={`flex min-h-0 flex-1 flex-col @[660px]:flex-none @[660px]:border-r @[660px]:border-line-subtle ${
+                expanded ? "@[660px]:w-64" : "@[660px]:w-52"
+              }`}
             >
               {selectedCommit ? (
                 <>
@@ -809,18 +703,106 @@ export const GitPanel = memo(function GitPanel({
               )}
             </div>
           </div>
+        )}
 
-          {/* Column 3: Commit file diff */}
-          <div className="min-w-0 flex-1">
-            <GitDiffView
-              file={selectedCommitFile}
-              diffResult={commitDiff}
-              loading={commitDiffLoading}
-              error={commitDiffError}
-            />
-          </div>
+        {/* Shared Diff column */}
+        <div className="min-w-0 flex-1">
+          <GitDiffView
+            file={activeFile}
+            diffResult={diffResult}
+            loading={diffLoading}
+            error={diffError}
+          />
         </div>
+      </div>
+    </>
+  );
+});
+
+interface GitPanelProps {
+  workspacePath: string;
+  branchName: string | null;
+  expanded: boolean;
+  onToggleExpand: () => void;
+  onRefreshRepo: () => void;
+  onClose: () => void;
+}
+
+export const GitPanel = memo(function GitPanel({
+  workspacePath,
+  branchName,
+  expanded,
+  onToggleExpand,
+  onRefreshRepo,
+  onClose,
+}: GitPanelProps) {
+  const [activeTab, setActiveTab] = useState<GitPanelTab>("changes");
+  const [panelWidth, setPanelWidth] = useState<number>(() =>
+    Math.max(
+      MIN_PANEL_WIDTH,
+      Math.min(820, Math.round(window.innerWidth * 0.54)),
+    ),
+  );
+  const panelRef = useRef<HTMLElement | null>(null);
+
+  const clampPanelWidth = useCallback((rawWidth: number) => {
+    const parentWidth =
+      panelRef.current?.parentElement?.clientWidth ?? window.innerWidth;
+    const maxWidth = Math.max(MIN_PANEL_WIDTH, Math.round(parentWidth * 0.82));
+    return Math.max(MIN_PANEL_WIDTH, Math.min(maxWidth, rawWidth));
+  }, []);
+
+  const resizeHandlers = useHorizontalResize({
+    targetRef: panelRef,
+    edge: "left",
+    clampWidth: clampPanelWidth,
+    onCommit: setPanelWidth,
+  });
+
+  const handleKeyDown = useCallback(
+    (e: ReactKeyboardEvent<HTMLElement>) => {
+      if (e.key === "Escape") {
+        e.stopPropagation();
+        onClose();
+      }
+    },
+    [onClose],
+  );
+
+  return (
+    <aside
+      ref={panelRef}
+      tabIndex={-1}
+      onKeyDown={handleKeyDown}
+      style={
+        expanded ? undefined : { width: `${panelWidth}px`, maxWidth: "82%" }
+      }
+      className={
+        expanded
+          ? "@container relative flex h-full min-w-0 flex-1 flex-col bg-surface outline-none"
+          : "@container relative flex h-full shrink-0 flex-col border-l border-line-subtle bg-surface outline-none"
+      }
+    >
+      {/* Left resize handle (only when docked side-by-side) */}
+      {!expanded && (
+        <div
+          {...resizeHandlers}
+          title="Arraste para redimensionar"
+          className="absolute top-0 bottom-0 -left-1 z-20 w-2 cursor-col-resize transition-colors hover:bg-accent/40 active:bg-accent/60"
+        />
       )}
+
+      <GitPanelContent
+        key={workspacePath}
+        workspacePath={workspacePath}
+        branchName={branchName}
+        activeTab={activeTab}
+        onChangeTab={setActiveTab}
+        expanded={expanded}
+        onToggleExpand={onToggleExpand}
+        onRefreshRepo={onRefreshRepo}
+        onClose={onClose}
+      />
     </aside>
   );
 });

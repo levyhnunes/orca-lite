@@ -4,6 +4,17 @@ export function baseName(folderPath: string): string {
   return parts[parts.length - 1] || folderPath;
 }
 
+export function splitFilePath(path: string): { dir: string; name: string } {
+  const idx = Math.max(path.lastIndexOf("/"), path.lastIndexOf("\\"));
+  if (idx === -1) {
+    return { dir: "", name: path };
+  }
+  return {
+    dir: path.slice(0, idx + 1),
+    name: path.slice(idx + 1),
+  };
+}
+
 const IS_WINDOWS =
   typeof navigator !== "undefined" && /Windows/i.test(navigator.userAgent);
 

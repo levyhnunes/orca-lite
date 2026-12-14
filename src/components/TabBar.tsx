@@ -1,8 +1,9 @@
 import { memo, useCallback, useEffect, useState } from "react";
-import { GitBranch, PanelLeft, Plus, Terminal, X } from "lucide-react";
+import { GitBranch, Plus, Terminal, X } from "lucide-react";
 import { useAppStore } from "../store/useAppStore";
 import type { AgentStatus, TerminalTab } from "../types";
 import { AgentStatusBadge } from "./AgentStatusBadge";
+import { SidebarToggleButton } from "./SidebarToggleButton";
 
 interface TabBarProps {
   workspaceName: string;
@@ -10,7 +11,6 @@ interface TabBarProps {
   workspacePath: string;
   branchName: string | null;
   sidebarCollapsed: boolean;
-  onToggleSidebar: () => void;
   gitPanelOpen: boolean;
   onToggleGitPanel: () => void;
   tabs: TerminalTab[];
@@ -137,7 +137,6 @@ export const TabBar = memo(function TabBar({
   workspacePath,
   branchName,
   sidebarCollapsed,
-  onToggleSidebar,
   gitPanelOpen,
   onToggleGitPanel,
   tabs,
@@ -172,20 +171,14 @@ export const TabBar = memo(function TabBar({
         sidebarCollapsed ? "pl-[76px]" : "pl-2"
       }`}
     >
+      {sidebarCollapsed && (
+        <div className="flex shrink-0 items-center gap-1">
+          <SidebarToggleButton collapsed={true} />
+          <span className="mx-0.5 h-4 w-px shrink-0 bg-line-subtle" />
+        </div>
+      )}
+
       <div className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto">
-        {sidebarCollapsed && (
-          <>
-            <button
-              type="button"
-              onClick={onToggleSidebar}
-              title="Mostrar sidebar (⌘B)"
-              className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-fg-muted transition hover:bg-surface-hover hover:text-fg"
-            >
-              <PanelLeft className="h-3.5 w-3.5" />
-            </button>
-            <span className="mx-1 h-4 w-px shrink-0 bg-line-subtle" />
-          </>
-        )}
         {tabs.map((tab) => (
           <TabItem
             key={tab.id}

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { PanelLeft, Plus, Terminal } from "lucide-react";
+import { Plus, Terminal } from "lucide-react";
 import { TauriEvent } from "@tauri-apps/api/event";
 import { useShallow } from "zustand/react/shallow";
 import { AgentHooksModal } from "./components/AgentHooksModal";
@@ -9,6 +9,7 @@ import { GitPanel } from "./components/GitPanel";
 import { ProjectEmojiModal } from "./components/ProjectEmojiModal";
 import { RemoveWorktreeModal } from "./components/RemoveWorktreeModal";
 import { PROJECT_FILTER_BUTTON_ID, Sidebar } from "./components/Sidebar";
+import { SidebarToggleButton } from "./components/SidebarToggleButton";
 import { TabBar } from "./components/TabBar";
 import { TerminalViewport } from "./components/TerminalViewport";
 import { ThemeModal } from "./components/ThemeModal";
@@ -26,6 +27,7 @@ import type {
 } from "./types";
 
 const EMPTY_TABS: TerminalTab[] = [];
+type GitPanelMode = "closed" | "docked" | "expanded";
 
 export function App() {
   const {
@@ -50,8 +52,7 @@ export function App() {
 
   const [themeModalOpen, setThemeModalOpen] = useState(false);
   const [agentHooksModalOpen, setAgentHooksModalOpen] = useState(false);
-  const [gitPanelOpen, setGitPanelOpen] = useState(false);
-  const [gitPanelExpanded, setGitPanelExpanded] = useState(false);
+  const [gitPanelMode, setGitPanelMode] = useState<GitPanelMode>("closed");
   const [emojiProject, setEmojiProject] = useState<Project | null>(null);
   const [createWtProject, setCreateWtProject] = useState<Project | null>(null);
   const [removeWtTarget, setRemoveWtTarget] = useState<{
@@ -124,16 +125,11 @@ export function App() {
   }, []);
 
   const handleCloseGitPanel = useCallback(() => {
-    setGitPanelOpen(false);
-    setGitPanelExpanded(false);
+    setGitPanelMode("closed");
   }, []);
 
   const handleToggleGitPanelExpand = useCallback(() => {
-    setGitPanelExpanded((prev) => !prev);
-  }, []);
-
-  const handleToggleSidebar = useCallback(() => {
-    useAppStore.getState().toggleSidebar();
+    setGitPanelMode((mode) => (mode === "expanded" ? "docked" : "expanded"));
   }, []);
 
   // Listen for structured lifecycle events emitted by Rust's local agent hook server.
@@ -309,21 +305,18 @@ export function App() {
   }, [activeProjectId]);
 
   const handleToggleGitPanel = useCallback(() => {
-    setGitPanelOpen((prev) => {
-      const next = !prev;
-      if (next && activeProjectId) {
-        void useAppStore.getState().refreshProjectGit(activeProjectId);
-      } else if (!next) {
-        setGitPanelExpanded(false);
-      }
-      return next;
-    });
-  }, [activeProjectId]);
+    const opening = gitPanelMode === "closed";
+    setGitPanelMode(opening ? "docked" : "closed");
+    if (opening && activeProjectId) {
+      void useAppStore.getState().refreshProjectGit(activeProjectId);
+    }
+  }, [activeProjectId, gitPanelMode]);
 
   const showGitPanel =
-    gitPanelOpen &&
+    gitPanelMode !== "closed" &&
     Boolean(activeWorkspacePath) &&
     Boolean(activeWorkspaceMeta?.isGitRepo);
+  const gitPanelExpanded = gitPanelMode === "expanded";
   const hideTerminalForGit = showGitPanel && gitPanelExpanded;
 
   const activeWorkspaceTabs = activeWorkspacePath
@@ -364,14 +357,7 @@ export function App() {
                 data-tauri-drag-region
                 className="flex h-11 shrink-0 items-center border-b border-line-subtle bg-header pl-[76px] pr-2"
               >
-                <button
-                  type="button"
-                  onClick={handleToggleSidebar}
-                  title="Mostrar sidebar (⌘B)"
-                  className="flex h-6 w-6 items-center justify-center rounded-md text-fg-muted transition hover:bg-surface-hover hover:text-fg"
-                >
-                  <PanelLeft className="h-3.5 w-3.5" />
-                </button>
+                <SidebarToggleButton collapsed={true} />
               </div>
             )}
             <EmptyState onAddProject={handleAddProject} />
@@ -384,7 +370,6 @@ export function App() {
               workspacePath={activeWorkspacePath}
               branchName={activeWorkspaceMeta?.branch ?? null}
               sidebarCollapsed={sidebarCollapsed}
-              onToggleSidebar={handleToggleSidebar}
               gitPanelOpen={showGitPanel}
               onToggleGitPanel={handleToggleGitPanel}
               tabs={activeWorkspaceTabs}

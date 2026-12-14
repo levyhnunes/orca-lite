@@ -77,17 +77,6 @@ export function parseUnifiedDiff(raw: string): DiffLine[] {
   return result;
 }
 
-export function splitFilePath(path: string): { dir: string; name: string } {
-  const idx = path.lastIndexOf("/");
-  if (idx === -1) {
-    return { dir: "", name: path };
-  }
-  return {
-    dir: path.slice(0, idx + 1),
-    name: path.slice(idx + 1),
-  };
-}
-
 const SHORT_DATE_FMT = new Intl.DateTimeFormat("pt-BR", {
   day: "2-digit",
   month: "short",

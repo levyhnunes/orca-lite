@@ -1,7 +1,8 @@
 use serde::Serialize;
-use std::io::Read;
+use std::fmt::Write as _;
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Component, Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 const MAX_DIFF_BYTES: usize = 256 * 1024;
 const MAX_DIFF_LINES: usize = 4000;
@@ -70,7 +71,7 @@ pub struct GitCommitDetail {
     pub files: Vec<GitFileChange>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GitDiffResult {
     pub diff: String,
@@ -80,11 +81,17 @@ pub struct GitDiffResult {
     pub deletions: u32,
 }
 
-fn run_git(cwd: &str, args: &[&str]) -> Result<String, String> {
-    let output = Command::new("git")
-        .current_dir(cwd)
+fn git_command(cwd: &str, args: &[&str]) -> Command {
+    let mut cmd = Command::new("git");
+    cmd.current_dir(cwd)
         .env("GIT_TERMINAL_PROMPT", "0")
-        .args(args)
+        .env("LC_ALL", "C")
+        .args(args);
+    cmd
+}
+
+fn run_git(cwd: &str, args: &[&str]) -> Result<String, String> {
+    let output = git_command(cwd, args)
         .output()
         .map_err(|e| format!("Erro ao executar git: {e}"))?;
 
@@ -95,6 +102,16 @@ fn run_git(cwd: &str, args: &[&str]) -> Result<String, String> {
         let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
         Err(if !stderr.is_empty() { stderr } else { stdout })
     }
+}
+
+async fn spawn_git_task<T, F>(label: &'static str, f: F) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, String> + Send + 'static,
+{
+    tauri::async_runtime::spawn_blocking(f)
+        .await
+        .map_err(|e| format!("Git {label} task failed: {e}"))?
 }
 
 fn worktrees_base_dir(repo_root: &str) -> PathBuf {
@@ -198,14 +215,12 @@ fn inspect_repo_sync(path: &str) -> RepoInfo {
 
 #[tauri::command]
 pub async fn git_inspect_repo(path: String) -> Result<RepoInfo, String> {
-    tauri::async_runtime::spawn_blocking(move || inspect_repo_sync(&path))
-        .await
-        .map_err(|e| format!("Git inspect task failed: {e}"))
+    spawn_git_task("inspect", move || Ok(inspect_repo_sync(&path))).await
 }
 
 #[tauri::command]
 pub async fn git_list_branches(repo_path: String) -> Result<Vec<String>, String> {
-    tauri::async_runtime::spawn_blocking(move || {
+    spawn_git_task("list branches", move || {
         let output = run_git(
             &repo_path,
             &["for-each-ref", "--format=%(refname:short)", "refs/heads"],
@@ -217,7 +232,6 @@ pub async fn git_list_branches(repo_path: String) -> Result<Vec<String>, String>
             .collect())
     })
     .await
-    .map_err(|e| format!("Git list branches task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -226,7 +240,7 @@ pub async fn git_create_worktree(
     branch_name: String,
     base_ref: Option<String>,
 ) -> Result<CreateWorktreeResult, String> {
-    tauri::async_runtime::spawn_blocking(move || {
+    spawn_git_task("create worktree", move || {
         let branch = branch_name.trim();
         if branch.is_empty() {
             return Err("Nome da branch não pode estar vazio.".to_string());
@@ -284,7 +298,6 @@ pub async fn git_create_worktree(
         })
     })
     .await
-    .map_err(|e| format!("Git create worktree task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -295,7 +308,7 @@ pub async fn git_remove_worktree(
     delete_branch: bool,
     branch_name: Option<String>,
 ) -> Result<(), String> {
-    tauri::async_runtime::spawn_blocking(move || {
+    spawn_git_task("remove worktree", move || {
         let mut args = vec!["worktree", "remove"];
         if force {
             args.push("--force");
@@ -314,7 +327,6 @@ pub async fn git_remove_worktree(
         Ok(())
     })
     .await
-    .map_err(|e| format!("Git remove worktree task failed: {e}"))?
 }
 
 fn validate_commit_hash(hash: &str) -> Result<&str, String> {
@@ -326,6 +338,17 @@ fn validate_commit_hash(hash: &str) -> Result<&str, String> {
         return Err("Hash de commit inválido.".to_string());
     }
     Ok(trimmed)
+}
+
+fn git_status_label(code: char) -> &'static str {
+    match code {
+        'R' => "renamed",
+        'C' => "copied",
+        'D' => "deleted",
+        'A' => "added",
+        'U' => "conflicted",
+        _ => "modified",
+    }
 }
 
 fn parse_status_porcelain_z(output: &str) -> Vec<GitFileChange> {
@@ -348,7 +371,7 @@ fn parse_status_porcelain_z(output: &str) -> Vec<GitFileChange> {
             continue;
         }
 
-        let is_rename_or_copy = x == 'R' || x == 'C' || y == 'R' || y == 'C';
+        let is_rename_or_copy = matches!(x, 'R' | 'C') || matches!(y, 'R' | 'C');
         let old_path = if is_rename_or_copy {
             parts
                 .next()
@@ -369,18 +392,11 @@ fn parse_status_porcelain_z(output: &str) -> Vec<GitFileChange> {
         } else {
             let staged = x != ' ';
             let unstaged = y != ' ';
-            let status = if x == 'R' || y == 'R' {
-                "renamed"
-            } else if x == 'C' || y == 'C' {
-                "copied"
-            } else if x == 'D' || y == 'D' {
-                "deleted"
-            } else if x == 'A' || y == 'A' {
-                "added"
-            } else {
-                "modified"
-            };
-            (status, staged, unstaged)
+            let primary = [x, y]
+                .into_iter()
+                .find(|c| matches!(c, 'R' | 'C' | 'D' | 'A'))
+                .unwrap_or('M');
+            (git_status_label(primary), staged, unstaged)
         };
 
         files.push(GitFileChange {
@@ -442,29 +458,14 @@ fn parse_diff_tree_name_status_z(output: &str) -> Vec<GitFileChange> {
         }
 
         let code = raw_status.as_bytes()[0] as char;
-        let (status, old_path, path) = match code {
-            'R' | 'C' => {
-                let Some(old) = parts.next() else { break };
-                let Some(new) = parts.next() else { break };
-                let label = if code == 'R' { "renamed" } else { "copied" };
-                (label, Some(old.to_string()), new.to_string())
-            }
-            'A' => {
-                let Some(p) = parts.next() else { break };
-                ("added", None, p.to_string())
-            }
-            'D' => {
-                let Some(p) = parts.next() else { break };
-                ("deleted", None, p.to_string())
-            }
-            'U' => {
-                let Some(p) = parts.next() else { break };
-                ("conflicted", None, p.to_string())
-            }
-            _ => {
-                let Some(p) = parts.next() else { break };
-                ("modified", None, p.to_string())
-            }
+        let status = git_status_label(code);
+        let Some(first) = parts.next() else { break };
+
+        let (old_path, path) = if matches!(code, 'R' | 'C') {
+            let Some(new_path) = parts.next() else { break };
+            (Some(first.to_string()), new_path.to_string())
+        } else {
+            (None, first.to_string())
         };
 
         if path.is_empty() {
@@ -483,64 +484,140 @@ fn parse_diff_tree_name_status_z(output: &str) -> Vec<GitFileChange> {
     files
 }
 
-fn build_diff_result(raw: &str) -> GitDiffResult {
-    let is_binary = raw
-        .lines()
-        .any(|line| (line.starts_with("Binary files ") && line.ends_with(" differ")) || line == "GIT binary patch");
+fn parse_commit_detail_output(hash: &str, output: &str) -> GitCommitDetail {
+    let (body, files_part) = match output.split_once('\x1e') {
+        Some((b, rest)) => (b.trim().to_string(), rest.trim_start_matches('\0')),
+        None => (String::new(), output),
+    };
 
-    if is_binary {
-        return GitDiffResult {
-            diff: String::new(),
-            is_binary: true,
-            truncated: false,
-            additions: 0,
-            deletions: 0,
-        };
+    GitCommitDetail {
+        hash: hash.to_string(),
+        body,
+        files: parse_diff_tree_name_status_z(files_part),
     }
+}
 
-    let mut out = String::with_capacity(raw.len().min(MAX_DIFF_BYTES));
+/// Streams unified diff lines in a single pass with strict byte/line caps.
+/// Returns `(result, stopped_early)` so the caller can terminate the child process
+/// without buffering multi-MB diffs in RAM.
+fn parse_diff_reader<R: BufRead>(mut reader: R) -> Result<(GitDiffResult, bool), String> {
+    let mut out = String::new();
+    let mut buf = Vec::with_capacity(256);
     let mut line_count: usize = 0;
-    let mut truncated = false;
     let mut in_hunk = false;
     let mut additions: u32 = 0;
     let mut deletions: u32 = 0;
 
-    for line in raw.lines() {
-        if line.starts_with("@@ ") {
-            in_hunk = true;
-        } else if line.starts_with("diff --git ") {
-            in_hunk = false;
-        } else if in_hunk {
-            if line.starts_with('+') && !line.starts_with("+++") {
-                additions = additions.saturating_add(1);
-            } else if line.starts_with('-') && !line.starts_with("---") {
-                deletions = deletions.saturating_add(1);
-            }
+    loop {
+        buf.clear();
+        let n = reader
+            .read_until(b'\n', &mut buf)
+            .map_err(|e| format!("Erro ao ler diff do git: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        if buf.ends_with(b"\n") {
+            buf.pop();
+        }
+        if buf.ends_with(b"\r") {
+            buf.pop();
         }
 
-        if truncated {
-            continue;
+        let line = String::from_utf8_lossy(&buf);
+
+        if !in_hunk {
+            if (line.starts_with("Binary files ") && line.ends_with(" differ"))
+                || line == "GIT binary patch"
+            {
+                return Ok((
+                    GitDiffResult {
+                        is_binary: true,
+                        ..Default::default()
+                    },
+                    true,
+                ));
+            }
+            if line.starts_with("@@ ") {
+                in_hunk = true;
+            }
+        } else if line.starts_with("diff --git ") {
+            in_hunk = false;
+        } else if line.starts_with('+') && !line.starts_with("+++") {
+            additions = additions.saturating_add(1);
+        } else if line.starts_with('-') && !line.starts_with("---") {
+            deletions = deletions.saturating_add(1);
         }
 
         let needed = line.len() + usize::from(!out.is_empty());
         if line_count >= MAX_DIFF_LINES || out.len().saturating_add(needed) > MAX_DIFF_BYTES {
-            truncated = true;
-            continue;
+            return Ok((
+                GitDiffResult {
+                    diff: out,
+                    is_binary: false,
+                    truncated: true,
+                    additions,
+                    deletions,
+                },
+                true,
+            ));
         }
 
         if !out.is_empty() {
             out.push('\n');
         }
-        out.push_str(line);
+        out.push_str(&line);
         line_count += 1;
     }
 
-    GitDiffResult {
-        diff: out,
-        is_binary: false,
-        truncated,
-        additions,
-        deletions,
+    Ok((
+        GitDiffResult {
+            diff: out,
+            is_binary: false,
+            truncated: false,
+            additions,
+            deletions,
+        },
+        false,
+    ))
+}
+
+fn run_git_diff_bounded(cwd: &str, args: &[&str]) -> Result<GitDiffResult, String> {
+    let mut child = git_command(cwd, args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("Erro ao executar git: {e}"))?;
+
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "Falha ao capturar stdout do git.".to_string())?;
+    let mut stderr = child.stderr.take();
+
+    let (result, stopped_early) = parse_diff_reader(BufReader::new(stdout))?;
+
+    if stopped_early {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Ok(result);
+    }
+
+    let status = child
+        .wait()
+        .map_err(|e| format!("Erro ao aguardar git: {e}"))?;
+    if status.success() {
+        Ok(result)
+    } else {
+        let mut err_buf = Vec::new();
+        if let Some(ref mut s) = stderr {
+            let _ = s.read_to_end(&mut err_buf);
+        }
+        let msg = String::from_utf8_lossy(&err_buf).trim().to_string();
+        Err(if !msg.is_empty() {
+            msg
+        } else {
+            format!("git diff falhou com status {status}")
+        })
     }
 }
 
@@ -559,13 +636,7 @@ fn synthesize_untracked_diff(repo_path: &str, file_path: &str) -> Result<GitDiff
         .map_err(|e| format!("Não foi possível ler o arquivo '{file_path}': {e}"))?;
 
     if metadata.is_dir() {
-        return Ok(GitDiffResult {
-            diff: String::new(),
-            is_binary: false,
-            truncated: false,
-            additions: 0,
-            deletions: 0,
-        });
+        return Ok(GitDiffResult::default());
     }
 
     let mut file = std::fs::File::open(&full_path)
@@ -581,11 +652,8 @@ fn synthesize_untracked_diff(repo_path: &str, file_path: &str) -> Result<GitDiff
     let sniff_len = buf.len().min(BINARY_SNIFF_BYTES);
     if buf[..sniff_len].contains(&0) {
         return Ok(GitDiffResult {
-            diff: String::new(),
             is_binary: true,
-            truncated: false,
-            additions: 0,
-            deletions: 0,
+            ..Default::default()
         });
     }
 
@@ -595,26 +663,26 @@ fn synthesize_untracked_diff(repo_path: &str, file_path: &str) -> Result<GitDiff
     }
 
     let content = String::from_utf8_lossy(&buf);
-    let all_lines: Vec<&str> = content.lines().collect();
-    if all_lines.is_empty() {
-        return Ok(GitDiffResult {
-            diff: String::new(),
-            is_binary: false,
-            truncated: false,
-            additions: 0,
-            deletions: 0,
-        });
+    let mut shown_count: usize = 0;
+    for _ in content.lines() {
+        if shown_count >= MAX_DIFF_LINES {
+            truncated = true;
+            break;
+        }
+        shown_count += 1;
     }
 
-    let shown_count = all_lines.len().min(MAX_DIFF_LINES);
-    if all_lines.len() > MAX_DIFF_LINES {
-        truncated = true;
+    if shown_count == 0 {
+        return Ok(GitDiffResult::default());
     }
 
-    let mut diff = format!(
+    let estimated_cap = 96 + file_path.len() * 3 + buf.len() + shown_count * 2;
+    let mut diff = String::with_capacity(estimated_cap);
+    let _ = write!(
+        diff,
         "diff --git a/{file_path} b/{file_path}\nnew file mode 100644\n--- /dev/null\n+++ b/{file_path}\n@@ -0,0 +1,{shown_count} @@"
     );
-    for line in &all_lines[..shown_count] {
+    for line in content.lines().take(shown_count) {
         diff.push('\n');
         diff.push('+');
         diff.push_str(line);
@@ -624,19 +692,18 @@ fn synthesize_untracked_diff(repo_path: &str, file_path: &str) -> Result<GitDiff
         diff,
         is_binary: false,
         truncated,
-        additions: all_lines.len() as u32,
+        additions: shown_count as u32,
         deletions: 0,
     })
 }
 
 #[tauri::command]
 pub async fn git_pending_changes(repo_path: String) -> Result<Vec<GitFileChange>, String> {
-    tauri::async_runtime::spawn_blocking(move || {
+    spawn_git_task("pending changes", move || {
         let output = run_git(&repo_path, &["status", "--porcelain=v1", "-uall", "-z"])?;
         Ok(parse_status_porcelain_z(&output))
     })
     .await
-    .map_err(|e| format!("Git pending changes task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -645,7 +712,7 @@ pub async fn git_commit_history(
     limit: Option<u32>,
     skip: Option<u32>,
 ) -> Result<GitCommitHistoryPage, String> {
-    tauri::async_runtime::spawn_blocking(move || {
+    spawn_git_task("commit history", move || {
         let page_size = limit
             .unwrap_or(DEFAULT_COMMIT_LIMIT)
             .clamp(1, MAX_COMMIT_LIMIT) as usize;
@@ -684,7 +751,6 @@ pub async fn git_commit_history(
         Ok(GitCommitHistoryPage { commits, has_more })
     })
     .await
-    .map_err(|e| format!("Git commit history task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -692,19 +758,13 @@ pub async fn git_commit_files(
     repo_path: String,
     commit_hash: String,
 ) -> Result<GitCommitDetail, String> {
-    tauri::async_runtime::spawn_blocking(move || {
+    spawn_git_task("commit files", move || {
         let hash = validate_commit_hash(&commit_hash)?;
-
-        let body = run_git(&repo_path, &["show", "-s", "--format=%b", hash])
-            .unwrap_or_default()
-            .trim()
-            .to_string();
-
-        let files_output = run_git(
+        let output = run_git(
             &repo_path,
             &[
                 "diff-tree",
-                "--no-commit-id",
+                "--format=%b%x1e",
                 "--name-status",
                 "-r",
                 "-m",
@@ -715,15 +775,9 @@ pub async fn git_commit_files(
                 hash,
             ],
         )?;
-
-        Ok(GitCommitDetail {
-            hash: hash.to_string(),
-            body,
-            files: parse_diff_tree_name_status_z(&files_output),
-        })
+        Ok(parse_commit_detail_output(hash, &output))
     })
     .await
-    .map_err(|e| format!("Git commit files task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -733,35 +787,41 @@ pub async fn git_working_diff(
     status: String,
     old_path: Option<String>,
 ) -> Result<GitDiffResult, String> {
-    tauri::async_runtime::spawn_blocking(move || {
+    spawn_git_task("working diff", move || {
         if status == "untracked" {
             return synthesize_untracked_diff(&repo_path, &file_path);
         }
 
-        let has_head = run_git(&repo_path, &["rev-parse", "--verify", "--quiet", "HEAD"]).is_ok();
-        let mut args: Vec<&str> = Vec::with_capacity(9);
+        let build_args = |target: Option<&'static str>| -> Vec<&str> {
+            let mut args = vec!["diff"];
+            if let Some(t) = target {
+                args.push(t);
+            }
+            args.extend(["-M", "--no-color", "--unified=3", "--"]);
+            if let Some(ref old) = old_path {
+                args.push(old.as_str());
+            }
+            args.push(file_path.as_str());
+            args
+        };
 
-        if has_head {
-            args.extend(["diff", "HEAD", "-M", "--no-color", "--unified=3", "--"]);
-        } else {
-            args.extend(["diff", "--cached", "-M", "--no-color", "--unified=3", "--"]);
+        match run_git_diff_bounded(&repo_path, &build_args(Some("HEAD"))) {
+            Ok(result) => Ok(result),
+            Err(err)
+                if err.contains("ambiguous argument 'HEAD'")
+                    || err.contains("unknown revision") =>
+            {
+                let cached = run_git_diff_bounded(&repo_path, &build_args(Some("--cached")))?;
+                if cached.diff.is_empty() && !cached.is_binary {
+                    Ok(run_git_diff_bounded(&repo_path, &build_args(None)).unwrap_or(cached))
+                } else {
+                    Ok(cached)
+                }
+            }
+            Err(err) => Err(err),
         }
-
-        if let Some(ref old) = old_path {
-            args.push(old.as_str());
-        }
-        args.push(file_path.as_str());
-
-        let mut raw = run_git(&repo_path, &args)?;
-        if raw.is_empty() && !has_head {
-            let fallback_args = ["diff", "--no-color", "--unified=3", "--", file_path.as_str()];
-            raw = run_git(&repo_path, &fallback_args).unwrap_or_default();
-        }
-
-        Ok(build_diff_result(&raw))
     })
     .await
-    .map_err(|e| format!("Git working diff task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -771,7 +831,7 @@ pub async fn git_commit_diff(
     file_path: String,
     old_path: Option<String>,
 ) -> Result<GitDiffResult, String> {
-    tauri::async_runtime::spawn_blocking(move || {
+    spawn_git_task("commit diff", move || {
         let hash = validate_commit_hash(&commit_hash)?;
 
         let mut args: Vec<&str> = vec![
@@ -792,16 +852,15 @@ pub async fn git_commit_diff(
         }
         args.push(file_path.as_str());
 
-        let raw = run_git(&repo_path, &args)?;
-        Ok(build_diff_result(&raw))
+        run_git_diff_bounded(&repo_path, &args)
     })
     .await
-    .map_err(|e| format!("Git commit diff task failed: {e}"))?
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Cursor;
 
     #[test]
     fn parses_porcelain_worktrees_correctly() {
@@ -885,21 +944,27 @@ detached
     }
 
     #[test]
-    fn parses_diff_tree_name_status_z() {
-        let sample = "M\0src/main.rs\0R095\0old/name.ts\0new/name.ts\0A\0added.md\0D\0removed.md\0";
-        let files = parse_diff_tree_name_status_z(sample);
-        assert_eq!(files.len(), 4);
-        assert_eq!(files[0].status, "modified");
-        assert_eq!(files[0].path, "src/main.rs");
-        assert_eq!(files[1].status, "renamed");
-        assert_eq!(files[1].old_path.as_deref(), Some("old/name.ts"));
-        assert_eq!(files[1].path, "new/name.ts");
-        assert_eq!(files[2].status, "added");
-        assert_eq!(files[3].status, "deleted");
+    fn parses_commit_detail_combined_output() {
+        let sample = "Detailed body line\n\x1e\0\nM\0src/main.rs\0R095\0old/name.ts\0new/name.ts\0A\0added.md\0D\0removed.md\0";
+        let detail = parse_commit_detail_output("2a7142ad4", sample);
+        assert_eq!(detail.hash, "2a7142ad4");
+        assert_eq!(detail.body, "Detailed body line");
+        assert_eq!(detail.files.len(), 4);
+        assert_eq!(detail.files[0].status, "modified");
+        assert_eq!(detail.files[0].path, "src/main.rs");
+        assert_eq!(detail.files[1].status, "renamed");
+        assert_eq!(detail.files[1].old_path.as_deref(), Some("old/name.ts"));
+        assert_eq!(detail.files[1].path, "new/name.ts");
+        assert_eq!(detail.files[2].status, "added");
+        assert_eq!(detail.files[3].status, "deleted");
+
+        let empty_body = parse_commit_detail_output("2a7142ad4", "\x1e\0\nA\0file.rs\0");
+        assert!(empty_body.body.is_empty());
+        assert_eq!(empty_body.files.len(), 1);
     }
 
     #[test]
-    fn builds_diff_stats_and_detects_binary() {
+    fn streams_diff_stats_and_detects_binary() {
         let sample = "\
 diff --git a/foo.txt b/foo.txt
 index 111..222 100644
@@ -911,13 +976,17 @@ index 111..222 100644
 +new line
 +added line
  line 3";
-        let res = build_diff_result(sample);
+        let (res, stopped) = parse_diff_reader(Cursor::new(sample)).expect("should parse");
+        assert!(!stopped);
         assert!(!res.is_binary);
         assert!(!res.truncated);
         assert_eq!(res.additions, 2);
         assert_eq!(res.deletions, 1);
 
-        let bin = build_diff_result("Binary files a/img.png and b/img.png differ\n");
+        let (bin, bin_stopped) =
+            parse_diff_reader(Cursor::new("Binary files a/img.png and b/img.png differ\n"))
+                .expect("should parse binary");
+        assert!(bin_stopped);
         assert!(bin.is_binary);
         assert!(bin.diff.is_empty());
     }

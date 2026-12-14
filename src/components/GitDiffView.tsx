@@ -1,12 +1,23 @@
-import { memo, useMemo } from "react";
+import {
+  memo,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import {
   AlertTriangle,
   FileCode2,
   FileWarning,
   Loader2,
 } from "lucide-react";
-import { parseUnifiedDiff, splitFilePath } from "../lib/gitDiff";
+import { parseUnifiedDiff } from "../lib/gitDiff";
+import { splitFilePath } from "../lib/paths";
 import type { GitDiffResult, GitFileChange, GitFileStatus } from "../types";
+
+const ROW_HEIGHT = 20;
+const OVERSCAN_ROWS = 25;
 
 interface FileStatusBadgeProps {
   status: GitFileStatus;
@@ -62,6 +73,27 @@ const STATUS_STYLE: Record<
   },
 };
 
+const DIFF_LINE_STYLE = {
+  add: {
+    rowBg: "bg-diff-add-bg",
+    gutterBg: "bg-diff-add-gutter text-diff-add-text",
+    sign: "+",
+    signColor: "text-diff-add-text",
+  },
+  del: {
+    rowBg: "bg-diff-del-bg",
+    gutterBg: "bg-diff-del-gutter text-diff-del-text",
+    sign: "−",
+    signColor: "text-diff-del-text",
+  },
+  context: {
+    rowBg: "",
+    gutterBg: "text-fg-muted/70",
+    sign: " ",
+    signColor: "text-transparent",
+  },
+} as const;
+
 export const FileStatusBadge = memo(function FileStatusBadge({
   status,
   staged,
@@ -89,21 +121,17 @@ interface GitFileListProps {
   files: GitFileChange[];
   selectedPath: string | null;
   onSelect: (file: GitFileChange) => void;
-  showStageDot?: boolean;
-  emptyMessage?: string;
 }
 
 export const GitFileList = memo(function GitFileList({
   files,
   selectedPath,
   onSelect,
-  showStageDot = false,
-  emptyMessage = "Nenhum arquivo alterado.",
 }: GitFileListProps) {
   if (files.length === 0) {
     return (
       <div className="flex flex-1 items-center justify-center p-4 text-center text-xs text-fg-muted">
-        {emptyMessage}
+        Nenhum arquivo alterado.
       </div>
     );
   }
@@ -130,13 +158,11 @@ export const GitFileList = memo(function GitFileList({
             }`}
           >
             <span className="min-w-0 flex-1 truncate">
-              {dir && (
-                <span className="text-fg-muted">{dir}</span>
-              )}
+              {dir && <span className="text-fg-muted">{dir}</span>}
               <span className="font-medium">{name}</span>
             </span>
 
-            {showStageDot && file.staged && (
+            {file.staged && (
               <span
                 title={
                   file.unstaged ? "Parcialmente staged" : "Staged para commit"
@@ -173,9 +199,57 @@ export const GitDiffView = memo(function GitDiffView({
   error,
 }: GitDiffViewProps) {
   const parsedLines = useMemo(
-    () => (diffResult && !diffResult.isBinary ? parseUnifiedDiff(diffResult.diff) : []),
+    () =>
+      diffResult && !diffResult.isBinary
+        ? parseUnifiedDiff(diffResult.diff)
+        : [],
     [diffResult],
   );
+
+  const scrollRef = useRef<HTMLDivElement | null>(null);
+  const scrollRafRef = useRef<number | null>(null);
+  const [scrollTop, setScrollTop] = useState(0);
+  const [viewportHeight, setViewportHeight] = useState(600);
+
+  // Reset scroll position when switching files or receiving a fresh diff
+  useEffect(() => {
+    setScrollTop(0);
+    if (scrollRef.current) {
+      scrollRef.current.scrollTop = 0;
+      scrollRef.current.scrollLeft = 0;
+    }
+  }, [file?.path, diffResult]);
+
+  // Measure visible viewport height for windowed rendering
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+
+    setViewportHeight(el.clientHeight || 600);
+    const observer = new ResizeObserver((entries) => {
+      const height = entries[0]?.contentRect.height;
+      if (height) setViewportHeight(height);
+    });
+    observer.observe(el);
+
+    return () => {
+      observer.disconnect();
+      if (scrollRafRef.current !== null) {
+        window.cancelAnimationFrame(scrollRafRef.current);
+        scrollRafRef.current = null;
+      }
+    };
+  }, [parsedLines.length > 0]);
+
+  const handleScroll = useCallback(() => {
+    if (scrollRafRef.current !== null) return;
+    scrollRafRef.current = window.requestAnimationFrame(() => {
+      scrollRafRef.current = null;
+      if (scrollRef.current) {
+        setScrollTop(scrollRef.current.scrollTop);
+      }
+    });
+  }, []);
 
   if (!file) {
     return (
@@ -187,6 +261,15 @@ export const GitDiffView = memo(function GitDiffView({
   }
 
   const { dir, name } = splitFilePath(file.path);
+  const startIdx = Math.max(
+    0,
+    Math.floor(scrollTop / ROW_HEIGHT) - OVERSCAN_ROWS,
+  );
+  const endIdx = Math.min(
+    parsedLines.length,
+    Math.ceil((scrollTop + viewportHeight) / ROW_HEIGHT) + OVERSCAN_ROWS,
+  );
+  const visibleLines = parsedLines.slice(startIdx, endIdx);
 
   return (
     <div className="flex h-full min-w-0 flex-col bg-app">
@@ -247,85 +330,80 @@ export const GitDiffView = memo(function GitDiffView({
           Sem alterações de conteúdo para exibir.
         </div>
       ) : (
-        <div className="min-h-0 flex-1 overflow-auto font-mono text-[11.5px] leading-[1.55]">
-          <table className="w-full border-collapse">
-            <tbody>
-              {parsedLines.map((line, idx) => {
-                if (line.kind === "hunk") {
-                  return (
-                    <tr
-                      key={idx}
-                      className="bg-diff-hunk-bg text-diff-hunk-text"
-                    >
-                      <td
-                        colSpan={2}
-                        className="w-[72px] select-none border-r border-line-subtle/60 px-2 py-0.5 text-center text-[10px] opacity-70"
-                      >
-                        ···
-                      </td>
-                      <td className="px-3 py-0.5 whitespace-pre">
-                        {line.content}
-                      </td>
-                    </tr>
-                  );
-                }
+        <div
+          ref={scrollRef}
+          onScroll={handleScroll}
+          className="min-h-0 flex-1 overflow-auto font-mono text-[11.5px]"
+        >
+          <div
+            className="min-w-max"
+            style={{
+              paddingTop: startIdx * ROW_HEIGHT,
+              paddingBottom: (parsedLines.length - endIdx) * ROW_HEIGHT,
+            }}
+          >
+            {visibleLines.map((line, offset) => {
+              const idx = startIdx + offset;
 
-                if (line.kind === "meta") {
-                  return (
-                    <tr key={idx} className="text-fg-muted">
-                      <td
-                        colSpan={2}
-                        className="select-none border-r border-line-subtle/60 px-2 py-0.5"
-                      />
-                      <td className="px-3 py-0.5 italic">{line.content}</td>
-                    </tr>
-                  );
-                }
-
-                const isAdd = line.kind === "add";
-                const isDel = line.kind === "del";
-                const rowBg = isAdd
-                  ? "bg-diff-add-bg"
-                  : isDel
-                    ? "bg-diff-del-bg"
-                    : "";
-                const gutterBg = isAdd
-                  ? "bg-diff-add-gutter text-diff-add-text"
-                  : isDel
-                    ? "bg-diff-del-gutter text-diff-del-text"
-                    : "text-fg-muted/70";
-                const sign = isAdd ? "+" : isDel ? "−" : " ";
-                const signColor = isAdd
-                  ? "text-diff-add-text"
-                  : isDel
-                    ? "text-diff-del-text"
-                    : "text-transparent";
-
+              if (line.kind === "hunk") {
                 return (
-                  <tr key={idx} className={rowBg}>
-                    <td
-                      className={`w-[36px] select-none px-1.5 text-right text-[10.5px] tabular-nums ${gutterBg}`}
-                    >
-                      {line.oldLine ?? ""}
-                    </td>
-                    <td
-                      className={`w-[36px] select-none border-r border-line-subtle/60 px-1.5 text-right text-[10.5px] tabular-nums ${gutterBg}`}
-                    >
-                      {line.newLine ?? ""}
-                    </td>
-                    <td className="whitespace-pre px-2 text-fg">
-                      <span
-                        className={`mr-1.5 inline-block w-2.5 select-none font-semibold ${signColor}`}
-                      >
-                        {sign}
-                      </span>
+                  <div
+                    key={idx}
+                    className="flex h-5 items-center bg-diff-hunk-bg leading-5 text-diff-hunk-text"
+                  >
+                    <span className="w-[72px] shrink-0 select-none border-r border-line-subtle/60 px-2 text-center text-[10px] opacity-70">
+                      ···
+                    </span>
+                    <span className="flex-1 whitespace-pre px-3">
                       {line.content}
-                    </td>
-                  </tr>
+                    </span>
+                  </div>
                 );
-              })}
-            </tbody>
-          </table>
+              }
+
+              if (line.kind === "meta") {
+                return (
+                  <div
+                    key={idx}
+                    className="flex h-5 items-center leading-5 text-fg-muted"
+                  >
+                    <span className="w-[72px] shrink-0 select-none border-r border-line-subtle/60 px-2" />
+                    <span className="flex-1 whitespace-pre px-3 italic">
+                      {line.content}
+                    </span>
+                  </div>
+                );
+              }
+
+              const style = DIFF_LINE_STYLE[line.kind];
+
+              return (
+                <div
+                  key={idx}
+                  className={`flex h-5 items-center leading-5 ${style.rowBg}`}
+                >
+                  <span
+                    className={`w-9 shrink-0 select-none px-1.5 text-right text-[10.5px] tabular-nums ${style.gutterBg}`}
+                  >
+                    {line.oldLine ?? ""}
+                  </span>
+                  <span
+                    className={`w-9 shrink-0 select-none border-r border-line-subtle/60 px-1.5 text-right text-[10.5px] tabular-nums ${style.gutterBg}`}
+                  >
+                    {line.newLine ?? ""}
+                  </span>
+                  <span className="flex-1 whitespace-pre px-2 text-fg">
+                    <span
+                      className={`mr-1.5 inline-block w-2.5 select-none font-semibold ${style.signColor}`}
+                    >
+                      {style.sign}
+                    </span>
+                    {line.content}
+                  </span>
+                </div>
+              );
+            })}
+          </div>
         </div>
       )}
     </div>

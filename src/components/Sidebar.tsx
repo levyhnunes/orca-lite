@@ -1,12 +1,4 @@
-import {
-  memo,
-  useCallback,
-  useEffect,
-  useMemo,
-  useRef,
-  useState,
-  type PointerEvent as ReactPointerEvent,
-} from "react";
+import { memo, useCallback, useMemo, useRef } from "react";
 import {
   Bot,
   ChevronDown,
@@ -17,13 +9,13 @@ import {
   GitBranch,
   GitFork,
   Palette,
-  PanelLeft,
   RefreshCw,
   SmilePlus,
   Trash2,
 } from "lucide-react";
 import { useShallow } from "zustand/react/shallow";
 import { aggregateWorkspaceSummaries } from "../lib/agentSignals";
+import { useHorizontalResize } from "../lib/useHorizontalResize";
 import {
   clampSidebarWidth,
   DEFAULT_SIDEBAR_WIDTH,
@@ -31,6 +23,7 @@ import {
 } from "../store/useAppStore";
 import { AgentStatusBadge } from "./AgentStatusBadge";
 import { ProjectFilterMenu } from "./ProjectFilterMenu";
+import { SidebarToggleButton } from "./SidebarToggleButton";
 
 export { PROJECT_FILTER_BUTTON_ID } from "./ProjectFilterMenu";
 import type {
@@ -353,77 +346,30 @@ export const Sidebar = memo(function Sidebar({
     })),
   );
 
-  const [dragWidth, setDragWidth] = useState<number | null>(null);
-  const dragCleanupRef = useRef<(() => void) | null>(null);
+  const sidebarRef = useRef<HTMLElement | null>(null);
 
-  useEffect(() => {
-    return () => {
-      dragCleanupRef.current?.();
-    };
+  const clampDragWidth = useCallback((rawWidth: number) => {
+    const dynamicMax = Math.max(
+      DEFAULT_SIDEBAR_WIDTH,
+      Math.round(window.innerWidth * 0.48),
+    );
+    return Math.min(dynamicMax, clampSidebarWidth(rawWidth));
   }, []);
 
-  const handleToggleSidebar = useCallback(() => {
-    useAppStore.getState().toggleSidebar();
+  const commitSidebarWidth = useCallback((width: number) => {
+    useAppStore.getState().setSidebarWidth(width);
   }, []);
+
+  const resizeHandlers = useHorizontalResize({
+    targetRef: sidebarRef,
+    edge: "right",
+    clampWidth: clampDragWidth,
+    onCommit: commitSidebarWidth,
+  });
 
   const handleResetWidth = useCallback(() => {
-    setDragWidth(null);
     useAppStore.getState().setSidebarWidth(DEFAULT_SIDEBAR_WIDTH);
   }, []);
-
-  const handleResizeStart = useCallback(
-    (e: ReactPointerEvent<HTMLDivElement>) => {
-      e.preventDefault();
-      const startX = e.clientX;
-      const startWidth = dragWidth ?? sidebarWidth;
-      const dynamicMax = Math.max(
-        DEFAULT_SIDEBAR_WIDTH,
-        Math.round(window.innerWidth * 0.48),
-      );
-      let rafId: number | null = null;
-      let latestWidth = startWidth;
-
-      const onPointerMove = (moveEv: PointerEvent) => {
-        latestWidth = Math.min(
-          dynamicMax,
-          clampSidebarWidth(startWidth + (moveEv.clientX - startX)),
-        );
-        if (rafId === null) {
-          rafId = window.requestAnimationFrame(() => {
-            rafId = null;
-            setDragWidth(latestWidth);
-          });
-        }
-      };
-
-      const cleanup = () => {
-        if (rafId !== null) {
-          window.cancelAnimationFrame(rafId);
-          rafId = null;
-        }
-        window.removeEventListener("pointermove", onPointerMove);
-        window.removeEventListener("pointerup", finish);
-        window.removeEventListener("pointercancel", finish);
-        document.body.style.cursor = "";
-        document.body.style.userSelect = "";
-        dragCleanupRef.current = null;
-      };
-
-      const finish = () => {
-        cleanup();
-        setDragWidth(null);
-        useAppStore.getState().setSidebarWidth(latestWidth);
-      };
-
-      document.body.style.cursor = "col-resize";
-      document.body.style.userSelect = "none";
-      window.addEventListener("pointermove", onPointerMove);
-      window.addEventListener("pointerup", finish);
-      window.addEventListener("pointercancel", finish);
-      dragCleanupRef.current = cleanup;
-    },
-    [dragWidth, sidebarWidth],
-  );
 
   // No project checked in the filter = show every project.
   const visibleProjects = useMemo(() => {
@@ -433,15 +379,14 @@ export const Sidebar = memo(function Sidebar({
     return filtered.length > 0 ? filtered : projects;
   }, [projects, projectFilterIds]);
 
-  const effectiveWidth = dragWidth ?? sidebarWidth;
-
   return (
     <aside
-      style={{ width: `${effectiveWidth}px`, maxWidth: "48%" }}
+      ref={sidebarRef}
+      style={{ width: `${sidebarWidth}px`, maxWidth: "48%" }}
       className="relative flex h-full shrink-0 select-none flex-col border-r border-line-subtle bg-sidebar"
     >
       <div
-        onPointerDown={handleResizeStart}
+        {...resizeHandlers}
         onDoubleClick={handleResetWidth}
         title="Arraste para redimensionar a sidebar (duplo clique para restaurar)"
         className="absolute top-0 right-0 bottom-0 z-20 w-1.5 translate-x-1/2 cursor-col-resize transition-colors hover:bg-accent/40 active:bg-accent/60"
@@ -455,14 +400,7 @@ export const Sidebar = memo(function Sidebar({
           data-tauri-drag-region
           className="flex min-w-0 items-center gap-1.5"
         >
-          <button
-            type="button"
-            onClick={handleToggleSidebar}
-            title="Ocultar sidebar (⌘B)"
-            className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-fg-muted transition hover:bg-surface-hover hover:text-fg"
-          >
-            <PanelLeft className="h-3.5 w-3.5" />
-          </button>
+          <SidebarToggleButton collapsed={false} />
           <span
             data-tauri-drag-region
             className="truncate text-xs font-semibold tracking-wide text-fg-secondary"
