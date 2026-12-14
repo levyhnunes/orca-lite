@@ -2,6 +2,7 @@ import { Terminal, type ITheme } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import { WebLinksAddon } from "@xterm/addon-web-links";
 import { WebglAddon } from "@xterm/addon-webgl";
+import { AgentSessionTracker } from "./agentSignals";
 import {
   openExternalUrl,
   ptyKill,
@@ -9,6 +10,7 @@ import {
   ptySpawn,
   ptyWrite,
 } from "./tauri";
+import type { AgentHookEvent, TabAgentState } from "../types";
 
 const BACKGROUND_FLUSH_MS = 120;
 const WHEEL_GESTURE_GAP_MS = 200;
@@ -220,6 +222,27 @@ export type ExitCallback = (
   exitCode: number | null,
 ) => void;
 
+export const DEFAULT_TERMINAL_FONT_SIZE = 13;
+const MIN_TERMINAL_FONT_SIZE = 8;
+const MAX_TERMINAL_FONT_SIZE = 32;
+
+/** Rounds and clamps a font size to the supported range; invalid values become the default. */
+export function clampTerminalFontSize(size: unknown): number {
+  if (typeof size !== "number" || !Number.isFinite(size)) {
+    return DEFAULT_TERMINAL_FONT_SIZE;
+  }
+  return Math.min(
+    MAX_TERMINAL_FONT_SIZE,
+    Math.max(MIN_TERMINAL_FONT_SIZE, Math.round(size)),
+  );
+}
+
+export type AgentStateChangeCallback = (
+  tabId: string,
+  workspacePath: string,
+  nextState: TabAgentState | null,
+) => void;
+
 interface TerminalSession {
   tabId: string;
   workspacePath: string;
@@ -239,12 +262,15 @@ interface TerminalSession {
   pendingBytes: number;
   flushHandle: number | null;
   flushMode: "raf" | "timer" | null;
+  agentTracker: AgentSessionTracker;
 }
 
 class TerminalSessionManager {
   private sessions = new Map<string, TerminalSession>();
   private onExitCallback: ExitCallback | null = null;
+  private onAgentStateChangeCallback: AgentStateChangeCallback | null = null;
   private currentTheme: ITheme = {};
+  private currentFontSize = DEFAULT_TERMINAL_FONT_SIZE;
 
   /**
    * Pastes text into the attached (visible) terminal, the same way a clipboard paste
@@ -262,6 +288,56 @@ class TerminalSessionManager {
 
   setExitHandler(cb: ExitCallback): void {
     this.onExitCallback = cb;
+  }
+
+  setAgentStateChangeHandler(cb: AgentStateChangeCallback): void {
+    this.onAgentStateChangeCallback = cb;
+  }
+
+  private emitAgentStateIfChanged(
+    session: TerminalSession,
+    changed: boolean,
+  ): void {
+    if (!changed) return;
+    this.onAgentStateChangeCallback?.(
+      session.tabId,
+      session.workspacePath,
+      session.agentTracker.getState(),
+    );
+  }
+
+  private resetAgentState(session: TerminalSession): void {
+    this.emitAgentStateIfChanged(session, session.agentTracker.reset());
+  }
+
+  handleHookEvent(event: AgentHookEvent): void {
+    const session = this.sessions.get(event.tabId);
+    if (!session || session.disposed || !session.ptyId) return;
+    if (event.ptyId && session.ptyId !== event.ptyId) return;
+    this.emitAgentStateIfChanged(
+      session,
+      session.agentTracker.handleHookEvent(event),
+    );
+  }
+
+  dismissDone(tabId: string): void {
+    const session = this.sessions.get(tabId);
+    if (!session || session.disposed) return;
+    this.emitAgentStateIfChanged(session, session.agentTracker.dismissDone());
+  }
+
+  /**
+   * Applies the font size to the attached terminal now (refitting it and resizing its PTY);
+   * detached terminals pick it up lazily on attach, like the theme.
+   */
+  setFontSize(size: number): void {
+    if (this.currentFontSize === size) return;
+    this.currentFontSize = size;
+    for (const session of this.sessions.values()) {
+      if (session.disposed || !session.attached) continue;
+      session.term.options.fontSize = size;
+      this.scheduleSyncSize(session, false);
+    }
   }
 
   setTheme(theme: ITheme): void {
@@ -290,7 +366,7 @@ class TerminalSessionManager {
       cursorStyle: "bar",
       fontFamily:
         '"JetBrains Mono", "SF Mono", "Fira Code", Menlo, Monaco, "Courier New", monospace',
-      fontSize: 13,
+      fontSize: this.currentFontSize,
       lineHeight: 1.25,
       scrollback: 10000,
       scrollSensitivity: IS_MAC ? 2 : 1,
@@ -349,6 +425,7 @@ class TerminalSessionManager {
       pendingBytes: 0,
       flushHandle: null,
       flushMode: null,
+      agentTracker: new AgentSessionTracker(),
     };
 
     term.attachCustomWheelEventHandler(createWheelHandler(term));
@@ -356,6 +433,69 @@ class TerminalSessionManager {
     term.onData((data) => {
       if (!session.disposed && session.ptyId) {
         ptyWrite(session.ptyId, data).catch(() => {});
+      }
+    });
+
+    // Track only real human keyboard input (never mouse tracking, focus reports,
+    // or terminal DSR/DA query responses that also pass through term.onData).
+    term.onKey(({ key, domEvent }) => {
+      if (session.disposed) return;
+      if (
+        domEvent.key === "Shift" ||
+        domEvent.key === "Control" ||
+        domEvent.key === "Alt" ||
+        domEvent.key === "Meta" ||
+        domEvent.key === "CapsLock"
+      ) {
+        return;
+      }
+      const submittedEnter =
+        key === "\r" || key === "\n" || domEvent.key === "Enter";
+      const interrupted =
+        domEvent.key === "Escape" ||
+        (domEvent.ctrlKey && domEvent.key.toLowerCase() === "c");
+      this.emitAgentStateIfChanged(
+        session,
+        session.agentTracker.handleUserKey(submittedEnter, interrupted),
+      );
+    });
+
+    // Event-driven fallback signals for CLI agents without hooks configured.
+    term.parser.registerOscHandler(9, (data) => {
+      if (!session.disposed && session.ptyId) {
+        this.emitAgentStateIfChanged(
+          session,
+          session.agentTracker.handleOsc9(data),
+        );
+      }
+      return true;
+    });
+
+    term.parser.registerOscHandler(777, (data) => {
+      if (!session.disposed && session.ptyId) {
+        this.emitAgentStateIfChanged(
+          session,
+          session.agentTracker.handleOsc777(data),
+        );
+      }
+      return true;
+    });
+
+    term.onTitleChange((title) => {
+      if (!session.disposed && session.ptyId) {
+        this.emitAgentStateIfChanged(
+          session,
+          session.agentTracker.handleTitleChange(title),
+        );
+      }
+    });
+
+    term.onBell(() => {
+      if (!session.disposed && session.ptyId) {
+        this.emitAgentStateIfChanged(
+          session,
+          session.agentTracker.handleBell(session.attached),
+        );
       }
     });
 
@@ -503,12 +643,14 @@ class TerminalSessionManager {
     const rows = Math.max(session.term.rows || 24, 5);
     session.lastSize = { cols, rows };
 
-    ptySpawn(ptyId, session.workspacePath, cols, rows, (event) => {
+    ptySpawn(ptyId, session.tabId, session.workspacePath, cols, rows, (event) => {
       if (session.disposed || session.ptyId !== ptyId) return;
 
       if (event.kind === "data") {
         this.enqueueOutput(session, event.data);
       } else if (event.kind === "exit") {
+        session.ptyId = null;
+        this.resetAgentState(session);
         this.flushOutput(session);
         session.term.write(
           `\r\n\x1b[90m[Processo encerrado${
@@ -523,6 +665,8 @@ class TerminalSessionManager {
       }
     }).catch((err) => {
       if (session.disposed || session.ptyId !== ptyId) return;
+      session.ptyId = null;
+      this.resetAgentState(session);
       session.term.write(
         `\r\n\x1b[31mErro ao iniciar PTY: ${String(err)}\x1b[0m\r\n`,
       );
@@ -556,6 +700,9 @@ class TerminalSessionManager {
     if (session.appliedTheme !== this.currentTheme) {
       session.term.options.theme = this.currentTheme;
       session.appliedTheme = this.currentTheme;
+    }
+    if (session.term.options.fontSize !== this.currentFontSize) {
+      session.term.options.fontSize = this.currentFontSize;
     }
 
     this.attachWebgl(session);
@@ -607,6 +754,7 @@ class TerminalSessionManager {
     this.clearScheduledFlush(session);
     session.pendingChunks = [];
     session.pendingBytes = 0;
+    this.resetAgentState(session);
 
     if (session.opened) {
       session.term.reset();
@@ -633,10 +781,12 @@ class TerminalSessionManager {
 
     const ptyId = session.ptyId;
     session.ptyId = null;
+    this.resetAgentState(session);
 
     this.clearScheduledFlush(session);
     session.pendingChunks = [];
     session.pendingBytes = 0;
+    this.resetAgentState(session);
     window.cancelAnimationFrame(session.resizeRafId);
     session.resizeObserver?.disconnect();
     session.resizeObserver = null;

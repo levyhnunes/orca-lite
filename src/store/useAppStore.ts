@@ -1,4 +1,8 @@
 import { create } from "zustand";
+import {
+  aggregateWorkspaceAgentStatus,
+  areWorkspaceSummariesEqual,
+} from "../lib/agentSignals";
 import { extractFirstGrapheme } from "../lib/emoji";
 import { baseName } from "../lib/paths";
 import {
@@ -9,7 +13,11 @@ import {
   loadPersistedState,
   savePersistedState,
 } from "../lib/tauri";
-import { terminalSessions } from "../lib/terminalSessions";
+import {
+  clampTerminalFontSize,
+  DEFAULT_TERMINAL_FONT_SIZE,
+  terminalSessions,
+} from "../lib/terminalSessions";
 import {
   applyDocumentTheme,
   cacheThemePrefs,
@@ -21,8 +29,10 @@ import {
 import type {
   Project,
   RepoInfo,
+  TabAgentState,
   TerminalTab,
   ThemeId,
+  WorkspaceAgentSummary,
   WorktreeInfo,
 } from "../types";
 
@@ -32,17 +42,23 @@ interface AppStore {
   terminalDefaultTheme: boolean;
   /** Project ids selected in the sidebar filter; empty = show every project. */
   projectFilterIds: string[];
+  /** Terminal font size in px, changed with Cmd + / Cmd - / Cmd 0. */
+  terminalFontSize: number;
   projects: Project[];
   repoInfoByProjectId: Record<string, RepoInfo>;
   collapsedProjects: Record<string, boolean>;
   activeWorkspacePath: string | null;
   tabsByWorkspace: Record<string, TerminalTab[]>;
   activeTabByWorkspace: Record<string, string>;
+  agentStateByTabId: Record<string, TabAgentState>;
+  agentSummaryByWorkspace: Record<string, WorkspaceAgentSummary>;
   toast: string | null;
 
   hydrate: () => Promise<void>;
   setTheme: (theme: ThemeId) => void;
   setTerminalDefaultTheme: (useDefault: boolean) => void;
+  /** Grows (+1) or shrinks (-1) the terminal font; 0 resets it to the default. */
+  zoomTerminal: (step: -1 | 0 | 1) => void;
   toggleProjectFilter: (projectId: string) => void;
   clearProjectFilter: () => void;
   showToast: (message: string) => void;
@@ -79,6 +95,11 @@ interface AppStore {
   setActiveTab: (workspacePath: string, tabId: string) => void;
   cycleActiveWorkspaceTab: (delta: number) => void;
   selectActiveWorkspaceTabByIndex: (index: number) => void;
+  setTabAgentState: (
+    tabId: string,
+    workspacePath: string,
+    nextState: TabAgentState | null,
+  ) => void;
 }
 
 function makeTab(workspacePath: string, existingCount: number): TerminalTab {
@@ -177,12 +198,15 @@ export const useAppStore = create<AppStore>((set, get) => ({
   theme: INITIAL_THEME_PREFS.theme,
   terminalDefaultTheme: INITIAL_THEME_PREFS.terminalDefaultTheme,
   projectFilterIds: [],
+  terminalFontSize: DEFAULT_TERMINAL_FONT_SIZE,
   projects: [],
   repoInfoByProjectId: {},
   collapsedProjects: {},
   activeWorkspacePath: null,
   tabsByWorkspace: {},
   activeTabByWorkspace: {},
+  agentStateByTabId: {},
+  agentSummaryByWorkspace: {},
   toast: null,
 
   setTheme: (theme: ThemeId) => {
@@ -195,6 +219,18 @@ export const useAppStore = create<AppStore>((set, get) => ({
         ? state
         : { terminalDefaultTheme: useDefault },
     );
+  },
+
+  zoomTerminal: (step: -1 | 0 | 1) => {
+    set((state) => {
+      const next =
+        step === 0
+          ? DEFAULT_TERMINAL_FONT_SIZE
+          : clampTerminalFontSize(state.terminalFontSize + step);
+      return next === state.terminalFontSize
+        ? state
+        : { terminalFontSize: next };
+    });
   },
 
   toggleProjectFilter: (projectId: string) => {
@@ -251,6 +287,9 @@ export const useAppStore = create<AppStore>((set, get) => ({
       set((state) => ({
         theme: resolvedTheme,
         terminalDefaultTheme: resolvedTerminalDefault,
+        terminalFontSize: clampTerminalFontSize(
+          saved.terminalFontSize ?? DEFAULT_TERMINAL_FONT_SIZE,
+        ),
         projectFilterIds: (saved.projectFilterIds ?? []).filter((id) =>
           canonicalProjects.some((p) => p.id === id),
         ),
@@ -641,15 +680,18 @@ export const useAppStore = create<AppStore>((set, get) => ({
   },
 
   setActiveTab: (workspacePath: string, tabId: string) => {
-    set((state) => {
-      if (state.activeTabByWorkspace[workspacePath] === tabId) return state;
-      return {
-        activeTabByWorkspace: {
-          ...state.activeTabByWorkspace,
-          [workspacePath]: tabId,
-        },
-      };
-    });
+    // Clicking the already-active tab dismisses a "done" badge; switching to a
+    // tab keeps "done" visible until the user types or clicks it again.
+    if (get().activeTabByWorkspace[workspacePath] === tabId) {
+      terminalSessions.dismissDone(tabId);
+      return;
+    }
+    set((state) => ({
+      activeTabByWorkspace: {
+        ...state.activeTabByWorkspace,
+        [workspacePath]: tabId,
+      },
+    }));
   },
 
   cycleActiveWorkspaceTab: (delta: number) => {
@@ -674,11 +716,55 @@ export const useAppStore = create<AppStore>((set, get) => ({
       get().setActiveTab(activeWorkspacePath, tabs[index].id);
     }
   },
+
+  setTabAgentState: (
+    tabId: string,
+    workspacePath: string,
+    nextState: TabAgentState | null,
+  ) => {
+    set((state) => {
+      const prevState = state.agentStateByTabId[tabId];
+      if (nextState === null && !prevState) return state;
+
+      const nextAgentStateByTabId =
+        nextState === null
+          ? omitKeys(state.agentStateByTabId, [tabId])
+          : { ...state.agentStateByTabId, [tabId]: nextState };
+
+      const prevSummary = state.agentSummaryByWorkspace[workspacePath];
+      const nextSummary = aggregateWorkspaceAgentStatus(
+        state.tabsByWorkspace[workspacePath],
+        nextAgentStateByTabId,
+      );
+
+      let nextAgentSummaryByWorkspace = state.agentSummaryByWorkspace;
+      if (!areWorkspaceSummariesEqual(prevSummary, nextSummary)) {
+        nextAgentSummaryByWorkspace =
+          nextSummary === undefined
+            ? omitKeys(state.agentSummaryByWorkspace, [workspacePath])
+            : {
+                ...state.agentSummaryByWorkspace,
+                [workspacePath]: nextSummary,
+              };
+      }
+
+      return {
+        agentStateByTabId: nextAgentStateByTabId,
+        agentSummaryByWorkspace: nextAgentSummaryByWorkspace,
+      };
+    });
+  },
 }));
 
 terminalSessions.setExitHandler((workspacePath, tabId, exitCode) => {
   useAppStore.getState().markTabExited(workspacePath, tabId, exitCode);
 });
+
+terminalSessions.setAgentStateChangeHandler(
+  (tabId, workspacePath, nextState) => {
+    useAppStore.getState().setTabAgentState(tabId, workspacePath, nextState);
+  },
+);
 
 // Apply initial cached theme once before first paint (without rewriting localStorage).
 applyDocumentTheme(
@@ -708,6 +794,13 @@ useAppStore.subscribe((state, prev) => {
   cacheThemePrefs(state.theme, state.terminalDefaultTheme);
 });
 
+// Terminal font size pipeline: applied to xterm outside React.
+useAppStore.subscribe((state, prev) => {
+  if (state.terminalFontSize !== prev.terminalFontSize) {
+    terminalSessions.setFontSize(state.terminalFontSize);
+  }
+});
+
 // Single serialized persistence pipeline reacting to persisted-state changes
 // only after initial hydration completes.
 useAppStore.subscribe((state, prev) => {
@@ -717,7 +810,8 @@ useAppStore.subscribe((state, prev) => {
     state.activeWorkspacePath === prev.activeWorkspacePath &&
     state.theme === prev.theme &&
     state.terminalDefaultTheme === prev.terminalDefaultTheme &&
-    state.projectFilterIds === prev.projectFilterIds
+    state.projectFilterIds === prev.projectFilterIds &&
+    state.terminalFontSize === prev.terminalFontSize
   ) {
     return;
   }
@@ -728,6 +822,10 @@ useAppStore.subscribe((state, prev) => {
     theme: state.theme,
     terminalDefaultTheme: state.terminalDefaultTheme,
     projectFilterIds: state.projectFilterIds,
+    terminalFontSize:
+      state.terminalFontSize === DEFAULT_TERMINAL_FONT_SIZE
+        ? undefined
+        : state.terminalFontSize,
   };
   persistQueue = persistQueue
     .then(() => savePersistedState(snapshot))

@@ -14,6 +14,8 @@ export interface PersistedState {
   terminalDefaultTheme?: boolean;
   /** Project ids selected in the sidebar filter; empty = show every project. */
   projectFilterIds?: string[];
+  /** Terminal font size in px chosen via Cmd +/-; absent = default size. */
+  terminalFontSize?: number;
 }
 
 export interface WorktreeInfo {
@@ -42,6 +44,46 @@ export interface TerminalTab {
   title: string;
   status: "running" | "exited";
   exitCode: number | null;
+}
+
+export type AgentStatus = "idle" | "working" | "waiting" | "done";
+
+export type AgentStatusReason = "permission" | "question" | "error";
+
+export type AgentSignalSource = "hook" | "terminal";
+
+export interface TabAgentState {
+  status: AgentStatus;
+  source: AgentSignalSource;
+  reason?: AgentStatusReason;
+  agentName?: string;
+  message?: string;
+  updatedAt: number;
+}
+
+export interface WorkspaceAgentSummary {
+  status: AgentStatus;
+  count: number;
+  reason?: AgentStatusReason;
+  agentName?: string;
+  message?: string;
+}
+
+export interface AgentHookEvent {
+  tabId: string;
+  ptyId?: string;
+  status: AgentStatus;
+  reason?: AgentStatusReason;
+  agentName?: string;
+  message?: string;
+}
+
+export interface AgentIntegrationInfo {
+  id: string;
+  name: string;
+  configPath: string;
+  installed: boolean;
+  detected: boolean;
 }
 
 export type PtyEvent =

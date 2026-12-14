@@ -1,3 +1,4 @@
+use crate::agent_hooks::AgentHookServer;
 use portable_pty::{native_pty_system, ChildKiller, CommandBuilder, MasterPty, PtySize};
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -162,13 +163,22 @@ fn default_shell() -> String {
 #[tauri::command]
 pub async fn pty_spawn(
     id: String,
+    tab_id: String,
     cwd: String,
     cols: u16,
     rows: u16,
     on_event: Channel<InvokeResponseBody>,
     manager: State<'_, PtyManager>,
+    hook_server: State<'_, AgentHookServer>,
 ) -> Result<(), String> {
     let sessions_map = Arc::clone(&manager.sessions);
+    let hook_env = hook_server.is_enabled().then(|| {
+        (
+            hook_server.url().to_string(),
+            hook_server.token().to_string(),
+            hook_server.script_path().to_string_lossy().to_string(),
+        )
+    });
 
     tauri::async_runtime::spawn_blocking(move || {
         let pty_system = native_pty_system();
@@ -191,6 +201,14 @@ pub async fn pty_spawn(
         cmd.env("TERM", "xterm-256color");
         cmd.env("COLORTERM", "truecolor");
         cmd.env("TERM_PROGRAM", "orca-lite");
+        cmd.env("ORCA_LITE_PTY_ID", &id);
+        cmd.env("ORCA_LITE_TAB_ID", &tab_id);
+        cmd.env("ORCA_LITE_WORKSPACE", &cwd);
+        if let Some((hook_url, hook_token, hook_script)) = &hook_env {
+            cmd.env("ORCA_LITE_HOOK_URL", hook_url);
+            cmd.env("ORCA_LITE_HOOK_TOKEN", hook_token);
+            cmd.env("ORCA_LITE_HOOK_SCRIPT", hook_script);
+        }
         if std::env::var("LANG").is_err() {
             cmd.env("LANG", "en_US.UTF-8");
         }

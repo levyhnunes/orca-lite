@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Plus, Terminal } from "lucide-react";
-import { listen, TauriEvent } from "@tauri-apps/api/event";
+import { TauriEvent } from "@tauri-apps/api/event";
 import { useShallow } from "zustand/react/shallow";
+import { AgentHooksModal } from "./components/AgentHooksModal";
 import { CreateWorktreeModal } from "./components/CreateWorktreeModal";
 import { EmptyState } from "./components/EmptyState";
 import { ProjectEmojiModal } from "./components/ProjectEmojiModal";
@@ -13,10 +14,15 @@ import { ThemeModal } from "./components/ThemeModal";
 import { Toast } from "./components/Toast";
 import { baseName, shellEscapePath } from "./lib/paths";
 import { matchGlobalShortcut } from "./lib/shortcuts";
-import { pickFolder } from "./lib/tauri";
+import { pickFolder, subscribeTauriEvent } from "./lib/tauri";
 import { terminalSessions } from "./lib/terminalSessions";
 import { useAppStore } from "./store/useAppStore";
-import type { Project, TerminalTab, WorktreeInfo } from "./types";
+import type {
+  AgentHookEvent,
+  Project,
+  TerminalTab,
+  WorktreeInfo,
+} from "./types";
 
 const EMPTY_TABS: TerminalTab[] = [];
 
@@ -40,6 +46,7 @@ export function App() {
   );
 
   const [themeModalOpen, setThemeModalOpen] = useState(false);
+  const [agentHooksModalOpen, setAgentHooksModalOpen] = useState(false);
   const [emojiProject, setEmojiProject] = useState<Project | null>(null);
   const [createWtProject, setCreateWtProject] = useState<Project | null>(null);
   const [removeWtTarget, setRemoveWtTarget] = useState<{
@@ -50,6 +57,7 @@ export function App() {
   const modalOpenRef = useRef(false);
   modalOpenRef.current =
     themeModalOpen ||
+    agentHooksModalOpen ||
     emojiProject !== null ||
     createWtProject !== null ||
     removeWtTarget !== null;
@@ -73,6 +81,14 @@ export function App() {
 
   const handleCloseThemeModal = useCallback(() => {
     setThemeModalOpen(false);
+  }, []);
+
+  const handleOpenAgentHooksModal = useCallback(() => {
+    setAgentHooksModalOpen(true);
+  }, []);
+
+  const handleCloseAgentHooksModal = useCallback(() => {
+    setAgentHooksModalOpen(false);
   }, []);
 
   const handleOpenEmojiPicker = useCallback((project: Project) => {
@@ -102,30 +118,34 @@ export function App() {
     setRemoveWtTarget(null);
   }, []);
 
+  // Listen for structured lifecycle events emitted by Rust's local agent hook server.
+  useEffect(
+    () =>
+      subscribeTauriEvent<AgentHookEvent>(
+        "agent-status",
+        (payload) => terminalSessions.handleHookEvent(payload),
+        "Failed to listen for agent status events",
+      ),
+    [],
+  );
+
   // Files dropped on the window are pasted into the visible terminal as escaped paths,
   // like native macOS terminals (Claude Code reads dropped screenshots this way).
   // Tauri intercepts native file drops, so HTML drop events never see them.
-  useEffect(() => {
-    let unlisten: (() => void) | undefined;
-    let disposed = false;
-    listen<{ paths: string[] }>(TauriEvent.DRAG_DROP, (event) => {
-      if (modalOpenRef.current) return;
-      const { paths } = event.payload;
-      if (paths.length === 0) return;
-      terminalSessions.pasteIntoActive(
-        `${paths.map(shellEscapePath).join(" ")} `,
-      );
-    })
-      .then((fn) => {
-        if (disposed) fn();
-        else unlisten = fn;
-      })
-      .catch((err) => console.error("Failed to listen for file drops:", err));
-    return () => {
-      disposed = true;
-      unlisten?.();
-    };
-  }, []);
+  useEffect(
+    () =>
+      subscribeTauriEvent<{ paths: string[] }>(
+        TauriEvent.DRAG_DROP,
+        ({ paths }) => {
+          if (modalOpenRef.current || paths.length === 0) return;
+          terminalSessions.pasteIntoActive(
+            `${paths.map(shellEscapePath).join(" ")} `,
+          );
+        },
+        "Failed to listen for file drops",
+      ),
+    [],
+  );
 
   // Single capture-phase shortcut listener intercepts global Cmd shortcuts
   // before xterm receives them, without coupling to xterm internals.
@@ -162,6 +182,19 @@ export function App() {
           e.stopPropagation();
           button.click();
         }
+        return;
+      }
+
+      if (
+        shortcut.type === "zoomIn" ||
+        shortcut.type === "zoomOut" ||
+        shortcut.type === "zoomReset"
+      ) {
+        e.preventDefault();
+        e.stopPropagation();
+        store.zoomTerminal(
+          shortcut.type === "zoomIn" ? 1 : shortcut.type === "zoomOut" ? -1 : 0,
+        );
         return;
       }
 
@@ -258,6 +291,7 @@ export function App() {
       <Sidebar
         onAddProject={handleAddProject}
         onOpenThemeModal={handleOpenThemeModal}
+        onOpenAgentHooksModal={handleOpenAgentHooksModal}
         onOpenEmojiPicker={handleOpenEmojiPicker}
         onOpenCreateWorktree={handleOpenCreateWorktree}
         onOpenRemoveWorktree={handleOpenRemoveWorktree}
@@ -304,6 +338,10 @@ export function App() {
       </main>
 
       {themeModalOpen && <ThemeModal onClose={handleCloseThemeModal} />}
+
+      {agentHooksModalOpen && (
+        <AgentHooksModal onClose={handleCloseAgentHooksModal} />
+      )}
 
       {emojiProject && (
         <ProjectEmojiModal

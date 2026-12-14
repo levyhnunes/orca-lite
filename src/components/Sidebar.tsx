@@ -1,5 +1,6 @@
 import { memo, useMemo } from "react";
 import {
+  Bot,
   ChevronDown,
   ChevronRight,
   FolderGit2,
@@ -13,19 +14,77 @@ import {
   Trash2,
 } from "lucide-react";
 import { useShallow } from "zustand/react/shallow";
+import { aggregateWorkspaceSummaries } from "../lib/agentSignals";
 import { useAppStore } from "../store/useAppStore";
+import { AgentStatusBadge } from "./AgentStatusBadge";
 import { ProjectFilterMenu } from "./ProjectFilterMenu";
 
 export { PROJECT_FILTER_BUTTON_ID } from "./ProjectFilterMenu";
-import type { Project, RepoInfo, TerminalTab, WorktreeInfo } from "../types";
+import type {
+  Project,
+  RepoInfo,
+  TerminalTab,
+  WorktreeInfo,
+} from "../types";
 
 interface SidebarProps {
   onAddProject: () => void;
   onOpenThemeModal: () => void;
+  onOpenAgentHooksModal: () => void;
   onOpenEmojiPicker: (project: Project) => void;
   onOpenCreateWorktree: (project: Project) => void;
   onOpenRemoveWorktree: (project: Project, worktree: WorktreeInfo) => void;
 }
+
+interface WorkspaceStatusSlotProps {
+  workspacePath: string;
+  rolledUpPaths?: string[];
+  tabCount: number;
+  hideBadgeOnHover: boolean;
+}
+
+const WorkspaceStatusSlot = memo(function WorkspaceStatusSlot({
+  workspacePath,
+  rolledUpPaths,
+  tabCount,
+  hideBadgeOnHover,
+}: WorkspaceStatusSlotProps) {
+  const directSummary = useAppStore((s) =>
+    rolledUpPaths ? undefined : s.agentSummaryByWorkspace[workspacePath],
+  );
+  const rolledUpSummary = useAppStore(
+    useShallow((s) =>
+      rolledUpPaths
+        ? aggregateWorkspaceSummaries(rolledUpPaths, s.agentSummaryByWorkspace)
+        : undefined,
+    ),
+  );
+  const summary = rolledUpPaths ? rolledUpSummary : directSummary;
+
+  if (summary) {
+    return (
+      <AgentStatusBadge
+        variant="sidebar"
+        hideOnHover={hideBadgeOnHover}
+        status={summary.status}
+        count={summary.count}
+        reason={summary.reason}
+        agentName={summary.agentName}
+        message={summary.message}
+      />
+    );
+  }
+
+  if (tabCount > 0) {
+    return (
+      <span className="rounded bg-badge px-1.5 py-0.5 font-mono text-[10px] text-fg-muted group-hover:hidden">
+        {tabCount}
+      </span>
+    );
+  }
+
+  return null;
+});
 
 interface ProjectItemProps {
   project: Project;
@@ -38,7 +97,7 @@ interface ProjectItemProps {
   onOpenRemoveWorktree: (project: Project, worktree: WorktreeInfo) => void;
 }
 
-function ProjectItem({
+const ProjectItem = memo(function ProjectItem({
   project,
   repoInfo,
   isExpanded,
@@ -49,10 +108,22 @@ function ProjectItem({
   onOpenRemoveWorktree,
 }: ProjectItemProps) {
   const isGit = repoInfo?.isGitRepo ?? false;
-  const extraWorktrees = (repoInfo?.worktrees ?? []).filter(
-    (wt) => !wt.isMain && wt.path !== project.path,
+  const extraWorktrees = useMemo(
+    () =>
+      (repoInfo?.worktrees ?? []).filter(
+        (wt) => !wt.isMain && wt.path !== project.path,
+      ),
+    [project.path, repoInfo?.worktrees],
   );
   const mainTabCount = tabsByWorkspace[project.path]?.length ?? 0;
+  // When a project is collapsed, roll up agent summaries from its hidden worktrees too.
+  const collapsedWorkspacePaths = useMemo(
+    () =>
+      !isExpanded && extraWorktrees.length > 0
+        ? [project.path, ...extraWorktrees.map((wt) => wt.path)]
+        : undefined,
+    [extraWorktrees, isExpanded, project.path],
+  );
   const isMainActive = activeWorkspacePath === project.path;
 
   const {
@@ -125,11 +196,12 @@ function ProjectItem({
           )}
         </div>
 
-        {mainTabCount > 0 && (
-          <span className="rounded bg-badge px-1.5 py-0.5 font-mono text-[10px] text-fg-muted group-hover:hidden">
-            {mainTabCount}
-          </span>
-        )}
+        <WorkspaceStatusSlot
+          workspacePath={project.path}
+          rolledUpPaths={collapsedWorkspacePaths}
+          tabCount={mainTabCount}
+          hideBadgeOnHover={true}
+        />
 
         <div className="hidden shrink-0 items-center gap-0.5 group-hover:flex">
           <button
@@ -206,11 +278,11 @@ function ProjectItem({
                 <span className="min-w-0 flex-1 truncate font-mono text-[11px]">
                   {label}
                 </span>
-                {wtTabCount > 0 && (
-                  <span className="rounded bg-badge px-1.5 py-0.5 font-mono text-[10px] text-fg-muted group-hover:hidden">
-                    {wtTabCount}
-                  </span>
-                )}
+                <WorkspaceStatusSlot
+                  workspacePath={wt.path}
+                  tabCount={wtTabCount}
+                  hideBadgeOnHover={false}
+                />
                 <button
                   type="button"
                   onClick={(e) => {
@@ -238,11 +310,12 @@ function ProjectItem({
       )}
     </div>
   );
-}
+});
 
 export const Sidebar = memo(function Sidebar({
   onAddProject,
   onOpenThemeModal,
+  onOpenAgentHooksModal,
   onOpenEmojiPicker,
   onOpenCreateWorktree,
   onOpenRemoveWorktree,
@@ -286,6 +359,14 @@ export const Sidebar = memo(function Sidebar({
           Orca Lite
         </span>
         <div className="flex items-center gap-0.5">
+          <button
+            type="button"
+            onClick={onOpenAgentHooksModal}
+            title="Status de agentes (Hooks)"
+            className="flex h-6 w-6 items-center justify-center rounded-md text-fg-muted transition hover:bg-surface-hover hover:text-fg"
+          >
+            <Bot className="h-3.5 w-3.5" />
+          </button>
           <button
             type="button"
             onClick={onOpenThemeModal}

@@ -1,7 +1,8 @@
-import { memo, useState } from "react";
+import { memo, useCallback, useEffect, useState } from "react";
 import { GitBranch, Plus, Terminal, X } from "lucide-react";
 import { useAppStore } from "../store/useAppStore";
-import type { TerminalTab } from "../types";
+import type { AgentStatus, TerminalTab } from "../types";
+import { AgentStatusBadge } from "./AgentStatusBadge";
 
 interface TabBarProps {
   workspaceName: string;
@@ -12,6 +13,120 @@ interface TabBarProps {
   activeTabId: string | null;
 }
 
+const ACTIVE_TAB_BORDER: Record<AgentStatus, string> = {
+  idle: "border-line",
+  working: "border-accent-ring",
+  waiting: "border-amber-500/60",
+  done: "border-emerald-500/45",
+};
+
+const INACTIVE_TAB_TONE: Record<AgentStatus, string> = {
+  idle: "border-transparent bg-transparent text-fg-muted hover:bg-surface-hover hover:text-fg",
+  working:
+    "border-accent-ring/60 bg-accent-soft/60 text-fg hover:bg-accent-soft",
+  waiting:
+    "border-amber-500/45 bg-amber-500/10 text-fg hover:bg-amber-500/15",
+  done: "border-emerald-500/35 bg-emerald-500/10 text-fg hover:bg-emerald-500/15",
+};
+
+const AGENT_DOT_TONE: Partial<Record<AgentStatus, string>> = {
+  waiting: "bg-amber-500",
+  working: "bg-accent-icon",
+};
+
+interface TabItemProps {
+  tab: TerminalTab;
+  workspacePath: string;
+  isActive: boolean;
+  isEditing: boolean;
+  onStartEditing: (tabId: string) => void;
+  onCommitEditing: (tabId: string, title: string) => void;
+  onCancelEditing: () => void;
+}
+
+const TabItem = memo(function TabItem({
+  tab,
+  workspacePath,
+  isActive,
+  isEditing,
+  onStartEditing,
+  onCommitEditing,
+  onCancelEditing,
+}: TabItemProps) {
+  const [draftTitle, setDraftTitle] = useState(tab.title);
+  const agentState = useAppStore((s) => s.agentStateByTabId[tab.id]);
+  const agentStatus: AgentStatus = agentState?.status ?? "idle";
+  const { setActiveTab, closeTab } = useAppStore.getState();
+
+  useEffect(() => {
+    if (isEditing) {
+      setDraftTitle(tab.title);
+    }
+  }, [isEditing, tab.title]);
+
+  const tabToneClass = isActive
+    ? `${ACTIVE_TAB_BORDER[agentStatus]} bg-surface-active text-fg shadow-sm`
+    : INACTIVE_TAB_TONE[agentStatus];
+
+  const dotClass =
+    AGENT_DOT_TONE[agentStatus] ??
+    (tab.status === "running" ? "bg-emerald-500" : "bg-fg-muted");
+
+  return (
+    <div
+      onClick={() => setActiveTab(workspacePath, tab.id)}
+      onDoubleClick={() => onStartEditing(tab.id)}
+      className={`group flex h-8 max-w-[260px] shrink-0 cursor-pointer items-center gap-2 rounded-md border px-2.5 text-xs transition ${tabToneClass}`}
+    >
+      <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${dotClass}`} />
+      <Terminal className="h-3.5 w-3.5 shrink-0 text-fg-muted" />
+      {isEditing ? (
+        <input
+          autoFocus
+          value={draftTitle}
+          onChange={(e) => setDraftTitle(e.target.value)}
+          onBlur={() => onCommitEditing(tab.id, draftTitle)}
+          onKeyDown={(e) => {
+            if (e.key === "Enter") onCommitEditing(tab.id, draftTitle);
+            if (e.key === "Escape") onCancelEditing();
+          }}
+          onClick={(e) => e.stopPropagation()}
+          className="w-24 rounded bg-input px-1 py-0.5 text-xs text-fg outline-none ring-1 ring-accent-ring"
+        />
+      ) : (
+        <span
+          className="truncate font-medium"
+          title="Clique duplo para renomear"
+        >
+          {tab.title}
+        </span>
+      )}
+      {agentState && agentStatus !== "idle" && (
+        <AgentStatusBadge
+          variant="tab"
+          status={agentStatus}
+          reason={agentState.reason}
+          agentName={agentState.agentName}
+          message={agentState.message}
+        />
+      )}
+      <button
+        type="button"
+        onClick={(e) => {
+          e.stopPropagation();
+          closeTab(workspacePath, tab.id);
+        }}
+        title="Fechar aba (⌘W)"
+        className={`ml-0.5 rounded p-0.5 text-fg-muted transition hover:bg-surface-hover hover:text-fg ${
+          isActive ? "opacity-80" : "opacity-0 group-hover:opacity-100"
+        }`}
+      >
+        <X className="h-3 w-3" />
+      </button>
+    </div>
+  );
+});
+
 export const TabBar = memo(function TabBar({
   workspaceName,
   workspaceEmoji,
@@ -21,23 +136,26 @@ export const TabBar = memo(function TabBar({
   activeTabId,
 }: TabBarProps) {
   const [editingTabId, setEditingTabId] = useState<string | null>(null);
-  const [draftTitle, setDraftTitle] = useState("");
+  const { createTab, renameTab } = useAppStore.getState();
 
-  const { setActiveTab, createTab, closeTab, renameTab } =
-    useAppStore.getState();
+  const startEditing = useCallback((tabId: string) => {
+    setEditingTabId(tabId);
+  }, []);
 
-  const startEditing = (tab: TerminalTab) => {
-    setEditingTabId(tab.id);
-    setDraftTitle(tab.title);
-  };
+  const commitEditing = useCallback(
+    (tabId: string, title: string) => {
+      const trimmed = title.trim();
+      if (trimmed) {
+        renameTab(workspacePath, tabId, trimmed);
+      }
+      setEditingTabId(null);
+    },
+    [renameTab, workspacePath],
+  );
 
-  const commitEditing = () => {
-    if (editingTabId && draftTitle.trim()) {
-      renameTab(workspacePath, editingTabId, draftTitle.trim());
-    }
+  const cancelEditing = useCallback(() => {
     setEditingTabId(null);
-    setDraftTitle("");
-  };
+  }, []);
 
   return (
     <header
@@ -45,64 +163,18 @@ export const TabBar = memo(function TabBar({
       className="flex h-11 shrink-0 select-none items-center justify-between gap-2 border-b border-line-subtle bg-header px-2"
     >
       <div className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto">
-        {tabs.map((tab) => {
-          const isActive = tab.id === activeTabId;
-          const isEditing = editingTabId === tab.id;
-
-          return (
-            <div
-              key={tab.id}
-              onClick={() => setActiveTab(workspacePath, tab.id)}
-              onDoubleClick={() => startEditing(tab)}
-              className={`group flex h-8 max-w-[200px] shrink-0 cursor-pointer items-center gap-2 rounded-md border px-2.5 text-xs transition ${
-                isActive
-                  ? "border-line bg-surface-active text-fg shadow-sm"
-                  : "border-transparent bg-transparent text-fg-muted hover:bg-surface-hover hover:text-fg"
-              }`}
-            >
-              <span
-                className={`h-1.5 w-1.5 shrink-0 rounded-full ${
-                  tab.status === "running" ? "bg-emerald-500" : "bg-fg-muted"
-                }`}
-              />
-              <Terminal className="h-3.5 w-3.5 shrink-0 text-fg-muted" />
-              {isEditing ? (
-                <input
-                  autoFocus
-                  value={draftTitle}
-                  onChange={(e) => setDraftTitle(e.target.value)}
-                  onBlur={commitEditing}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter") commitEditing();
-                    if (e.key === "Escape") setEditingTabId(null);
-                  }}
-                  onClick={(e) => e.stopPropagation()}
-                  className="w-24 rounded bg-input px-1 py-0.5 text-xs text-fg outline-none ring-1 ring-accent-ring"
-                />
-              ) : (
-                <span
-                  className="truncate font-medium"
-                  title="Clique duplo para renomear"
-                >
-                  {tab.title}
-                </span>
-              )}
-              <button
-                type="button"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  closeTab(workspacePath, tab.id);
-                }}
-                title="Fechar aba (⌘W)"
-                className={`ml-0.5 rounded p-0.5 text-fg-muted transition hover:bg-surface-hover hover:text-fg ${
-                  isActive ? "opacity-80" : "opacity-0 group-hover:opacity-100"
-                }`}
-              >
-                <X className="h-3 w-3" />
-              </button>
-            </div>
-          );
-        })}
+        {tabs.map((tab) => (
+          <TabItem
+            key={tab.id}
+            tab={tab}
+            workspacePath={workspacePath}
+            isActive={tab.id === activeTabId}
+            isEditing={editingTabId === tab.id}
+            onStartEditing={startEditing}
+            onCommitEditing={commitEditing}
+            onCancelEditing={cancelEditing}
+          />
+        ))}
 
         <button
           type="button"

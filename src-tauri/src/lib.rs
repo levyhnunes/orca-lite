@@ -1,3 +1,4 @@
+mod agent_hooks;
 mod git;
 mod pty;
 mod store;
@@ -32,6 +33,16 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .manage(PtyManager::default())
+        .setup(|app| {
+            // Agent status is optional: a failed hook server must never block the app.
+            let hook_server = agent_hooks::AgentHookServer::start(app.handle())
+                .unwrap_or_else(|e| {
+                    eprintln!("Agent status hooks disabled: {e}");
+                    agent_hooks::AgentHookServer::disabled(app.handle())
+                });
+            app.manage(hook_server);
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             pty::pty_spawn,
             pty::pty_write,
@@ -44,6 +55,9 @@ pub fn run() {
             store::load_state,
             store::save_state,
             store::canonicalize_directory,
+            agent_hooks::get_agent_integrations,
+            agent_hooks::install_agent_hook,
+            agent_hooks::uninstall_agent_hook,
             open_emoji_picker,
         ])
         .build(tauri::generate_context!())

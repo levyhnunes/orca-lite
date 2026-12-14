@@ -1,12 +1,37 @@
 import { Channel, invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import type {
+  AgentIntegrationInfo,
   CreateWorktreeResult,
   PersistedState,
   PtyEvent,
   RepoInfo,
 } from "../types";
+
+export function subscribeTauriEvent<T>(
+  eventName: string,
+  handler: (payload: T) => void,
+  errorLabel: string,
+): () => void {
+  let unlisten: (() => void) | undefined;
+  let disposed = false;
+
+  listen<T>(eventName, (event) => {
+    handler(event.payload);
+  })
+    .then((fn) => {
+      if (disposed) fn();
+      else unlisten = fn;
+    })
+    .catch((err) => console.error(`${errorLabel}:`, err));
+
+  return () => {
+    disposed = true;
+    unlisten?.();
+  };
+}
 
 const FRAME_DATA = 0;
 const FRAME_EXIT = 1;
@@ -72,6 +97,7 @@ export function gitRemoveWorktree(params: {
 
 export function ptySpawn(
   id: string,
+  tabId: string,
   cwd: string,
   cols: number,
   rows: number,
@@ -95,11 +121,28 @@ export function ptySpawn(
 
   return invoke("pty_spawn", {
     id,
+    tabId,
     cwd,
     cols,
     rows,
     onEvent: channel,
   });
+}
+
+export function getAgentIntegrations(): Promise<AgentIntegrationInfo[]> {
+  return invoke<AgentIntegrationInfo[]>("get_agent_integrations");
+}
+
+export function installAgentHook(
+  agentId: string,
+): Promise<AgentIntegrationInfo[]> {
+  return invoke<AgentIntegrationInfo[]>("install_agent_hook", { agentId });
+}
+
+export function uninstallAgentHook(
+  agentId: string,
+): Promise<AgentIntegrationInfo[]> {
+  return invoke<AgentIntegrationInfo[]>("uninstall_agent_hook", { agentId });
 }
 
 export function ptyWrite(id: string, data: string): Promise<void> {

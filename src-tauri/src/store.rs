@@ -26,6 +26,9 @@ pub struct PersistedState {
     /// Project ids selected in the sidebar filter; empty = show every project.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub project_filter_ids: Vec<String>,
+    /// Terminal font size in px chosen via Cmd +/-; absent = default size.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal_font_size: Option<u8>,
 }
 
 fn state_file_path(app: &AppHandle) -> Result<PathBuf, String> {
@@ -98,6 +101,7 @@ mod tests {
         assert_eq!(state.theme, None);
         assert!(!state.terminal_default_theme);
         assert!(state.project_filter_ids.is_empty());
+        assert_eq!(state.terminal_font_size, None);
     }
 
     #[test]
@@ -121,6 +125,7 @@ mod tests {
             theme: Some("nordic".into()),
             terminal_default_theme: true,
             project_filter_ids: vec!["proj_1".into()],
+            terminal_font_size: Some(15),
         };
 
         let json = serde_json::to_string(&state).expect("should serialize");
@@ -129,11 +134,13 @@ mod tests {
         assert!(json.contains("\"theme\":\"nordic\""));
         assert!(json.contains("\"terminalDefaultTheme\":true"));
         assert!(json.contains("\"projectFilterIds\":[\"proj_1\"]"));
+        assert!(json.contains("\"terminalFontSize\":15"));
 
         let parsed: PersistedState = serde_json::from_str(&json).expect("should deserialize");
         assert_eq!(parsed.projects, state.projects);
         assert_eq!(parsed.theme.as_deref(), Some("nordic"));
         assert!(parsed.terminal_default_theme);
         assert_eq!(parsed.project_filter_ids, vec!["proj_1".to_string()]);
+        assert_eq!(parsed.terminal_font_size, Some(15));
     }
 }

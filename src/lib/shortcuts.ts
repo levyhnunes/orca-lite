@@ -5,12 +5,26 @@ export type GlobalShortcut =
   | { type: "closeTab" }
   | { type: "prevTab" }
   | { type: "nextTab" }
-  | { type: "selectTab"; index: number };
+  | { type: "selectTab"; index: number }
+  | { type: "zoomIn" }
+  | { type: "zoomOut" }
+  | { type: "zoomReset" };
 
 export function matchGlobalShortcut(e: KeyboardEvent): GlobalShortcut | null {
   if (!e.metaKey || e.ctrlKey || e.altKey) return null;
 
   const key = e.key.toLowerCase();
+
+  // Cmd + / Cmd = / Cmd - / Cmd 0, matched by physical key so Shift and keyboard layout don't matter.
+  if (e.code === "Equal" || e.code === "NumpadAdd" || key === "+" || key === "=") {
+    return { type: "zoomIn" };
+  }
+  if (e.code === "Minus" || e.code === "NumpadSubtract" || key === "-") {
+    return { type: "zoomOut" };
+  }
+  if (!e.shiftKey && (e.code === "Digit0" || e.code === "Numpad0")) {
+    return { type: "zoomReset" };
+  }
 
   if (e.shiftKey) {
     if (key === "[" || e.code === "BracketLeft") return { type: "prevTab" };

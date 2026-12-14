@@ -1,0 +1,1623 @@
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::{json, Map, Value};
+use std::collections::HashMap;
+use std::fs;
+use std::io::ErrorKind;
+use std::net::TcpListener as StdTcpListener;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+use tauri::{AppHandle, Emitter, Manager, State};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+
+pub const AGENT_STATUS_EVENT_NAME: &str = "agent-status";
+const HOOK_SCRIPT_FILENAME: &str = "orca-hook.sh";
+const MAX_HTTP_BYTES: usize = 81_920;
+const MAX_BODY_BYTES: usize = 65_536;
+const MAX_MESSAGE_CHARS: usize = 120;
+static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+const HOOK_SCRIPT_CONTENT: &str = r#"#!/bin/sh
+# Orca Lite agent status hook (auto-managed)
+PATH="${PATH:-/usr/bin:/bin}:/usr/bin"
+AGENT=""
+EVENT=""
+STATE=""
+JSON_OUT=0
+PAYLOAD_ARG=""
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --agent)
+      if [ "$#" -ge 2 ]; then AGENT="$2"; shift 2; else shift 1; fi
+      ;;
+    --event)
+      if [ "$#" -ge 2 ]; then EVENT="$2"; shift 2; else shift 1; fi
+      ;;
+    --state)
+      if [ "$#" -ge 2 ]; then STATE="$2"; shift 2; else shift 1; fi
+      ;;
+    --json)
+      JSON_OUT=1
+      shift 1
+      ;;
+    *)
+      PAYLOAD_ARG="$1"
+      shift 1
+      ;;
+  esac
+done
+
+if [ -z "$ORCA_LITE_HOOK_URL" ] || [ -z "$ORCA_LITE_HOOK_TOKEN" ] || [ -z "$ORCA_LITE_TAB_ID" ]; then
+  [ "$JSON_OUT" -eq 1 ] && printf '{}'
+  exit 0
+fi
+
+post_hook() {
+  curl -sS --noproxy '*' --max-time 1 -X POST \
+    -H "Expect:" \
+    -H "Content-Type: application/json" \
+    -H "X-Orca-Token: $ORCA_LITE_HOOK_TOKEN" \
+    -H "X-Orca-Tab-Id: $ORCA_LITE_TAB_ID" \
+    -H "X-Orca-Pty-Id: ${ORCA_LITE_PTY_ID-}" \
+    -H "X-Orca-Agent: $AGENT" \
+    -H "X-Orca-Event: $EVENT" \
+    -H "X-Orca-State: $STATE" \
+    "$@" \
+    "$ORCA_LITE_HOOK_URL" >/dev/null 2>&1 || true
+}
+
+if [ -n "$PAYLOAD_ARG" ]; then
+  post_hook --data-raw "$PAYLOAD_ARG"
+elif [ ! -t 0 ]; then
+  post_hook --data-binary @-
+else
+  post_hook --data-raw '{}'
+fi
+
+[ "$JSON_OUT" -eq 1 ] && printf '{}'
+exit 0
+"#;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AgentStatus {
+    Idle,
+    Working,
+    Waiting,
+    Done,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AgentStatusReason {
+    Permission,
+    Question,
+    Error,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentStatusEvent {
+    pub tab_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pty_id: Option<String>,
+    pub status: AgentStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<AgentStatusReason>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentIntegrationInfo {
+    pub id: String,
+    pub name: String,
+    pub config_path: String,
+    pub installed: bool,
+    pub detected: bool,
+}
+
+pub struct AgentHookServer {
+    url: String,
+    token: Arc<str>,
+    script_path: PathBuf,
+    home_dir: Option<PathBuf>,
+    config_lock: Arc<Mutex<()>>,
+}
+
+impl AgentHookServer {
+    pub fn start(app: &AppHandle) -> Result<Self, String> {
+        let script_path = app
+            .path()
+            .app_data_dir()
+            .map(|dir| dir.join("hooks").join(HOOK_SCRIPT_FILENAME))
+            .map_err(|e| format!("Failed to resolve app data dir: {e}"))?;
+        let home_dir = app.path().home_dir().ok();
+        let config_lock = Arc::new(Mutex::new(()));
+
+        let std_listener = StdTcpListener::bind("127.0.0.1:0")
+            .map_err(|e| format!("Failed to bind agent hook listener: {e}"))?;
+        let port = std_listener
+            .local_addr()
+            .map_err(|e| format!("Failed to read hook listener addr: {e}"))?
+            .port();
+        std_listener
+            .set_nonblocking(true)
+            .map_err(|e| format!("Failed to configure non-blocking listener: {e}"))?;
+
+        let token: Arc<str> = generate_token().into();
+        let url = format!("http://127.0.0.1:{port}/hook");
+
+        let app_handle = app.clone();
+        let expected_token = Arc::clone(&token);
+        tauri::async_runtime::spawn(async move {
+            let Ok(listener) = TcpListener::from_std(std_listener) else {
+                return;
+            };
+            loop {
+                match listener.accept().await {
+                    Ok((stream, _)) => {
+                        let app_ref = app_handle.clone();
+                        let token_ref = Arc::clone(&expected_token);
+                        tauri::async_runtime::spawn(async move {
+                            let _ = tokio::time::timeout(
+                                Duration::from_secs(2),
+                                handle_connection(stream, &token_ref, &app_ref),
+                            )
+                            .await;
+                        });
+                    }
+                    Err(_) => {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                }
+            }
+        });
+
+        #[cfg(unix)]
+        {
+            let sync_script_path = script_path.clone();
+            let sync_home = home_dir.clone();
+            let sync_lock = Arc::clone(&config_lock);
+            tauri::async_runtime::spawn_blocking(move || {
+                let _guard = sync_lock.lock().unwrap_or_else(PoisonError::into_inner);
+                let _ = ensure_hook_script(&sync_script_path);
+                let Some(home) = sync_home else {
+                    return;
+                };
+                sync_installed_hooks(&home, &sync_script_path);
+            });
+        }
+
+        Ok(Self {
+            url,
+            token,
+            script_path,
+            home_dir,
+            config_lock,
+        })
+    }
+
+    /// Fallback used when `start` fails: terminals keep working without agent status.
+    /// The URL and token stay empty, so spawned terminals get no hook variables and the
+    /// hook script exits immediately; installing hooks is refused.
+    pub fn disabled(app: &AppHandle) -> Self {
+        Self {
+            url: String::new(),
+            token: Arc::from(""),
+            script_path: PathBuf::new(),
+            home_dir: app.path().home_dir().ok(),
+            config_lock: Arc::new(Mutex::new(())),
+        }
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        !self.url.is_empty()
+    }
+
+    pub fn url(&self) -> &str {
+        &self.url
+    }
+
+    pub fn token(&self) -> &str {
+        &self.token
+    }
+
+    pub fn script_path(&self) -> &Path {
+        &self.script_path
+    }
+
+    fn require_home_dir(&self) -> Result<PathBuf, String> {
+        self.home_dir
+            .clone()
+            .ok_or_else(|| "Diretório home do usuário não encontrado".to_string())
+    }
+}
+
+/// Rewrites Orca Lite hook entries to the current event list in every config that
+/// already has them. Configs without them (including new profiles) are never touched:
+/// installing is always an explicit user action in the hooks modal.
+#[cfg(any(unix, test))]
+fn sync_installed_hooks(home: &Path, script_path: &Path) {
+    for target in integration_targets(home) {
+        let Ok(raw) = fs::read_to_string(&target.config_path) else {
+            continue;
+        };
+        if !raw.contains(HOOK_SCRIPT_FILENAME) {
+            continue;
+        }
+        // Invalid JSON is left untouched rather than overwritten.
+        let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+            continue;
+        };
+        if !config_has_orca_hooks(&val) {
+            continue;
+        }
+        if let Ok(updated) = merge_install_hooks_value(val, script_path, target.spec) {
+            let _ = write_config_if_changed(&target.config_path, Some(&raw), &updated);
+        }
+    }
+}
+
+/// Writes `updated` only when its JSON content differs from `raw`, so whitespace or
+/// formatting differences alone never rewrite the user's config file.
+fn write_config_if_changed(path: &Path, raw: Option<&str>, updated: &str) -> Result<(), String> {
+    let unchanged = raw
+        .and_then(|r| serde_json::from_str::<Value>(r).ok())
+        .zip(serde_json::from_str::<Value>(updated).ok())
+        .is_some_and(|(before, after)| before == after);
+    if unchanged {
+        return Ok(());
+    }
+    write_file_atomic(path, updated, false)
+}
+
+fn write_file_atomic(path: &Path, content: &str, executable: bool) -> Result<(), String> {
+    // Write through symlinks (e.g. a settings file linked into a dotfiles repo) so the
+    // rename replaces the real file instead of the link itself.
+    let resolved = fs::canonicalize(path).ok();
+    let path = resolved.as_deref().unwrap_or(path);
+    let existing_permissions = fs::metadata(path).ok().map(|m| m.permissions());
+
+    let parent = path
+        .parent()
+        .ok_or_else(|| "Caminho de arquivo inválido".to_string())?;
+    fs::create_dir_all(parent)
+        .map_err(|e| format!("Falha ao criar diretório '{}': {e}", parent.display()))?;
+
+    let seq = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("file");
+    let tmp_path = parent.join(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
+
+    fs::write(&tmp_path, content)
+        .map_err(|e| format!("Falha ao escrever arquivo temporário: {e}"))?;
+
+    #[cfg(unix)]
+    if executable {
+        use std::os::unix::fs::PermissionsExt;
+        if let Err(e) = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o755)) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!("Falha ao definir permissões do script: {e}"));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = executable;
+
+    // Keep the original file's permissions (e.g. 0600) instead of the umask default.
+    if !executable {
+        if let Some(permissions) = existing_permissions {
+            if let Err(e) = fs::set_permissions(&tmp_path, permissions) {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(format!("Falha ao preservar permissões do arquivo: {e}"));
+            }
+        }
+    }
+
+    if let Err(e) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("Falha ao salvar '{}': {e}", path.display()));
+    }
+
+    Ok(())
+}
+
+#[cfg(unix)]
+fn ensure_hook_script(path: &Path) -> Result<(), String> {
+    let needs_write = match fs::read_to_string(path) {
+        Ok(existing) => existing != HOOK_SCRIPT_CONTENT,
+        Err(_) => true,
+    };
+
+    if needs_write {
+        write_file_atomic(path, HOOK_SCRIPT_CONTENT, true)?;
+    } else {
+        use std::os::unix::fs::PermissionsExt;
+        let current_mode = fs::metadata(path)
+            .map(|m| m.permissions().mode() & 0o777)
+            .unwrap_or(0);
+        if current_mode != 0o755 {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755))
+                .map_err(|e| format!("Failed to chmod hook script: {e}"))?;
+        }
+    }
+
+    Ok(())
+}
+
+fn generate_token() -> String {
+    let mut bytes = [0u8; 16];
+    let filled_from_urandom = {
+        #[cfg(unix)]
+        {
+            use std::io::Read;
+            fs::File::open("/dev/urandom")
+                .and_then(|mut f| f.read_exact(&mut bytes))
+                .is_ok()
+        }
+        #[cfg(not(unix))]
+        {
+            false
+        }
+    };
+
+    if !filled_from_urandom {
+        use std::collections::hash_map::RandomState;
+        use std::hash::{BuildHasher, Hasher};
+        let s1 = RandomState::new();
+        let s2 = RandomState::new();
+        let a = s1.build_hasher().finish().to_le_bytes();
+        let b = s2.build_hasher().finish().to_le_bytes();
+        bytes[..8].copy_from_slice(&a);
+        bytes[8..].copy_from_slice(&b);
+    }
+
+    let mut hex = String::with_capacity(32);
+    for b in bytes {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    hex
+}
+
+struct ParsedHttpRequest {
+    method: String,
+    path: String,
+    headers: HashMap<String, String>,
+    body: Vec<u8>,
+}
+
+fn find_header_end(buf: &[u8]) -> Option<usize> {
+    buf.windows(4).position(|w| w == b"\r\n\r\n")
+}
+
+fn parse_http_headers(raw: &[u8]) -> Option<(String, String, HashMap<String, String>)> {
+    let text = std::str::from_utf8(raw).ok()?;
+    let mut lines = text.split("\r\n");
+    let request_line = lines.next()?;
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next()?.to_string();
+    let path = parts.next()?.to_string();
+
+    let mut headers = HashMap::new();
+    for line in lines {
+        if let Some((name, value)) = line.split_once(':') {
+            headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_string());
+        }
+    }
+    Some((method, path, headers))
+}
+
+async fn read_http_request(stream: &mut TcpStream) -> Option<ParsedHttpRequest> {
+    let mut buf = Vec::with_capacity(1024);
+    let mut tmp = [0u8; 2048];
+    let header_end;
+
+    loop {
+        let n = stream.read(&mut tmp).await.ok()?;
+        if n == 0 {
+            return None;
+        }
+        let remaining = MAX_HTTP_BYTES.saturating_sub(buf.len());
+        if remaining == 0 {
+            return None;
+        }
+        buf.extend_from_slice(&tmp[..n.min(remaining)]);
+        if let Some(pos) = find_header_end(&buf) {
+            header_end = pos;
+            break;
+        }
+        if buf.len() >= MAX_HTTP_BYTES {
+            return None;
+        }
+    }
+
+    let (method, path, headers) = parse_http_headers(&buf[..header_end])?;
+    if headers
+        .get("expect")
+        .is_some_and(|v| v.to_ascii_lowercase().contains("100-continue"))
+    {
+        let _ = stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").await;
+    }
+
+    let body_start = header_end + 4;
+    let content_length = headers
+        .get("content-length")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(0)
+        .min(MAX_BODY_BYTES);
+
+    let initial = &buf[body_start..];
+    let initial_len = initial.len().min(content_length);
+    let mut body = Vec::with_capacity(content_length);
+    body.extend_from_slice(&initial[..initial_len]);
+
+    while body.len() < content_length {
+        let to_read = (content_length - body.len()).min(tmp.len());
+        let n = stream.read(&mut tmp[..to_read]).await.ok()?;
+        if n == 0 {
+            break;
+        }
+        body.extend_from_slice(&tmp[..n]);
+    }
+
+    Some(ParsedHttpRequest {
+        method,
+        path,
+        headers,
+        body,
+    })
+}
+
+async fn write_http_response(stream: &mut TcpStream, status_line: &str, body: &str) {
+    let response = format!(
+        "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let _ = stream.write_all(response.as_bytes()).await;
+}
+
+async fn handle_connection(mut stream: TcpStream, expected_token: &str, app: &AppHandle) {
+    let Some(req) = read_http_request(&mut stream).await else {
+        write_http_response(&mut stream, "400 Bad Request", "{}").await;
+        return;
+    };
+
+    if req.method != "POST" || req.path != "/hook" {
+        write_http_response(&mut stream, "404 Not Found", "{}").await;
+        return;
+    }
+
+    let provided_token = req
+        .headers
+        .get("x-orca-token")
+        .map(String::as_str)
+        .unwrap_or("");
+    if provided_token != expected_token {
+        write_http_response(&mut stream, "401 Unauthorized", "{}").await;
+        return;
+    }
+
+    let tab_id = req
+        .headers
+        .get("x-orca-tab-id")
+        .map(|s| s.trim())
+        .unwrap_or("");
+    if tab_id.is_empty() {
+        write_http_response(&mut stream, "400 Bad Request", "{}").await;
+        return;
+    }
+
+    let pty_id = req.headers.get("x-orca-pty-id").map(String::as_str);
+    let agent_hint = req.headers.get("x-orca-agent").map(String::as_str);
+    let event_hint = req.headers.get("x-orca-event").map(String::as_str);
+    let state_override = req.headers.get("x-orca-state").map(String::as_str);
+
+    if let Some(event) = parse_hook_event(
+        tab_id,
+        pty_id,
+        agent_hint,
+        event_hint,
+        state_override,
+        &req.body,
+    ) {
+        let _ = app.emit(AGENT_STATUS_EVENT_NAME, &event);
+    }
+
+    write_http_response(&mut stream, "200 OK", "{}").await;
+}
+
+/// Deserializes an optional string while silently ignoring non-string JSON values,
+/// so malformed or unexpected field types never fail payload parsing.
+fn de_opt_string<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct OptStrVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for OptStrVisitor {
+        type Value = Option<String>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("an optional string")
+        }
+
+        fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+            Ok(Some(v.to_string()))
+        }
+
+        fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
+            Ok(Some(v))
+        }
+
+        fn visit_none<E>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_unit<E>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+        where
+            A: serde::de::SeqAccess<'de>,
+        {
+            while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+            Ok(None)
+        }
+
+        fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+        where
+            A: serde::de::MapAccess<'de>,
+        {
+            while map
+                .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                .is_some()
+            {}
+            Ok(None)
+        }
+    }
+
+    deserializer.deserialize_any(OptStrVisitor)
+}
+
+#[derive(Default, Deserialize)]
+struct HookPayload {
+    #[serde(default, deserialize_with = "de_opt_string")]
+    hook_event_name: Option<String>,
+    #[serde(default, rename = "type", deserialize_with = "de_opt_string")]
+    kind: Option<String>,
+    #[serde(default, alias = "toolName", deserialize_with = "de_opt_string")]
+    tool_name: Option<String>,
+    #[serde(
+        default,
+        alias = "notificationType",
+        deserialize_with = "de_opt_string"
+    )]
+    notification_type: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_string")]
+    message: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_string")]
+    title: Option<String>,
+}
+
+fn truncate_message(input: &str) -> Option<String> {
+    let mut out = String::with_capacity(MAX_MESSAGE_CHARS + 3);
+    let mut count = 0usize;
+
+    for word in input.split_whitespace() {
+        if count > 0 {
+            if count >= MAX_MESSAGE_CHARS {
+                out.push('…');
+                return Some(out);
+            }
+            out.push(' ');
+            count += 1;
+        }
+        for ch in word.chars() {
+            if count >= MAX_MESSAGE_CHARS {
+                out.push('…');
+                return Some(out);
+            }
+            out.push(ch);
+            count += 1;
+        }
+    }
+
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+fn normalize_agent_name(agent_hint: Option<&str>) -> Option<String> {
+    let raw = agent_hint?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    for spec in AGENT_SPECS {
+        if raw.eq_ignore_ascii_case(spec.id)
+            || spec.aliases.iter().any(|alias| raw.eq_ignore_ascii_case(alias))
+        {
+            return Some(spec.name.to_string());
+        }
+    }
+    Some(raw.to_string())
+}
+
+pub fn parse_hook_event(
+    tab_id: &str,
+    pty_id: Option<&str>,
+    agent_hint: Option<&str>,
+    event_hint: Option<&str>,
+    state_override: Option<&str>,
+    body: &[u8],
+) -> Option<AgentStatusEvent> {
+    let tab_id = tab_id.trim();
+    if tab_id.is_empty() {
+        return None;
+    }
+
+    let pty_id = pty_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let payload: HookPayload = if body.is_empty() {
+        HookPayload::default()
+    } else {
+        serde_json::from_slice(body).unwrap_or_default()
+    };
+
+    let agent_name = normalize_agent_name(agent_hint);
+    let message = payload
+        .message
+        .as_deref()
+        .or(payload.title.as_deref())
+        .and_then(truncate_message);
+
+    if let Some(raw_state) = state_override.map(str::trim).filter(|s| !s.is_empty()) {
+        let status = match raw_state.to_ascii_lowercase().as_str() {
+            "working" => AgentStatus::Working,
+            "waiting" => AgentStatus::Waiting,
+            "done" => AgentStatus::Done,
+            "idle" => AgentStatus::Idle,
+            _ => return None,
+        };
+        return Some(AgentStatusEvent {
+            tab_id: tab_id.to_string(),
+            pty_id,
+            status,
+            reason: None,
+            agent_name,
+            message,
+        });
+    }
+
+    let event_name = payload
+        .hook_event_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| event_hint.map(str::trim).filter(|s| !s.is_empty()))
+        .or_else(|| payload.kind.as_deref().map(str::trim).filter(|s| !s.is_empty()))?;
+
+    let tool_name = payload.tool_name.as_deref().unwrap_or("");
+    let notification_type = payload.notification_type.as_deref().unwrap_or("");
+
+    let (status, reason) = match event_name {
+        "PreToolUse" if tool_name == "AskUserQuestion" => {
+            (AgentStatus::Waiting, Some(AgentStatusReason::Question))
+        }
+        "UserPromptSubmit"
+        | "PreToolUse"
+        | "PostToolUse"
+        | "PostToolUseFailure"
+        | "ElicitationResult"
+        | "BeforeAgent"
+        | "BeforeTool"
+        | "AfterTool"
+        | "SubagentStart" => (AgentStatus::Working, None),
+        "PermissionRequest" => (AgentStatus::Waiting, Some(AgentStatusReason::Permission)),
+        "Elicitation" => (AgentStatus::Waiting, Some(AgentStatusReason::Question)),
+        "StopFailure" => (AgentStatus::Done, Some(AgentStatusReason::Error)),
+        "Notification" => match notification_type {
+            "auth_success" | "idle_prompt" => return None,
+            "permission_prompt" | "ToolPermission" => {
+                (AgentStatus::Waiting, Some(AgentStatusReason::Permission))
+            }
+            "elicitation_dialog" => (AgentStatus::Waiting, Some(AgentStatusReason::Question)),
+            _ => (AgentStatus::Waiting, None),
+        },
+        "Stop" | "AfterAgent" | "agent-turn-complete" => (AgentStatus::Done, None),
+        "SessionEnd" => (AgentStatus::Idle, None),
+        _ => return None,
+    };
+
+    Some(AgentStatusEvent {
+        tab_id: tab_id.to_string(),
+        pty_id,
+        status,
+        reason,
+        agent_name,
+        message,
+    })
+}
+
+#[derive(Clone, Copy)]
+struct HookEventSpec {
+    name: &'static str,
+    matcher: Option<&'static str>,
+}
+
+#[derive(Clone, Copy)]
+struct AgentIntegrationSpec {
+    id: &'static str,
+    aliases: &'static [&'static str],
+    name: &'static str,
+    dir_rel: &'static str,
+    file_rel: &'static str,
+    /// Home-relative directory name prefix of extra config profiles (e.g. `.claude-work`
+    /// used via `CLAUDE_CONFIG_DIR=~/.claude-work`). Each profile gets its own config file.
+    profile_dir_prefix: Option<&'static str>,
+    /// Files whose presence marks a prefixed directory as a real profile of this agent.
+    profile_markers: &'static [&'static str],
+    events: &'static [HookEventSpec],
+    json_stdout: bool,
+}
+
+const AGENT_SPECS: &[AgentIntegrationSpec] = &[
+    AgentIntegrationSpec {
+        id: "claude",
+        aliases: &["claude-code"],
+        name: "Claude Code",
+        dir_rel: ".claude",
+        file_rel: ".claude/settings.json",
+        profile_dir_prefix: Some(".claude-"),
+        profile_markers: &["settings.json", ".claude.json"],
+        events: &[
+            HookEventSpec { name: "UserPromptSubmit", matcher: None },
+            HookEventSpec { name: "PreToolUse", matcher: Some("*") },
+            HookEventSpec { name: "PostToolUse", matcher: Some("*") },
+            HookEventSpec { name: "PostToolUseFailure", matcher: Some("*") },
+            HookEventSpec { name: "PermissionRequest", matcher: Some("*") },
+            HookEventSpec { name: "Elicitation", matcher: Some("*") },
+            HookEventSpec { name: "ElicitationResult", matcher: Some("*") },
+            HookEventSpec { name: "Notification", matcher: Some("*") },
+            HookEventSpec { name: "Stop", matcher: None },
+            HookEventSpec { name: "StopFailure", matcher: None },
+            HookEventSpec { name: "SessionEnd", matcher: None },
+        ],
+        json_stdout: false,
+    },
+    AgentIntegrationSpec {
+        id: "codex",
+        aliases: &["codex-cli"],
+        name: "Codex CLI",
+        dir_rel: ".codex",
+        file_rel: ".codex/hooks.json",
+        profile_dir_prefix: None,
+        profile_markers: &[],
+        events: &[
+            HookEventSpec { name: "UserPromptSubmit", matcher: None },
+            HookEventSpec { name: "PreToolUse", matcher: Some("*") },
+            HookEventSpec { name: "PostToolUse", matcher: Some("*") },
+            HookEventSpec { name: "PermissionRequest", matcher: Some("*") },
+            HookEventSpec { name: "Stop", matcher: None },
+            HookEventSpec { name: "SessionEnd", matcher: None },
+        ],
+        json_stdout: false,
+    },
+    AgentIntegrationSpec {
+        id: "gemini",
+        aliases: &["gemini-cli"],
+        name: "Gemini CLI",
+        dir_rel: ".gemini",
+        file_rel: ".gemini/settings.json",
+        profile_dir_prefix: None,
+        profile_markers: &[],
+        events: &[
+            HookEventSpec { name: "BeforeAgent", matcher: None },
+            HookEventSpec { name: "BeforeTool", matcher: Some("*") },
+            HookEventSpec { name: "AfterTool", matcher: Some("*") },
+            HookEventSpec { name: "Notification", matcher: None },
+            HookEventSpec { name: "AfterAgent", matcher: None },
+            HookEventSpec { name: "SessionEnd", matcher: None },
+        ],
+        json_stdout: true,
+    },
+];
+
+/// One config file where Orca Lite hooks can be installed: an agent's default config
+/// or one of its extra profiles (e.g. `~/.claude-work/settings.json`).
+struct IntegrationTarget {
+    id: String,
+    name: String,
+    spec: &'static AgentIntegrationSpec,
+    dir_path: PathBuf,
+    config_path: PathBuf,
+}
+
+/// Profile suffixes (`work` for `~/.claude-work`) of every real profile directory of `spec`.
+fn discover_profile_suffixes(home: &Path, spec: &AgentIntegrationSpec) -> Vec<String> {
+    let Some(prefix) = spec.profile_dir_prefix else {
+        return Vec::new();
+    };
+    let Ok(entries) = fs::read_dir(home) else {
+        return Vec::new();
+    };
+
+    let mut suffixes: Vec<String> = entries
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            let file_name = entry.file_name();
+            let suffix = file_name.to_str()?.strip_prefix(prefix)?;
+            if suffix.is_empty() {
+                return None;
+            }
+            let dir = entry.path();
+            let is_profile = dir.is_dir()
+                && spec
+                    .profile_markers
+                    .iter()
+                    .any(|marker| dir.join(marker).is_file());
+            is_profile.then(|| suffix.to_string())
+        })
+        .collect();
+    suffixes.sort();
+    suffixes
+}
+
+/// Every hook target in `home`: each agent's default config, then its extra profiles.
+fn integration_targets(home: &Path) -> Vec<IntegrationTarget> {
+    let mut targets = Vec::new();
+    for spec in AGENT_SPECS {
+        targets.push(IntegrationTarget {
+            id: spec.id.to_string(),
+            name: spec.name.to_string(),
+            spec,
+            dir_path: home.join(spec.dir_rel),
+            config_path: home.join(spec.file_rel),
+        });
+
+        let (Some(prefix), Some(config_file)) =
+            (spec.profile_dir_prefix, Path::new(spec.file_rel).file_name())
+        else {
+            continue;
+        };
+        for suffix in discover_profile_suffixes(home, spec) {
+            let dir_name = format!("{prefix}{suffix}");
+            let dir_path = home.join(&dir_name);
+            targets.push(IntegrationTarget {
+                id: format!("{}:{suffix}", spec.id),
+                name: format!("{} ({})", spec.name, dir_name.trim_start_matches('.')),
+                spec,
+                config_path: dir_path.join(config_file),
+                dir_path,
+            });
+        }
+    }
+    targets
+}
+
+fn find_target(home: &Path, target_id: &str) -> Result<IntegrationTarget, String> {
+    integration_targets(home)
+        .into_iter()
+        .find(|t| t.id == target_id)
+        .ok_or_else(|| format!("Integração desconhecida: {target_id}"))
+}
+
+fn shell_quote(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let escaped = raw.replace('\'', "'\\''");
+    format!("'{escaped}'")
+}
+
+fn build_hook_command(script_path: &Path, spec: &AgentIntegrationSpec, event: &str) -> String {
+    let quoted = shell_quote(script_path);
+    if spec.json_stdout {
+        format!("{quoted} --agent {} --event {event} --json", spec.id)
+    } else {
+        format!("{quoted} --agent {} --event {event}", spec.id)
+    }
+}
+
+fn inner_hook_is_orca(hook: &Value) -> bool {
+    hook.get("command")
+        .and_then(Value::as_str)
+        .is_some_and(|cmd| cmd.contains(HOOK_SCRIPT_FILENAME))
+}
+
+fn hook_entry_has_orca(entry: &Value) -> bool {
+    entry
+        .get("hooks")
+        .and_then(Value::as_array)
+        .is_some_and(|hooks| hooks.iter().any(inner_hook_is_orca))
+}
+
+fn config_has_orca_hooks(root: &Value) -> bool {
+    let Some(hooks_obj) = root.get("hooks").and_then(Value::as_object) else {
+        return false;
+    };
+    hooks_obj.values().any(|arr| {
+        arr.as_array()
+            .is_some_and(|entries| entries.iter().any(hook_entry_has_orca))
+    })
+}
+
+fn strip_orca_hooks(root: &mut Map<String, Value>) {
+    let Some(hooks_obj) = root.get_mut("hooks").and_then(Value::as_object_mut) else {
+        return;
+    };
+
+    let keys: Vec<String> = hooks_obj.keys().cloned().collect();
+    for key in keys {
+        let remove_key = if let Some(arr) = hooks_obj.get_mut(&key).and_then(Value::as_array_mut) {
+            arr.retain_mut(|entry| {
+                let Some(inner_hooks) = entry.get_mut("hooks").and_then(Value::as_array_mut) else {
+                    return true;
+                };
+                inner_hooks.retain(|h| !inner_hook_is_orca(h));
+                !inner_hooks.is_empty()
+            });
+            arr.is_empty()
+        } else {
+            false
+        };
+        if remove_key {
+            hooks_obj.remove(&key);
+        }
+    }
+
+    if hooks_obj.is_empty() {
+        root.remove("hooks");
+    }
+}
+
+fn parse_config_root(existing_json: Option<&str>) -> Result<Value, String> {
+    match existing_json {
+        Some(raw) if !raw.trim().is_empty() => serde_json::from_str::<Value>(raw)
+            .map_err(|e| format!("Arquivo de configuração JSON inválido: {e}")),
+        _ => Ok(Value::Object(Map::new())),
+    }
+}
+
+fn serialize_config_root(root_val: &Value) -> Result<String, String> {
+    serde_json::to_string_pretty(root_val)
+        .map(|s| format!("{s}\n"))
+        .map_err(|e| format!("Falha ao serializar JSON: {e}"))
+}
+
+fn merge_install_hooks_value(
+    mut root_val: Value,
+    script_path: &Path,
+    spec: &AgentIntegrationSpec,
+) -> Result<String, String> {
+    let root_obj = root_val
+        .as_object_mut()
+        .ok_or_else(|| "O arquivo de configuração deve ser um objeto JSON".to_string())?;
+
+    strip_orca_hooks(root_obj);
+
+    let hooks_obj = root_obj
+        .entry("hooks".to_string())
+        .or_insert_with(|| Value::Object(Map::new()))
+        .as_object_mut()
+        .ok_or_else(|| "O campo 'hooks' na configuração não é um objeto JSON".to_string())?;
+
+    for event in spec.events {
+        let command = build_hook_command(script_path, spec, event.name);
+        let mut new_entry = json!({
+            "hooks": [
+                {
+                    "type": "command",
+                    "command": command,
+                }
+            ]
+        });
+        if let Some(matcher) = event.matcher {
+            new_entry["matcher"] = Value::String(matcher.to_string());
+        }
+
+        let arr = hooks_obj
+            .entry(event.name.to_string())
+            .or_insert_with(|| Value::Array(Vec::new()))
+            .as_array_mut()
+            .ok_or_else(|| {
+                format!(
+                    "O campo 'hooks.{}' na configuração não é um array JSON",
+                    event.name
+                )
+            })?;
+        arr.push(new_entry);
+    }
+
+    serialize_config_root(&root_val)
+}
+
+#[cfg(any(unix, test))]
+fn merge_install_hooks(
+    existing_json: Option<&str>,
+    script_path: &Path,
+    spec: &AgentIntegrationSpec,
+) -> Result<String, String> {
+    let root_val = parse_config_root(existing_json)?;
+    merge_install_hooks_value(root_val, script_path, spec)
+}
+
+fn merge_uninstall_hooks(existing_json: &str) -> Result<String, String> {
+    let mut root_val = parse_config_root(Some(existing_json))?;
+    let root_obj = root_val
+        .as_object_mut()
+        .ok_or_else(|| "O arquivo de configuração deve ser um objeto JSON".to_string())?;
+
+    strip_orca_hooks(root_obj);
+    serialize_config_root(&root_val)
+}
+
+fn inspect_integrations(home: &Path) -> Vec<AgentIntegrationInfo> {
+    integration_targets(home)
+        .into_iter()
+        .map(|target| {
+            let installed = fs::read_to_string(&target.config_path)
+                .ok()
+                .filter(|raw| raw.contains(HOOK_SCRIPT_FILENAME))
+                .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+                .is_some_and(|val| config_has_orca_hooks(&val));
+
+            AgentIntegrationInfo {
+                detected: target.dir_path.is_dir(),
+                config_path: target.config_path.to_string_lossy().to_string(),
+                id: target.id,
+                name: target.name,
+                installed,
+            }
+        })
+        .collect()
+}
+
+#[tauri::command]
+pub async fn get_agent_integrations(
+    server: State<'_, AgentHookServer>,
+) -> Result<Vec<AgentIntegrationInfo>, String> {
+    let home = server.require_home_dir()?;
+    tauri::async_runtime::spawn_blocking(move || inspect_integrations(&home))
+        .await
+        .map_err(|e| format!("Task failed: {e}"))
+}
+
+#[tauri::command]
+pub async fn install_agent_hook(
+    agent_id: String,
+    server: State<'_, AgentHookServer>,
+) -> Result<Vec<AgentIntegrationInfo>, String> {
+    #[cfg(not(unix))]
+    {
+        let _ = (agent_id, server);
+        return Err(
+            "Instalação automática de hooks ainda não é suportada neste sistema operacional."
+                .to_string(),
+        );
+    }
+
+    #[cfg(unix)]
+    {
+        if !server.is_enabled() {
+            return Err(
+                "O servidor de status de agentes não iniciou; reinicie o Orca Lite.".to_string(),
+            );
+        }
+        let home = server.require_home_dir()?;
+        let script_path = server.script_path().to_path_buf();
+        let config_lock = Arc::clone(&server.config_lock);
+
+        tauri::async_runtime::spawn_blocking(move || {
+            let _guard = config_lock.lock().unwrap_or_else(PoisonError::into_inner);
+            let target = find_target(&home, &agent_id)?;
+            ensure_hook_script(&script_path)?;
+            let config_path = target.config_path;
+            let spec = target.spec;
+
+            let existing = match fs::read_to_string(&config_path) {
+                Ok(raw) => Some(raw),
+                Err(e) if e.kind() == ErrorKind::NotFound => None,
+                Err(e) => return Err(format!("Falha ao ler configuração: {e}")),
+            };
+
+            let updated = merge_install_hooks(existing.as_deref(), &script_path, spec)?;
+            write_config_if_changed(&config_path, existing.as_deref(), &updated)?;
+
+            Ok(inspect_integrations(&home))
+        })
+        .await
+        .map_err(|e| format!("Task failed: {e}"))?
+    }
+}
+
+#[tauri::command]
+pub async fn uninstall_agent_hook(
+    agent_id: String,
+    server: State<'_, AgentHookServer>,
+) -> Result<Vec<AgentIntegrationInfo>, String> {
+    let home = server.require_home_dir()?;
+    let config_lock = Arc::clone(&server.config_lock);
+
+    tauri::async_runtime::spawn_blocking(move || {
+        let _guard = config_lock.lock().unwrap_or_else(PoisonError::into_inner);
+        let config_path = find_target(&home, &agent_id)?.config_path;
+        match fs::read_to_string(&config_path) {
+            Ok(raw) => {
+                let updated = merge_uninstall_hooks(&raw)?;
+                write_config_if_changed(&config_path, Some(&raw), &updated)?;
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("Falha ao ler configuração: {e}")),
+        }
+
+        Ok(inspect_integrations(&home))
+    })
+    .await
+    .map_err(|e| format!("Task failed: {e}"))?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn find_spec(agent_id: &str) -> Option<&'static AgentIntegrationSpec> {
+        AGENT_SPECS.iter().find(|s| s.id == agent_id)
+    }
+
+    #[test]
+    fn parses_claude_lifecycle_events() {
+        let ev = parse_hook_event(
+            "term_1",
+            Some("pty_1"),
+            Some("claude"),
+            Some("UserPromptSubmit"),
+            None,
+            br#"{"hook_event_name":"UserPromptSubmit","tool_input":{"huge":[1,2,3]}}"#,
+        )
+        .expect("should parse working");
+        assert_eq!(ev.status, AgentStatus::Working);
+        assert_eq!(ev.pty_id.as_deref(), Some("pty_1"));
+        assert_eq!(ev.agent_name.as_deref(), Some("Claude Code"));
+        assert_eq!(ev.reason, None);
+        assert_eq!(ev.message, None);
+
+        let ask = parse_hook_event(
+            "term_1",
+            None,
+            Some("claude"),
+            Some("PreToolUse"),
+            None,
+            br#"{"hook_event_name":"PreToolUse","tool_name":"AskUserQuestion"}"#,
+        )
+        .expect("should parse AskUserQuestion as waiting");
+        assert_eq!(ask.status, AgentStatus::Waiting);
+        assert_eq!(ask.reason, Some(AgentStatusReason::Question));
+
+        let perm = parse_hook_event(
+            "term_1",
+            None,
+            Some("claude"),
+            Some("Notification"),
+            None,
+            br#"{"hook_event_name":"Notification","notification_type":"permission_prompt","message":"Allow Bash?"}"#,
+        )
+        .expect("should parse permission notification");
+        assert_eq!(perm.status, AgentStatus::Waiting);
+        assert_eq!(perm.reason, Some(AgentStatusReason::Permission));
+        assert_eq!(perm.message.as_deref(), Some("Allow Bash?"));
+
+        let auth = parse_hook_event(
+            "term_1",
+            None,
+            Some("claude"),
+            Some("Notification"),
+            None,
+            br#"{"hook_event_name":"Notification","notification_type":"auth_success"}"#,
+        );
+        assert_eq!(auth, None);
+
+        let idle_prompt = parse_hook_event(
+            "term_1",
+            None,
+            Some("claude"),
+            Some("Notification"),
+            None,
+            br#"{"hook_event_name":"Notification","notification_type":"idle_prompt"}"#,
+        );
+        assert_eq!(idle_prompt, None);
+
+        let stop = parse_hook_event(
+            "term_1",
+            None,
+            Some("claude"),
+            Some("Stop"),
+            None,
+            br#"{"hook_event_name":"Stop"}"#,
+        )
+        .expect("should parse stop");
+        assert_eq!(stop.status, AgentStatus::Done);
+        assert_eq!(stop.reason, None);
+
+        let stop_fail = parse_hook_event(
+            "term_1",
+            None,
+            Some("claude"),
+            Some("StopFailure"),
+            None,
+            br#"{"hook_event_name":"StopFailure"}"#,
+        )
+        .expect("should parse stop failure as done with error reason");
+        assert_eq!(stop_fail.status, AgentStatus::Done);
+        assert_eq!(stop_fail.reason, Some(AgentStatusReason::Error));
+
+        let end = parse_hook_event(
+            "term_1",
+            None,
+            Some("claude"),
+            Some("SessionEnd"),
+            None,
+            br#"{"hook_event_name":"SessionEnd"}"#,
+        )
+        .expect("should parse session end");
+        assert_eq!(end.status, AgentStatus::Idle);
+    }
+
+    #[test]
+    fn parses_codex_and_gemini_and_generic_events() {
+        let codex_legacy = parse_hook_event(
+            "term_2",
+            None,
+            Some("codex"),
+            None,
+            None,
+            br#"{"type":"agent-turn-complete"}"#,
+        )
+        .expect("should parse codex notify");
+        assert_eq!(codex_legacy.status, AgentStatus::Done);
+        assert_eq!(codex_legacy.agent_name.as_deref(), Some("Codex CLI"));
+
+        // Explicit event_hint must take precedence over generic payload "type".
+        let shadowed = parse_hook_event(
+            "term_2",
+            None,
+            Some("claude"),
+            Some("Stop"),
+            None,
+            br#"{"type":"generic_payload"}"#,
+        )
+        .expect("event_hint should not be shadowed by payload.type");
+        assert_eq!(shadowed.status, AgentStatus::Done);
+
+        let gemini_start = parse_hook_event(
+            "term_3",
+            None,
+            Some("gemini"),
+            Some("BeforeAgent"),
+            None,
+            b"{}",
+        )
+        .expect("should parse gemini before agent");
+        assert_eq!(gemini_start.status, AgentStatus::Working);
+        assert_eq!(gemini_start.agent_name.as_deref(), Some("Gemini CLI"));
+
+        let gemini_done = parse_hook_event(
+            "term_3",
+            None,
+            Some("gemini"),
+            Some("AfterAgent"),
+            None,
+            b"{}",
+        )
+        .expect("should parse gemini after agent");
+        assert_eq!(gemini_done.status, AgentStatus::Done);
+
+        let direct = parse_hook_event(
+            "term_4",
+            None,
+            Some("opencode"),
+            None,
+            Some("waiting"),
+            r#"{"message":"Preciso de confirmação"}"#.as_bytes(),
+        )
+        .expect("should parse direct state override");
+        assert_eq!(direct.status, AgentStatus::Waiting);
+        assert_eq!(direct.agent_name.as_deref(), Some("opencode"));
+        assert_eq!(direct.message.as_deref(), Some("Preciso de confirmação"));
+    }
+
+    #[test]
+    fn merge_install_and_uninstall_preserves_existing_and_colocated_user_hooks() {
+        let spec = find_spec("claude").unwrap();
+        let script = Path::new("/Users/test/Library/Application Support/orca-lite/hooks/orca-hook.sh");
+        let existing = r#"{
+  "model": "sonnet",
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          { "type": "command", "command": "/usr/local/bin/my-custom-hook.sh" },
+          { "type": "command", "command": "'/old/path/orca-hook.sh' --agent claude --event Stop" }
+        ]
+      }
+    ]
+  }
+}"#;
+
+        let installed = merge_install_hooks(Some(existing), script, spec).unwrap();
+        let val: Value = serde_json::from_str(&installed).unwrap();
+        assert_eq!(val["model"], "sonnet");
+        assert!(config_has_orca_hooks(&val));
+        let stop_entries = val["hooks"]["Stop"].as_array().unwrap();
+        assert_eq!(stop_entries.len(), 2);
+        assert_eq!(stop_entries[0]["hooks"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            stop_entries[0]["hooks"][0]["command"].as_str(),
+            Some("/usr/local/bin/my-custom-hook.sh")
+        );
+        assert!(stop_entries[1]["hooks"][0]["command"]
+            .as_str()
+            .unwrap()
+            .contains("'/Users/test/Library/Application Support/orca-lite/hooks/orca-hook.sh'"));
+
+        // Re-installing must be idempotent (no duplicate entries).
+        let reinstalled = merge_install_hooks(Some(&installed), script, spec).unwrap();
+        let val2: Value = serde_json::from_str(&reinstalled).unwrap();
+        assert_eq!(val2["hooks"]["Stop"].as_array().unwrap().len(), 2);
+
+        // Uninstalling must keep user's custom hook and model intact.
+        let uninstalled = merge_uninstall_hooks(&reinstalled).unwrap();
+        let val3: Value = serde_json::from_str(&uninstalled).unwrap();
+        assert_eq!(val3["model"], "sonnet");
+        assert!(!config_has_orca_hooks(&val3));
+        assert_eq!(val3["hooks"]["Stop"].as_array().unwrap().len(), 1);
+        assert!(val3["hooks"].get("UserPromptSubmit").is_none());
+
+        // Unexpected schema must fail safely rather than clobbering user data.
+        assert!(merge_install_hooks(Some(r#"{"hooks":"invalid"}"#), script, spec).is_err());
+        assert!(merge_install_hooks(Some(r#"{"hooks":{"Stop":{}}}"#), script, spec).is_err());
+    }
+
+    #[test]
+    fn gemini_hook_includes_json_stdout_flag_and_http_parser_extracts_headers() {
+        let spec = find_spec("gemini").unwrap();
+        let script = Path::new("/tmp/orca-hook.sh");
+        let installed = merge_install_hooks(None, script, spec).unwrap();
+        let val: Value = serde_json::from_str(&installed).unwrap();
+        let cmd = val["hooks"]["AfterAgent"][0]["hooks"][0]["command"]
+            .as_str()
+            .unwrap();
+        assert!(cmd.contains("--agent gemini --event AfterAgent --json"));
+
+        let raw = b"POST /hook HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Orca-Token: secret123\r\nX-Orca-Tab-Id: term_9\r\nContent-Length: 2\r\n\r\n{}";
+        let end = find_header_end(raw).expect("should find header delimiter");
+        let (method, path, headers) =
+            parse_http_headers(&raw[..end]).expect("should parse http headers");
+        assert_eq!(method, "POST");
+        assert_eq!(path, "/hook");
+        assert_eq!(headers.get("x-orca-token").map(String::as_str), Some("secret123"));
+        assert_eq!(headers.get("x-orca-tab-id").map(String::as_str), Some("term_9"));
+    }
+
+    #[test]
+    fn discovers_claude_profiles_and_syncs_hooks_into_them() {
+        let home = std::env::temp_dir().join(format!(
+            "orca-lite-profiles-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&home);
+        let script = home.join("hooks").join(HOOK_SCRIPT_FILENAME);
+        let spec = find_spec("claude").unwrap();
+
+        // Default config with hooks installed and a user setting to preserve.
+        let default_cfg = home.join(".claude/settings.json");
+        fs::create_dir_all(default_cfg.parent().unwrap()).unwrap();
+        let installed = merge_install_hooks(Some(r#"{"model":"opus"}"#), &script, spec).unwrap();
+        fs::write(&default_cfg, installed).unwrap();
+
+        // Real profiles: one with settings.json, one only with .claude.json.
+        fs::create_dir_all(home.join(".claude-work")).unwrap();
+        fs::write(home.join(".claude-work/settings.json"), r#"{"model":"sonnet"}"#).unwrap();
+        fs::create_dir_all(home.join(".claude-fresh")).unwrap();
+        fs::write(home.join(".claude-fresh/.claude.json"), "{}").unwrap();
+        // Not profiles: no marker file, a plain file, and invalid JSON settings.
+        fs::create_dir_all(home.join(".claude-backup")).unwrap();
+        fs::write(home.join(".claude-notes"), "x").unwrap();
+        fs::create_dir_all(home.join(".claude-broken")).unwrap();
+        fs::write(home.join(".claude-broken/settings.json"), "{not json").unwrap();
+
+        let ids: Vec<String> = integration_targets(&home).into_iter().map(|t| t.id).collect();
+        assert_eq!(
+            ids,
+            ["claude", "claude:broken", "claude:fresh", "claude:work", "codex", "gemini"]
+        );
+        let work = find_target(&home, "claude:work").unwrap();
+        assert_eq!(work.name, "Claude Code (claude-work)");
+        assert!(find_target(&home, "claude:backup").is_err());
+
+        sync_installed_hooks(&home, &script);
+
+        // Profiles never get hooks without an explicit install.
+        assert_eq!(
+            fs::read_to_string(home.join(".claude-work/settings.json")).unwrap(),
+            r#"{"model":"sonnet"}"#
+        );
+        assert!(!home.join(".claude-fresh/settings.json").exists());
+        assert_eq!(
+            fs::read_to_string(home.join(".claude-broken/settings.json")).unwrap(),
+            "{not json"
+        );
+
+        // A profile installed with an outdated event list gets refreshed, keeping its settings.
+        let stale = r#"{"model":"sonnet","hooks":{"Stop":[{"hooks":[{"type":"command","command":"'/old/orca-hook.sh' --agent claude --event Stop"}]}]}}"#;
+        fs::write(home.join(".claude-work/settings.json"), stale).unwrap();
+        sync_installed_hooks(&home, &script);
+        let work_val: Value = serde_json::from_str(
+            &fs::read_to_string(home.join(".claude-work/settings.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(work_val["model"], "sonnet");
+        assert!(work_val["hooks"]["UserPromptSubmit"].is_array());
+        assert!(!work_val.to_string().contains("/old/orca-hook.sh"));
+
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn config_writes_keep_key_order_formatting_symlinks_and_permissions() {
+        let dir = std::env::temp_dir().join(format!(
+            "orca-lite-write-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let spec = find_spec("claude").unwrap();
+        let script = dir.join(HOOK_SCRIPT_FILENAME);
+
+        // Key order survives an install (serde_json `preserve_order`).
+        let installed =
+            merge_install_hooks(Some(r#"{"zeta":1,"alpha":2,"model":"opus"}"#), &script, spec)
+                .unwrap();
+        let zeta = installed.find("\"zeta\"").unwrap();
+        let alpha = installed.find("\"alpha\"").unwrap();
+        let model = installed.find("\"model\"").unwrap();
+        assert!(zeta < alpha && alpha < model);
+
+        // Same JSON content in a different format is not rewritten.
+        let cfg = dir.join("settings.json");
+        let four_spaces = serde_json::to_string_pretty(&serde_json::from_str::<Value>(&installed).unwrap())
+            .unwrap()
+            .replace("\n  ", "\n    ");
+        fs::write(&cfg, &four_spaces).unwrap();
+        write_config_if_changed(&cfg, Some(&four_spaces), &installed).unwrap();
+        assert_eq!(fs::read_to_string(&cfg).unwrap(), four_spaces);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{symlink, PermissionsExt};
+            // Writes go through a symlink to the real file and keep its 0600 mode.
+            let real = dir.join("real-settings.json");
+            fs::write(&real, "{}").unwrap();
+            fs::set_permissions(&real, fs::Permissions::from_mode(0o600)).unwrap();
+            let link = dir.join("linked-settings.json");
+            symlink(&real, &link).unwrap();
+
+            write_config_if_changed(&link, Some("{}"), &installed).unwrap();
+            assert!(fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+            assert_eq!(fs::read_to_string(&real).unwrap(), installed);
+            assert_eq!(
+                fs::metadata(&real).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hook_script_posts_events_end_to_end_over_loopback() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build tokio runtime");
+
+        rt.block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let port = listener.local_addr().expect("addr").port();
+
+            let temp_dir = std::env::temp_dir().join(format!(
+                "orca-lite-hook-test-{}",
+                std::process::id()
+            ));
+            let script_path = temp_dir.join(HOOK_SCRIPT_FILENAME);
+            ensure_hook_script(&script_path).expect("write script");
+
+            let server_task = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.expect("accept");
+                let req = read_http_request(&mut stream).await.expect("read http");
+                write_http_response(&mut stream, "200 OK", "{}").await;
+                req
+            });
+
+            let script_for_cmd = script_path.clone();
+            let output = tokio::task::spawn_blocking(move || {
+                use std::io::Write;
+                use std::process::{Command, Stdio};
+                let mut child = Command::new(&script_for_cmd)
+                    .args(["--agent", "claude", "--event", "Elicitation"])
+                    .env("ORCA_LITE_HOOK_URL", format!("http://127.0.0.1:{port}/hook"))
+                    .env("ORCA_LITE_HOOK_TOKEN", "tok_e2e")
+                    .env("ORCA_LITE_TAB_ID", "term_e2e")
+                    .env("ORCA_LITE_PTY_ID", "pty_e2e")
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .expect("spawn hook script");
+                child
+                    .stdin
+                    .as_mut()
+                    .unwrap()
+                    .write_all(br#"{"hook_event_name":"Elicitation","message":"Escolha uma opcao"}"#)
+                    .unwrap();
+                child.wait_with_output().expect("wait hook script")
+            })
+            .await
+            .expect("join blocking");
+
+            assert!(output.status.success());
+            let req = server_task.await.expect("join server");
+            assert_eq!(req.method, "POST");
+            assert_eq!(req.path, "/hook");
+            assert_eq!(req.headers.get("x-orca-token").map(String::as_str), Some("tok_e2e"));
+            assert_eq!(req.headers.get("x-orca-pty-id").map(String::as_str), Some("pty_e2e"));
+
+            let ev = parse_hook_event(
+                req.headers.get("x-orca-tab-id").map(String::as_str).unwrap_or(""),
+                req.headers.get("x-orca-pty-id").map(String::as_str),
+                req.headers.get("x-orca-agent").map(String::as_str),
+                req.headers.get("x-orca-event").map(String::as_str),
+                req.headers.get("x-orca-state").map(String::as_str),
+                &req.body,
+            )
+            .expect("parsed event");
+            assert_eq!(ev.tab_id, "term_e2e");
+            assert_eq!(ev.pty_id.as_deref(), Some("pty_e2e"));
+            assert_eq!(ev.status, AgentStatus::Waiting);
+            assert_eq!(ev.reason, Some(AgentStatusReason::Question));
+            assert_eq!(ev.agent_name.as_deref(), Some("Claude Code"));
+            assert_eq!(ev.message.as_deref(), Some("Escolha uma opcao"));
+
+            let _ = fs::remove_dir_all(&temp_dir);
+        });
+    }
+}
