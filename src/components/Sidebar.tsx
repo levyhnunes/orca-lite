@@ -1,4 +1,5 @@
-import { memo, useCallback, useMemo, useRef } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import {
   Bot,
   ChevronDown,
@@ -7,7 +8,9 @@ import {
   FolderOpen,
   FolderPlus,
   GitBranch,
+  GitBranchPlus,
   GitFork,
+  MoreHorizontal,
   Palette,
   RefreshCw,
   SmilePlus,
@@ -47,6 +50,7 @@ interface WorkspaceStatusSlotProps {
   rolledUpPaths?: string[];
   tabCount: number;
   hideBadgeOnHover: boolean;
+  hideCountOnHover?: boolean;
 }
 
 const WorkspaceStatusSlot = memo(function WorkspaceStatusSlot({
@@ -54,6 +58,7 @@ const WorkspaceStatusSlot = memo(function WorkspaceStatusSlot({
   rolledUpPaths,
   tabCount,
   hideBadgeOnHover,
+  hideCountOnHover = true,
 }: WorkspaceStatusSlotProps) {
   const directSummary = useAppStore((s) =>
     rolledUpPaths ? undefined : s.agentSummaryByWorkspace[workspacePath],
@@ -83,13 +88,184 @@ const WorkspaceStatusSlot = memo(function WorkspaceStatusSlot({
 
   if (tabCount > 0) {
     return (
-      <span className="rounded bg-badge px-1.5 py-0.5 font-mono text-[10px] text-fg-muted group-hover:hidden">
+      <span
+        className={`rounded bg-badge px-1.5 py-0.5 font-mono text-[10px] text-fg-muted ${
+          hideCountOnHover ? "group-hover:hidden" : ""
+        }`}
+      >
         {tabCount}
       </span>
     );
   }
 
   return null;
+});
+
+interface ProjectActionMenuProps {
+  onRefresh: () => void;
+  onChangeIcon: () => void;
+  onRemove: () => void;
+  onOpenChange: (open: boolean) => void;
+}
+
+const MENU_ESTIMATED_HEIGHT = 112;
+
+const ProjectActionMenu = memo(function ProjectActionMenu({
+  onRefresh,
+  onChangeIcon,
+  onRemove,
+  onOpenChange,
+}: ProjectActionMenuProps) {
+  const [open, setOpen] = useState(false);
+  const [coords, setCoords] = useState<{
+    right: number;
+    top?: number;
+    bottom?: number;
+  } | null>(null);
+  const buttonRef = useRef<HTMLButtonElement>(null);
+  const menuRef = useRef<HTMLDivElement>(null);
+
+  const close = useCallback(() => {
+    setOpen(false);
+    setCoords(null);
+    onOpenChange(false);
+  }, [onOpenChange]);
+
+  const toggle = useCallback(
+    (e: React.MouseEvent<HTMLButtonElement>) => {
+      e.stopPropagation();
+      if (open) {
+        close();
+        return;
+      }
+      const rect = e.currentTarget.getBoundingClientRect();
+      const openUpward =
+        window.innerHeight - rect.bottom < MENU_ESTIMATED_HEIGHT &&
+        rect.top > MENU_ESTIMATED_HEIGHT;
+      setCoords(
+        openUpward
+          ? {
+              right: Math.max(8, window.innerWidth - rect.right),
+              bottom: window.innerHeight - rect.top + 4,
+            }
+          : {
+              right: Math.max(8, window.innerWidth - rect.right),
+              top: rect.bottom + 4,
+            },
+      );
+      setOpen(true);
+      onOpenChange(true);
+    },
+    [close, onOpenChange, open],
+  );
+
+  useEffect(() => {
+    if (!open) return;
+
+    const onPointerDown = (e: PointerEvent) => {
+      const target = e.target as Node;
+      if (
+        !buttonRef.current?.contains(target) &&
+        !menuRef.current?.contains(target)
+      ) {
+        close();
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      e.preventDefault();
+      e.stopPropagation();
+      close();
+    };
+    const onScrollOrResize = () => close();
+
+    document.addEventListener("pointerdown", onPointerDown, true);
+    window.addEventListener("keydown", onKeyDown, true);
+    window.addEventListener("resize", onScrollOrResize);
+    window.addEventListener("scroll", onScrollOrResize, true);
+    return () => {
+      document.removeEventListener("pointerdown", onPointerDown, true);
+      window.removeEventListener("keydown", onKeyDown, true);
+      window.removeEventListener("resize", onScrollOrResize);
+      window.removeEventListener("scroll", onScrollOrResize, true);
+    };
+  }, [open, close]);
+
+  return (
+    <>
+      <button
+        ref={buttonRef}
+        type="button"
+        onClick={toggle}
+        title="Project options"
+        aria-haspopup="menu"
+        aria-expanded={open}
+        className={`rounded p-0.5 transition ${
+          open
+            ? "bg-surface-hover text-fg"
+            : "text-fg-muted hover:bg-surface-hover hover:text-fg"
+        }`}
+      >
+        <MoreHorizontal className="h-3.5 w-3.5" />
+      </button>
+
+      {open &&
+        coords &&
+        createPortal(
+          <div
+            ref={menuRef}
+            role="menu"
+            onClick={(e) => e.stopPropagation()}
+            style={{
+              position: "fixed",
+              right: coords.right,
+              top: coords.top,
+              bottom: coords.bottom,
+            }}
+            className="z-50 w-40 select-none rounded-md border border-line bg-surface py-1 text-xs shadow-lg"
+          >
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                close();
+                onRefresh();
+              }}
+              className="flex w-full items-center gap-2 px-2.5 py-1.5 text-left text-fg-secondary transition hover:bg-surface-hover hover:text-fg"
+            >
+              <RefreshCw className="h-3.5 w-3.5 text-fg-muted" />
+              <span>Refresh</span>
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                close();
+                onChangeIcon();
+              }}
+              className="flex w-full items-center gap-2 px-2.5 py-1.5 text-left text-fg-secondary transition hover:bg-surface-hover hover:text-fg"
+            >
+              <SmilePlus className="h-3.5 w-3.5 text-amber-500" />
+              <span>Change icon</span>
+            </button>
+            <div className="my-1 border-t border-line-subtle" />
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                close();
+                onRemove();
+              }}
+              className="flex w-full items-center gap-2 px-2.5 py-1.5 text-left text-danger-text transition hover:bg-danger-soft"
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+              <span>Remove</span>
+            </button>
+          </div>,
+          document.body,
+        )}
+    </>
+  );
 });
 
 interface ProjectItemProps {
@@ -114,6 +290,12 @@ const ProjectItem = memo(function ProjectItem({
   onOpenRemoveWorktree,
 }: ProjectItemProps) {
   const isGit = repoInfo?.isGitRepo ?? false;
+  const mainWorktree = useMemo(
+    () =>
+      repoInfo?.worktrees.find((wt) => wt.path === project.path) ??
+      repoInfo?.worktrees.find((wt) => wt.isMain),
+    [project.path, repoInfo?.worktrees],
+  );
   const extraWorktrees = useMemo(
     () =>
       (repoInfo?.worktrees ?? []).filter(
@@ -122,15 +304,35 @@ const ProjectItem = memo(function ProjectItem({
     [project.path, repoInfo?.worktrees],
   );
   const mainTabCount = tabsByWorkspace[project.path]?.length ?? 0;
-  // When a project is collapsed, roll up agent summaries from its hidden worktrees too.
-  const collapsedWorkspacePaths = useMemo(
-    () =>
-      !isExpanded && extraWorktrees.length > 0
-        ? [project.path, ...extraWorktrees.map((wt) => wt.path)]
-        : undefined,
-    [extraWorktrees, isExpanded, project.path],
+  const allWorkspacePaths = useMemo(
+    () => [project.path, ...extraWorktrees.map((wt) => wt.path)],
+    [extraWorktrees, project.path],
   );
+  const collapsedTotalTabs = useMemo(
+    () =>
+      isGit && !isExpanded
+        ? allWorkspacePaths.reduce(
+            (sum, wsPath) => sum + (tabsByWorkspace[wsPath]?.length ?? 0),
+            0,
+          )
+        : mainTabCount,
+    [allWorkspacePaths, isExpanded, isGit, mainTabCount, tabsByWorkspace],
+  );
+  // When a Git project is collapsed, roll up agent summaries from the base and extra worktrees.
+  const collapsedWorkspacePaths =
+    isGit && !isExpanded ? allWorkspacePaths : undefined;
   const isMainActive = activeWorkspacePath === project.path;
+  const isHeaderActive = isGit
+    ? !isExpanded &&
+      activeWorkspacePath !== null &&
+      allWorkspacePaths.includes(activeWorkspacePath)
+    : isMainActive;
+  const baseWorktreeLabel =
+    mainWorktree?.branch ||
+    repoInfo?.currentBranch ||
+    (mainWorktree?.isDetached ? `detached @ ${mainWorktree.head}` : "HEAD");
+
+  const [menuOpen, setMenuOpen] = useState(false);
 
   const {
     selectWorkspace,
@@ -139,14 +341,33 @@ const ProjectItem = memo(function ProjectItem({
     removeProject,
   } = useAppStore.getState();
 
+  const handleRefresh = useCallback(() => {
+    void refreshProjectGit(project.id);
+  }, [project.id, refreshProjectGit]);
+
+  const handleChangeIcon = useCallback(() => {
+    onOpenEmojiPicker(project);
+  }, [onOpenEmojiPicker, project]);
+
+  const handleRemove = useCallback(() => {
+    void removeProject(project.id);
+  }, [project.id, removeProject]);
+
   return (
     <div className="space-y-0.5">
       <div
-        onClick={() => selectWorkspace(project.path)}
-        className={`group flex cursor-pointer items-center gap-1.5 rounded-md px-1.5 py-1.5 text-xs transition ${
-          isMainActive
+        onClick={() =>
+          isGit
+            ? toggleProjectCollapsed(project.id)
+            : selectWorkspace(project.path)
+        }
+        title={project.path}
+        className={`group flex cursor-pointer items-center gap-1.5 rounded-md px-1.5 py-1 text-xs transition ${
+          isHeaderActive
             ? "bg-accent-soft text-fg ring-1 ring-inset ring-accent-ring"
-            : "text-fg-secondary hover:bg-surface-hover hover:text-fg"
+            : menuOpen
+              ? "bg-surface-hover text-fg"
+              : "text-fg-secondary hover:bg-surface-hover hover:text-fg"
         }`}
       >
         <button
@@ -160,9 +381,9 @@ const ProjectItem = memo(function ProjectItem({
           }`}
         >
           {isExpanded ? (
-            <ChevronDown className="h-3.5 w-3.5" />
+            <ChevronDown className="h-3 w-3" />
           ) : (
-            <ChevronRight className="h-3.5 w-3.5" />
+            <ChevronRight className="h-3 w-3" />
           )}
         </button>
 
@@ -173,14 +394,12 @@ const ProjectItem = memo(function ProjectItem({
             onOpenEmojiPicker(project);
           }}
           title={
-            project.emoji
-              ? "Change project emoji"
-              : "Pick project emoji"
+            project.emoji ? "Change project emoji" : "Pick project emoji"
           }
-          className="flex h-5 w-5 shrink-0 items-center justify-center rounded transition hover:bg-surface-hover"
+          className="flex h-4 w-4 shrink-0 items-center justify-center rounded transition hover:bg-surface-hover"
         >
           {project.emoji ? (
-            <span className="text-[14px] leading-none">{project.emoji}</span>
+            <span className="text-[13px] leading-none">{project.emoji}</span>
           ) : isGit ? (
             <FolderGit2 className="h-3.5 w-3.5 text-accent-icon" />
           ) : (
@@ -188,81 +407,72 @@ const ProjectItem = memo(function ProjectItem({
           )}
         </button>
 
-        <div className="min-w-0 flex-1">
-          <div className="truncate font-medium leading-tight">
-            {project.name}
-          </div>
-          {repoInfo?.currentBranch && (
-            <div className="mt-0.5 flex items-center gap-1 text-[10px] text-fg-muted">
-              <GitBranch className="h-2.5 w-2.5 shrink-0" />
-              <span className="truncate font-mono">
-                {repoInfo.currentBranch}
-              </span>
-            </div>
-          )}
-        </div>
+        <span className="min-w-0 flex-1 truncate font-medium leading-tight">
+          {project.name}
+        </span>
 
-        <WorkspaceStatusSlot
-          workspacePath={project.path}
-          rolledUpPaths={collapsedWorkspacePaths}
-          tabCount={mainTabCount}
-          hideBadgeOnHover={true}
-        />
+        {(!isGit || !isExpanded) && !menuOpen && (
+          <WorkspaceStatusSlot
+            workspacePath={project.path}
+            rolledUpPaths={collapsedWorkspacePaths}
+            tabCount={collapsedTotalTabs}
+            hideBadgeOnHover={true}
+          />
+        )}
 
-        <div className="hidden shrink-0 items-center gap-0.5 group-hover:flex">
-          <button
-            type="button"
-            onClick={(e) => {
-              e.stopPropagation();
-              onOpenEmojiPicker(project);
-            }}
-            title={project.emoji ? "Change emoji" : "Set emoji"}
-            className="rounded p-1 text-fg-muted hover:bg-surface-hover hover:text-amber-500"
-          >
-            <SmilePlus className="h-3 w-3" />
-          </button>
+        <div
+          className={`shrink-0 items-center gap-0.5 ${
+            menuOpen ? "flex" : "hidden group-hover:flex"
+          }`}
+        >
           {isGit && (
-            <>
-              <button
-                type="button"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  onOpenCreateWorktree(project);
-                }}
-                title="New Git Worktree"
-                className="rounded p-1 text-fg-muted hover:bg-surface-hover hover:text-accent-text"
-              >
-                <GitFork className="h-3 w-3" />
-              </button>
-              <button
-                type="button"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  refreshProjectGit(project.id);
-                }}
-                title="Refresh worktrees"
-                className="rounded p-1 text-fg-muted hover:bg-surface-hover hover:text-fg"
-              >
-                <RefreshCw className="h-3 w-3" />
-              </button>
-            </>
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                onOpenCreateWorktree(project);
+              }}
+              title="New Git Worktree"
+              className="rounded p-0.5 text-fg-muted hover:bg-surface-hover hover:text-accent-text"
+            >
+              <GitBranchPlus className="h-3.5 w-3.5" />
+            </button>
           )}
-          <button
-            type="button"
-            onClick={(e) => {
-              e.stopPropagation();
-              removeProject(project.id);
-            }}
-            title="Remove project from list"
-            className="rounded p-1 text-fg-muted hover:bg-danger-soft hover:text-danger-text"
-          >
-            <Trash2 className="h-3 w-3" />
-          </button>
+          <ProjectActionMenu
+            onRefresh={handleRefresh}
+            onChangeIcon={handleChangeIcon}
+            onRemove={handleRemove}
+            onOpenChange={setMenuOpen}
+          />
         </div>
       </div>
 
       {isGit && isExpanded && (
-        <div className="ml-4 space-y-0.5 border-l border-line-subtle pl-2">
+        <div className="ml-3.5 space-y-0.5 border-l border-line-subtle pl-2">
+          <div
+            onClick={() => selectWorkspace(project.path)}
+            title={`Root worktree — ${project.path}`}
+            className={`group flex cursor-pointer items-center gap-1.5 rounded-md px-2 py-1 text-xs transition ${
+              isMainActive
+                ? "bg-accent-soft text-accent-text ring-1 ring-inset ring-accent-ring"
+                : "text-fg-muted hover:bg-surface-hover hover:text-fg"
+            }`}
+          >
+            <GitBranch className="h-3 w-3 shrink-0 text-accent-icon" />
+            <span className="min-w-0 flex-1 truncate font-mono text-[11px]">
+              {baseWorktreeLabel}
+            </span>
+            <span className="shrink-0 rounded bg-badge px-1 py-px text-[9px] font-medium text-fg-muted">
+              root
+            </span>
+            <WorkspaceStatusSlot
+              workspacePath={project.path}
+              tabCount={mainTabCount}
+              hideBadgeOnHover={false}
+              hideCountOnHover={false}
+            />
+          </div>
+
           {extraWorktrees.map((wt) => {
             const isActive = activeWorkspacePath === wt.path;
             const wtTabCount = tabsByWorkspace[wt.path]?.length ?? 0;
@@ -309,7 +519,7 @@ const ProjectItem = memo(function ProjectItem({
             onClick={() => onOpenCreateWorktree(project)}
             className="flex w-full items-center gap-1.5 rounded-md px-2 py-1 text-[11px] text-fg-muted transition hover:bg-surface-hover hover:text-accent-text"
           >
-            <GitFork className="h-3 w-3" />
+            <GitBranchPlus className="h-3 w-3" />
             <span>New worktree...</span>
           </button>
         </div>

@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { GitFork, Loader2 } from "lucide-react";
+import { GitBranchPlus, Loader2 } from "lucide-react";
 import { gitListBranches } from "../lib/tauri";
 import type { Project } from "../types";
 import { Modal } from "./Modal";
@@ -64,7 +64,7 @@ export function CreateWorktreeModal({
   return (
     <Modal
       title={`New Git Worktree — ${project.emoji ? `${project.emoji} ` : ""}${project.name}`}
-      icon={<GitFork className="h-4 w-4 text-worktree-icon" />}
+      icon={<GitBranchPlus className="h-4 w-4 text-worktree-icon" />}
       error={error}
       onClose={onClose}
     >
