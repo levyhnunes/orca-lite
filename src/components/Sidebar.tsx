@@ -174,8 +174,8 @@ const ProjectItem = memo(function ProjectItem({
           }}
           title={
             project.emoji
-              ? "Alterar emoji do projeto"
-              : "Escolher emoji do projeto"
+              ? "Change project emoji"
+              : "Pick project emoji"
           }
           className="flex h-5 w-5 shrink-0 items-center justify-center rounded transition hover:bg-surface-hover"
         >
@@ -216,7 +216,7 @@ const ProjectItem = memo(function ProjectItem({
               e.stopPropagation();
               onOpenEmojiPicker(project);
             }}
-            title={project.emoji ? "Alterar emoji" : "Definir emoji"}
+            title={project.emoji ? "Change emoji" : "Set emoji"}
             className="rounded p-1 text-fg-muted hover:bg-surface-hover hover:text-amber-500"
           >
             <SmilePlus className="h-3 w-3" />
@@ -229,7 +229,7 @@ const ProjectItem = memo(function ProjectItem({
                   e.stopPropagation();
                   onOpenCreateWorktree(project);
                 }}
-                title="Nova Git Worktree"
+                title="New Git Worktree"
                 className="rounded p-1 text-fg-muted hover:bg-surface-hover hover:text-accent-text"
               >
                 <GitFork className="h-3 w-3" />
@@ -240,7 +240,7 @@ const ProjectItem = memo(function ProjectItem({
                   e.stopPropagation();
                   refreshProjectGit(project.id);
                 }}
-                title="Atualizar worktrees"
+                title="Refresh worktrees"
                 className="rounded p-1 text-fg-muted hover:bg-surface-hover hover:text-fg"
               >
                 <RefreshCw className="h-3 w-3" />
@@ -253,7 +253,7 @@ const ProjectItem = memo(function ProjectItem({
               e.stopPropagation();
               removeProject(project.id);
             }}
-            title="Remover projeto da lista"
+            title="Remove project from list"
             className="rounded p-1 text-fg-muted hover:bg-danger-soft hover:text-danger-text"
           >
             <Trash2 className="h-3 w-3" />
@@ -295,7 +295,7 @@ const ProjectItem = memo(function ProjectItem({
                     e.stopPropagation();
                     onOpenRemoveWorktree(project, wt);
                   }}
-                  title="Remover worktree"
+                  title="Remove worktree"
                   className="hidden rounded p-0.5 text-fg-muted hover:bg-danger-soft hover:text-danger-text group-hover:block"
                 >
                   <Trash2 className="h-3 w-3" />
@@ -310,7 +310,7 @@ const ProjectItem = memo(function ProjectItem({
             className="flex w-full items-center gap-1.5 rounded-md px-2 py-1 text-[11px] text-fg-muted transition hover:bg-surface-hover hover:text-accent-text"
           >
             <GitFork className="h-3 w-3" />
-            <span>Nova worktree...</span>
+            <span>New worktree...</span>
           </button>
         </div>
       )}
@@ -388,7 +388,7 @@ export const Sidebar = memo(function Sidebar({
       <div
         {...resizeHandlers}
         onDoubleClick={handleResetWidth}
-        title="Arraste para redimensionar a sidebar (duplo clique para restaurar)"
+        title="Drag to resize sidebar (double-click to reset)"
         className="absolute top-0 right-0 bottom-0 z-20 w-1.5 translate-x-1/2 cursor-col-resize transition-colors hover:bg-accent/40 active:bg-accent/60"
       />
 
@@ -412,7 +412,7 @@ export const Sidebar = memo(function Sidebar({
           <button
             type="button"
             onClick={onOpenAgentHooksModal}
-            title="Status de agentes (Hooks)"
+            title="Agent status (Hooks)"
             className="flex h-6 w-6 items-center justify-center rounded-md text-fg-muted transition hover:bg-surface-hover hover:text-fg"
           >
             <Bot className="h-3.5 w-3.5" />
@@ -420,7 +420,7 @@ export const Sidebar = memo(function Sidebar({
           <button
             type="button"
             onClick={onOpenThemeModal}
-            title="Alterar tema"
+            title="Change theme"
             className="flex h-6 w-6 items-center justify-center rounded-md text-fg-muted transition hover:bg-surface-hover hover:text-fg"
           >
             <Palette className="h-3.5 w-3.5" />
@@ -428,7 +428,7 @@ export const Sidebar = memo(function Sidebar({
           <button
             type="button"
             onClick={onAddProject}
-            title="Adicionar projeto (⌘O)"
+            title="Add project (⌘O)"
             className="flex h-6 w-6 items-center justify-center rounded-md text-fg-muted transition hover:bg-surface-hover hover:text-fg"
           >
             <FolderPlus className="h-3.5 w-3.5" />
@@ -438,7 +438,7 @@ export const Sidebar = memo(function Sidebar({
 
       <div className="flex shrink-0 items-center justify-between pt-2.5 pr-3 pb-1 pl-4">
         <span className="text-[10px] font-semibold uppercase tracking-wider text-fg-muted">
-          Projetos
+          Projects
         </span>
         <ProjectFilterMenu />
       </div>
@@ -447,7 +447,7 @@ export const Sidebar = memo(function Sidebar({
 
         {projects.length === 0 ? (
           <div className="px-2 py-6 text-center text-xs text-fg-muted">
-            Nenhum projeto adicionado ainda.
+            No projects added yet.
           </div>
         ) : (
           visibleProjects.map((project) => (
@@ -473,12 +473,12 @@ export const Sidebar = memo(function Sidebar({
           className="flex w-full items-center justify-center gap-2 rounded-md border border-line bg-surface px-3 py-1.5 text-xs font-medium text-fg transition hover:border-accent-ring hover:bg-surface-hover"
         >
           <FolderPlus className="h-3.5 w-3.5 text-accent-icon" />
-          Adicionar Projeto
+          Add Project
         </button>
         <div className="mt-2 flex items-center justify-between px-1 text-[10px] text-fg-muted">
-          <span>⌘T nova aba</span>
-          <span>⌘W fechar</span>
-          <span>⌘K limpar</span>
+          <span>⌘T new tab</span>
+          <span>⌘W close</span>
+          <span>⌘K clear</span>
         </div>
       </div>
     </aside>

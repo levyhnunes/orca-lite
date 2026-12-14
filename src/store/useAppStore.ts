@@ -377,7 +377,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
         projectFilterIds: revealInFilter(state.projectFilterIds, existing.id),
       }));
       get().selectWorkspace(existing.path);
-      get().showToast(`Projeto "${existing.name}" já está na lista.`);
+      get().showToast(`Project "${existing.name}" is already in the list.`);
       return;
     }
 
@@ -508,7 +508,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
   createWorktree: async (projectId, branchName, baseRef) => {
     const project = get().projects.find((p) => p.id === projectId);
     if (!project) {
-      throw new Error("Projeto não encontrado.");
+      throw new Error("Project not found.");
     }
 
     const { worktree, worktrees } = await gitCreateWorktree({
@@ -535,7 +535,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
       };
     });
 
-    get().showToast(`Worktree "${worktree.branch ?? branchName}" criada.`);
+    get().showToast(`Worktree "${worktree.branch ?? branchName}" created.`);
     return worktree;
   },
 
@@ -599,7 +599,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
       return base;
     });
 
-    get().showToast("Worktree removida.");
+    get().showToast("Worktree removed.");
   },
 
   selectWorkspace: (workspacePath: string) => {

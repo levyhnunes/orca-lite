@@ -36,8 +36,8 @@ export const TerminalViewport = memo(function TerminalViewport({
       {tab.status === "exited" && (
         <div className="flex items-center justify-between border-t border-line-subtle bg-header px-4 py-2 text-xs text-fg-muted">
           <span>
-            Shell encerrado
-            {tab.exitCode !== null ? ` (código ${tab.exitCode})` : ""}.
+            Shell exited
+            {tab.exitCode !== null ? ` (code ${tab.exitCode})` : ""}.
           </span>
           <button
             type="button"
@@ -45,7 +45,7 @@ export const TerminalViewport = memo(function TerminalViewport({
             className="inline-flex items-center gap-1.5 rounded-md bg-accent-soft px-2.5 py-1 font-medium text-accent-text transition hover:bg-accent-soft-hover"
           >
             <RotateCw className="h-3.5 w-3.5" />
-            Reiniciar terminal
+            Restart terminal
           </button>
         </div>
       )}

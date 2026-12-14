@@ -17,7 +17,7 @@ export const THEMES: readonly AppTheme[] = [
   {
     id: "midnight",
     name: "Midnight",
-    description: "Azul escuro padrão",
+    description: "Default deep blue",
     terminal: {
       background: "#0d1015",
       foreground: "#e4e7ef",
@@ -46,7 +46,7 @@ export const THEMES: readonly AppTheme[] = [
   {
     id: "obsidian",
     name: "Obsidian",
-    description: "Preto OLED com violeta",
+    description: "OLED black with violet",
     terminal: {
       background: "#08080a",
       foreground: "#f1f1f5",
@@ -75,7 +75,7 @@ export const THEMES: readonly AppTheme[] = [
   {
     id: "nordic",
     name: "Nordic",
-    description: "Ardósia ártica suave",
+    description: "Soft arctic slate",
     terminal: {
       background: "#1e2430",
       foreground: "#e5e9f0",
@@ -104,7 +104,7 @@ export const THEMES: readonly AppTheme[] = [
   {
     id: "paper",
     name: "Paper",
-    description: "Claro de alto contraste",
+    description: "High-contrast light",
     terminal: {
       background: "#ffffff",
       foreground: "#1e293b",

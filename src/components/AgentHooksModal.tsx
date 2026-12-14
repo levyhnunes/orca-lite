@@ -54,8 +54,8 @@ export function AgentHooksModal({ onClose }: AgentHooksModalProps) {
         .getState()
         .showToast(
           installed
-            ? `Hooks de ${agent?.name ?? agentId} removidos.`
-            : `Hooks de ${agent?.name ?? agentId} instalados.`,
+            ? `${agent?.name ?? agentId} hooks removed.`
+            : `${agent?.name ?? agentId} hooks installed.`,
         );
     } catch (err) {
       setError(String(err));
@@ -66,24 +66,24 @@ export function AgentHooksModal({ onClose }: AgentHooksModalProps) {
 
   return (
     <Modal
-      title="Status de Agentes (Hooks)"
+      title="Agent Status (Hooks)"
       icon={<Bot className="h-4 w-4 text-accent-icon" />}
       error={error}
       onClose={onClose}
     >
       <div className="space-y-4">
         <p className="text-xs leading-relaxed text-fg-muted">
-          Instale os hooks oficiais para detectar com precisão quando um agente
-          está <span className="text-accent-text">trabalhando</span>,{" "}
-          <span className="text-amber-500">aguardando resposta</span> ou{" "}
-          <span className="text-emerald-500">concluído</span>. Fora do Orca
-          Lite, os hooks não fazem nada.
+          Install official hooks to accurately detect when an agent is{" "}
+          <span className="text-accent-text">working</span>,{" "}
+          <span className="text-amber-500">waiting for input</span>, or{" "}
+          <span className="text-emerald-500">done</span>. Outside Orca Lite, the
+          hooks are a no-op.
         </p>
 
         {loading ? (
           <div className="flex items-center justify-center gap-2 py-6 text-xs text-fg-muted">
             <Loader2 className="h-4 w-4 animate-spin" />
-            Verificando integrações...
+            Checking integrations...
           </div>
         ) : (
           <div className="space-y-2">
@@ -103,11 +103,11 @@ export function AgentHooksModal({ onClose }: AgentHooksModalProps) {
                       {agent.installed ? (
                         <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-medium text-emerald-500">
                           <Check className="h-2.5 w-2.5" />
-                          Instalado
+                          Installed
                         </span>
                       ) : agent.detected ? (
                         <span className="rounded-full bg-badge px-1.5 py-0.5 text-[10px] text-fg-muted">
-                          Detectado
+                          Detected
                         </span>
                       ) : null}
                     </div>
@@ -136,7 +136,7 @@ export function AgentHooksModal({ onClose }: AgentHooksModalProps) {
                     ) : (
                       <Plug className="h-3 w-3" />
                     )}
-                    <span>{agent.installed ? "Remover" : "Instalar"}</span>
+                    <span>{agent.installed ? "Remove" : "Install"}</span>
                   </button>
                 </div>
               );
@@ -146,12 +146,12 @@ export function AgentHooksModal({ onClose }: AgentHooksModalProps) {
 
         <div className="rounded-lg border border-line-subtle bg-surface px-3 py-2.5 text-[11px] leading-relaxed text-fg-muted">
           <div className="font-medium text-fg-secondary">
-            Fallback automático ativo
+            Automatic fallback enabled
           </div>
           <p className="mt-0.5">
-            Outros agentes sem hook configurado continuam funcionando
-            automaticamente via sinais nativos do terminal (notificações OSC
-            9/777, progresso OSC 9;4, spinner no título e sino).
+            Other agents without configured hooks still work automatically via
+            native terminal signals (OSC 9/777 notifications, OSC 9;4 progress,
+            title spinner, and bell).
           </p>
         </div>
 
@@ -161,7 +161,7 @@ export function AgentHooksModal({ onClose }: AgentHooksModalProps) {
             onClick={onClose}
             className="rounded-lg px-3 py-1.5 text-xs font-medium text-fg-muted hover:bg-surface-hover hover:text-fg"
           >
-            Fechar
+            Close
           </button>
         </div>
       </div>

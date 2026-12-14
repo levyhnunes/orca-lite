@@ -100,7 +100,7 @@ const TabItem = memo(function TabItem({
       ) : (
         <span
           className="truncate font-medium"
-          title="Clique duplo para renomear"
+          title="Double-click to rename"
         >
           {tab.title}
         </span>
@@ -120,7 +120,7 @@ const TabItem = memo(function TabItem({
           e.stopPropagation();
           closeTab(workspacePath, tab.id);
         }}
-        title="Fechar aba (⌘W)"
+        title="Close tab (⌘W)"
         className={`ml-0.5 rounded p-0.5 text-fg-muted transition hover:bg-surface-hover hover:text-fg ${
           isActive ? "opacity-80" : "opacity-0 group-hover:opacity-100"
         }`}
@@ -195,7 +195,7 @@ export const TabBar = memo(function TabBar({
         <button
           type="button"
           onClick={() => createTab(workspacePath)}
-          title="Nova aba de terminal (⌘T)"
+          title="New terminal tab (⌘T)"
           className="ml-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-fg-muted transition hover:bg-surface-hover hover:text-fg"
         >
           <Plus className="h-4 w-4" />
@@ -222,8 +222,8 @@ export const TabBar = memo(function TabBar({
             aria-pressed={gitPanelOpen}
             title={
               gitPanelOpen
-                ? "Fechar painel de alterações e histórico"
-                : "Ver alterações pendentes e histórico da branch"
+                ? "Close changes and history panel"
+                : "View pending changes and branch history"
             }
             className={`inline-flex max-w-[180px] cursor-pointer items-center gap-1 rounded-md border px-2 py-0.5 font-mono text-[11px] transition ${
               gitPanelOpen

@@ -331,7 +331,7 @@ export function App() {
   if (!initialized) {
     return (
       <div className="flex h-full w-full items-center justify-center bg-app text-xs text-fg-muted">
-        Carregando...
+        Loading...
       </div>
     );
   }
@@ -384,7 +384,7 @@ export function App() {
                   ) : (
                     <div className="flex h-full w-full flex-col items-center justify-center gap-3 text-xs text-fg-muted">
                       <Terminal className="h-7 w-7 text-fg-muted" />
-                      <p>Nenhuma aba de terminal aberta neste workspace.</p>
+                      <p>No terminal tabs open in this workspace.</p>
                       <button
                         type="button"
                         onClick={() =>
@@ -393,7 +393,7 @@ export function App() {
                         className="inline-flex items-center gap-1.5 rounded-lg bg-accent-soft px-3 py-1.5 font-medium text-accent-text transition hover:bg-accent-soft-hover"
                       >
                         <Plus className="h-3.5 w-3.5" />
-                        Abrir terminal (⌘T)
+                        Open terminal (⌘T)
                       </button>
                     </div>
                   )}

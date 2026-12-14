@@ -45,7 +45,7 @@ export async function pickFolder(): Promise<string | null> {
   const selected = await open({
     directory: true,
     multiple: false,
-    title: "Selecionar pasta do projeto",
+    title: "Select project folder",
   });
   return typeof selected === "string" ? selected : null;
 }

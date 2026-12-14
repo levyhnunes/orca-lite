@@ -36,13 +36,13 @@ export function RemoveWorktreeModal({
 
   return (
     <Modal
-      title={`Remover Worktree — ${project.emoji ? `${project.emoji} ` : ""}${project.name}`}
+      title={`Remove Worktree — ${project.emoji ? `${project.emoji} ` : ""}${project.name}`}
       icon={<AlertTriangle className="h-4 w-4 text-amber-500" />}
       error={error}
       onClose={onClose}
     >
       <p className="text-xs leading-relaxed text-fg-muted">
-        Isso fechará os terminais abertos nesta worktree e removerá o diretório:
+        This will close open terminals in this worktree and remove the directory:
       </p>
       <div className="mt-2 truncate rounded-lg border border-line-subtle bg-input px-3 py-2 font-mono text-[11px] text-fg-secondary">
         {worktree.path}
@@ -56,7 +56,7 @@ export function RemoveWorktreeModal({
             onChange={(e) => setForce(e.target.checked)}
             className="rounded border-line bg-input accent-accent"
           />
-          <span>Forçar remoção (--force) caso existam alterações pendentes</span>
+          <span>Force removal (--force) if there are uncommitted changes</span>
         </label>
 
         {worktree.branch && (
@@ -68,7 +68,7 @@ export function RemoveWorktreeModal({
               className="rounded border-line bg-input accent-accent"
             />
             <span>
-              Também apagar branch local{" "}
+              Also delete local branch{" "}
               <code className="rounded bg-badge px-1 py-0.5 font-mono text-[11px] text-accent-text">
                 {worktree.branch}
               </code>
@@ -84,7 +84,7 @@ export function RemoveWorktreeModal({
           disabled={loading}
           className="rounded-lg px-3 py-1.5 text-xs font-medium text-fg-muted hover:bg-surface-hover hover:text-fg"
         >
-          Cancelar
+          Cancel
         </button>
         <button
           type="button"
@@ -93,7 +93,7 @@ export function RemoveWorktreeModal({
           className="inline-flex items-center gap-1.5 rounded-lg bg-red-500 px-3.5 py-1.5 text-xs font-semibold text-white transition hover:bg-red-400 disabled:opacity-60"
         >
           {loading && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
-          Remover
+          Remove
         </button>
       </div>
     </Modal>

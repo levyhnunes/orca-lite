@@ -15,9 +15,9 @@ interface AgentStatusBadgeProps {
 }
 
 const REASON_LABELS: Record<AgentStatusReason, string> = {
-  permission: "Aguardando permissão",
-  question: "Aguardando sua resposta",
-  error: "Execução interrompida por erro",
+  permission: "Waiting for permission",
+  question: "Waiting for your reply",
+  error: "Execution stopped with an error",
 };
 
 const STATUS_CONFIG: Record<
@@ -31,9 +31,9 @@ const STATUS_CONFIG: Record<
   }
 > = {
   waiting: {
-    defaultTooltip: "Aguardando sua resposta",
-    tabLabel: "Responder",
-    sidebarLabel: "Responder",
+    defaultTooltip: "Waiting for your reply",
+    tabLabel: "Reply",
+    sidebarLabel: "Reply",
     toneClass: "bg-amber-500/15 text-amber-500 ring-amber-500/40",
     icon: (
       <span
@@ -46,9 +46,9 @@ const STATUS_CONFIG: Record<
     ),
   },
   working: {
-    defaultTooltip: "Agente trabalhando",
-    tabLabel: "Trabalhando",
-    sidebarLabel: "Ativo",
+    defaultTooltip: "Agent working",
+    tabLabel: "Working",
+    sidebarLabel: "Active",
     toneClass: "bg-accent-soft text-accent-text ring-accent-ring",
     icon: (
       <Loader2
@@ -58,9 +58,9 @@ const STATUS_CONFIG: Record<
     ),
   },
   done: {
-    defaultTooltip: "Trabalho concluído",
-    tabLabel: "Pronto",
-    sidebarLabel: "Pronto",
+    defaultTooltip: "Work completed",
+    tabLabel: "Done",
+    sidebarLabel: "Done",
     toneClass: "bg-emerald-500/15 text-emerald-500 ring-emerald-500/35",
     icon: <Check aria-hidden="true" className="h-2.5 w-2.5 shrink-0" />,
   },
@@ -77,7 +77,7 @@ function buildAgentTooltip(
   const detail =
     message ||
     (reason ? REASON_LABELS[reason] : STATUS_CONFIG[status].defaultTooltip);
-  const suffix = count && count > 1 ? ` (${count} abas)` : "";
+  const suffix = count && count > 1 ? ` (${count} tabs)` : "";
   return `${prefix}${detail}${suffix}`;
 }
 

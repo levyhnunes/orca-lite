@@ -93,7 +93,7 @@ fn git_command(cwd: &str, args: &[&str]) -> Command {
 fn run_git(cwd: &str, args: &[&str]) -> Result<String, String> {
     let output = git_command(cwd, args)
         .output()
-        .map_err(|e| format!("Erro ao executar git: {e}"))?;
+        .map_err(|e| format!("Failed to run git: {e}"))?;
 
     if output.status.success() {
         Ok(String::from_utf8_lossy(&output.stdout).to_string())
@@ -243,7 +243,7 @@ pub async fn git_create_worktree(
     spawn_git_task("create worktree", move || {
         let branch = branch_name.trim();
         if branch.is_empty() {
-            return Err("Nome da branch não pode estar vazio.".to_string());
+            return Err("Branch name cannot be empty.".to_string());
         }
 
         let repo_root = run_git(&repo_path, &["rev-parse", "--show-toplevel"])?
@@ -252,17 +252,17 @@ pub async fn git_create_worktree(
 
         let folder_name = sanitize_branch_folder(branch);
         if folder_name.is_empty() {
-            return Err("Nome de branch inválido para criar pasta.".to_string());
+            return Err("Invalid branch name for folder creation.".to_string());
         }
 
         let target_path = worktrees_base_dir(&repo_root).join(folder_name);
         if target_path.exists() {
-            return Err(format!("O diretório '{}' já existe.", target_path.display()));
+            return Err(format!("Directory '{}' already exists.", target_path.display()));
         }
 
         if let Some(parent) = target_path.parent() {
             std::fs::create_dir_all(parent)
-                .map_err(|e| format!("Não foi possível criar pasta de worktrees: {e}"))?;
+                .map_err(|e| format!("Could not create worktrees directory: {e}"))?;
         }
 
         let target_str = target_path.to_string_lossy().to_string();
@@ -290,7 +290,7 @@ pub async fn git_create_worktree(
             .iter()
             .find(|w| w.path == canonical_target || w.path == target_str)
             .cloned()
-            .ok_or_else(|| "Worktree criada, mas não encontrada na listagem do git.".to_string())?;
+            .ok_or_else(|| "Worktree created, but not found in git worktree list.".to_string())?;
 
         Ok(CreateWorktreeResult {
             worktree,
@@ -335,7 +335,7 @@ fn validate_commit_hash(hash: &str) -> Result<&str, String> {
         || trimmed.len() > 64
         || !trimmed.bytes().all(|b| b.is_ascii_hexdigit())
     {
-        return Err("Hash de commit inválido.".to_string());
+        return Err("Invalid commit hash.".to_string());
     }
     Ok(trimmed)
 }
@@ -512,7 +512,7 @@ fn parse_diff_reader<R: BufRead>(mut reader: R) -> Result<(GitDiffResult, bool),
         buf.clear();
         let n = reader
             .read_until(b'\n', &mut buf)
-            .map_err(|e| format!("Erro ao ler diff do git: {e}"))?;
+            .map_err(|e| format!("Failed to read git diff: {e}"))?;
         if n == 0 {
             break;
         }
@@ -586,12 +586,12 @@ fn run_git_diff_bounded(cwd: &str, args: &[&str]) -> Result<GitDiffResult, Strin
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|e| format!("Erro ao executar git: {e}"))?;
+        .map_err(|e| format!("Failed to run git: {e}"))?;
 
     let stdout = child
         .stdout
         .take()
-        .ok_or_else(|| "Falha ao capturar stdout do git.".to_string())?;
+        .ok_or_else(|| "Failed to capture git stdout.".to_string())?;
     let mut stderr = child.stderr.take();
 
     let (result, stopped_early) = parse_diff_reader(BufReader::new(stdout))?;
@@ -604,7 +604,7 @@ fn run_git_diff_bounded(cwd: &str, args: &[&str]) -> Result<GitDiffResult, Strin
 
     let status = child
         .wait()
-        .map_err(|e| format!("Erro ao aguardar git: {e}"))?;
+        .map_err(|e| format!("Failed to wait for git: {e}"))?;
     if status.success() {
         Ok(result)
     } else {
@@ -616,7 +616,7 @@ fn run_git_diff_bounded(cwd: &str, args: &[&str]) -> Result<GitDiffResult, Strin
         Err(if !msg.is_empty() {
             msg
         } else {
-            format!("git diff falhou com status {status}")
+            format!("git diff failed with status {status}")
         })
     }
 }
@@ -628,26 +628,26 @@ fn synthesize_untracked_diff(repo_path: &str, file_path: &str) -> Result<GitDiff
             .components()
             .any(|c| matches!(c, Component::ParentDir | Component::RootDir | Component::Prefix(_)))
     {
-        return Err("Caminho de arquivo inválido.".to_string());
+        return Err("Invalid file path.".to_string());
     }
 
     let full_path = Path::new(repo_path).join(rel);
     let metadata = std::fs::metadata(&full_path)
-        .map_err(|e| format!("Não foi possível ler o arquivo '{file_path}': {e}"))?;
+        .map_err(|e| format!("Could not read file '{file_path}': {e}"))?;
 
     if metadata.is_dir() {
         return Ok(GitDiffResult::default());
     }
 
     let mut file = std::fs::File::open(&full_path)
-        .map_err(|e| format!("Não foi possível abrir o arquivo '{file_path}': {e}"))?;
+        .map_err(|e| format!("Could not open file '{file_path}': {e}"))?;
 
     let read_cap = MAX_DIFF_BYTES + 1;
     let mut buf = Vec::with_capacity((metadata.len() as usize).min(read_cap));
     file.by_ref()
         .take(read_cap as u64)
         .read_to_end(&mut buf)
-        .map_err(|e| format!("Erro ao ler arquivo '{file_path}': {e}"))?;
+        .map_err(|e| format!("Failed to read file '{file_path}': {e}"))?;
 
     let sniff_len = buf.len().min(BINARY_SNIFF_BYTES);
     if buf[..sniff_len].contains(&0) {

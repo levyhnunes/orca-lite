@@ -240,7 +240,7 @@ impl AgentHookServer {
     fn require_home_dir(&self) -> Result<PathBuf, String> {
         self.home_dir
             .clone()
-            .ok_or_else(|| "Diretório home do usuário não encontrado".to_string())
+            .ok_or_else(|| "User home directory not found".to_string())
     }
 }
 
@@ -291,9 +291,9 @@ fn write_file_atomic(path: &Path, content: &str, executable: bool) -> Result<(),
 
     let parent = path
         .parent()
-        .ok_or_else(|| "Caminho de arquivo inválido".to_string())?;
+        .ok_or_else(|| "Invalid file path".to_string())?;
     fs::create_dir_all(parent)
-        .map_err(|e| format!("Falha ao criar diretório '{}': {e}", parent.display()))?;
+        .map_err(|e| format!("Failed to create directory '{}': {e}", parent.display()))?;
 
     let seq = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
     let file_name = path
@@ -303,14 +303,14 @@ fn write_file_atomic(path: &Path, content: &str, executable: bool) -> Result<(),
     let tmp_path = parent.join(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
 
     fs::write(&tmp_path, content)
-        .map_err(|e| format!("Falha ao escrever arquivo temporário: {e}"))?;
+        .map_err(|e| format!("Failed to write temporary file: {e}"))?;
 
     #[cfg(unix)]
     if executable {
         use std::os::unix::fs::PermissionsExt;
         if let Err(e) = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o755)) {
             let _ = fs::remove_file(&tmp_path);
-            return Err(format!("Falha ao definir permissões do script: {e}"));
+            return Err(format!("Failed to set script permissions: {e}"));
         }
     }
     #[cfg(not(unix))]
@@ -321,14 +321,14 @@ fn write_file_atomic(path: &Path, content: &str, executable: bool) -> Result<(),
         if let Some(permissions) = existing_permissions {
             if let Err(e) = fs::set_permissions(&tmp_path, permissions) {
                 let _ = fs::remove_file(&tmp_path);
-                return Err(format!("Falha ao preservar permissões do arquivo: {e}"));
+                return Err(format!("Failed to preserve file permissions: {e}"));
             }
         }
     }
 
     if let Err(e) = fs::rename(&tmp_path, path) {
         let _ = fs::remove_file(&tmp_path);
-        return Err(format!("Falha ao salvar '{}': {e}", path.display()));
+        return Err(format!("Failed to save '{}': {e}", path.display()));
     }
 
     Ok(())
@@ -849,16 +849,13 @@ pub fn parse_hook_event(
         | "PostToolUse"
         | "PostToolUseFailure"
         | "ElicitationResult"
-        | "BeforeAgent"
-        | "BeforeTool"
-        | "AfterTool"
         | "SubagentStart" => (AgentStatus::Working, None),
         "PermissionRequest" => (AgentStatus::Waiting, Some(AgentStatusReason::Permission)),
         "Elicitation" => (AgentStatus::Waiting, Some(AgentStatusReason::Question)),
         "StopFailure" => (AgentStatus::Done, Some(AgentStatusReason::Error)),
         "Notification" => match notification_type {
             "auth_success" | "idle_prompt" => return None,
-            "permission_prompt" | "ToolPermission" => {
+            "permission_prompt" => {
                 (AgentStatus::Waiting, Some(AgentStatusReason::Permission))
             }
             "elicitation_dialog" => (AgentStatus::Waiting, Some(AgentStatusReason::Question)),
@@ -869,7 +866,7 @@ pub fn parse_hook_event(
             Some("ERROR") => (AgentStatus::Done, Some(AgentStatusReason::Error)),
             _ => (AgentStatus::Done, None),
         },
-        "AfterAgent" | "agent-turn-complete" => (AgentStatus::Done, None),
+        "agent-turn-complete" => (AgentStatus::Done, None),
         "SessionEnd" => (AgentStatus::Idle, None),
         _ => return None,
     };
@@ -886,7 +883,7 @@ pub fn parse_hook_event(
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum HookConfigFormat {
-    /// Claude Code / Codex CLI / Gemini CLI:
+    /// Claude Code / Codex CLI:
     /// `{ "hooks": { "<Event>": [ { "matcher"?: "*", "hooks": [ { "type": "command", "command": "..." } ] } ] } }`
     WrappedHooks,
     /// Antigravity (`~/.gemini/config/hooks.json`):
@@ -964,24 +961,6 @@ const AGENT_SPECS: &[AgentIntegrationSpec] = &[
             HookEventSpec { name: "PermissionRequest", matcher: Some("*"), stdout: HookStdoutMode::None },
             HookEventSpec { name: "Stop", matcher: None, stdout: HookStdoutMode::None },
             HookEventSpec { name: "SessionEnd", matcher: None, stdout: HookStdoutMode::None },
-        ],
-        format: HookConfigFormat::WrappedHooks,
-    },
-    AgentIntegrationSpec {
-        id: "gemini",
-        aliases: &["gemini-cli"],
-        name: "Gemini CLI",
-        detect_dirs_rel: &[".gemini"],
-        file_rel: ".gemini/settings.json",
-        profile_dir_prefix: None,
-        profile_markers: &[],
-        events: &[
-            HookEventSpec { name: "BeforeAgent", matcher: None, stdout: HookStdoutMode::EmptyObject },
-            HookEventSpec { name: "BeforeTool", matcher: Some("*"), stdout: HookStdoutMode::EmptyObject },
-            HookEventSpec { name: "AfterTool", matcher: Some("*"), stdout: HookStdoutMode::EmptyObject },
-            HookEventSpec { name: "Notification", matcher: None, stdout: HookStdoutMode::EmptyObject },
-            HookEventSpec { name: "AfterAgent", matcher: None, stdout: HookStdoutMode::EmptyObject },
-            HookEventSpec { name: "SessionEnd", matcher: None, stdout: HookStdoutMode::EmptyObject },
         ],
         format: HookConfigFormat::WrappedHooks,
     },
@@ -1087,7 +1066,7 @@ fn find_target(home: &Path, target_id: &str) -> Result<IntegrationTarget, String
     integration_targets(home)
         .into_iter()
         .find(|t| t.id == target_id)
-        .ok_or_else(|| format!("Integração desconhecida: {target_id}"))
+        .ok_or_else(|| format!("Unknown integration: {target_id}"))
 }
 
 fn shell_quote(path: &Path) -> String {
@@ -1243,7 +1222,7 @@ fn strip_orca_hooks(root: &mut Map<String, Value>, format: HookConfigFormat) {
 fn parse_config_root(existing_json: Option<&str>) -> Result<Value, String> {
     match existing_json {
         Some(raw) if !raw.trim().is_empty() => serde_json::from_str::<Value>(raw)
-            .map_err(|e| format!("Arquivo de configuração JSON inválido: {e}")),
+            .map_err(|e| format!("Invalid JSON configuration file: {e}")),
         _ => Ok(Value::Object(Map::new())),
     }
 }
@@ -1251,7 +1230,7 @@ fn parse_config_root(existing_json: Option<&str>) -> Result<Value, String> {
 fn serialize_config_root(root_val: &Value) -> Result<String, String> {
     serde_json::to_string_pretty(root_val)
         .map(|s| format!("{s}\n"))
-        .map_err(|e| format!("Falha ao serializar JSON: {e}"))
+        .map_err(|e| format!("Failed to serialize JSON: {e}"))
 }
 
 fn merge_install_hooks_value(
@@ -1261,7 +1240,7 @@ fn merge_install_hooks_value(
 ) -> Result<String, String> {
     let root_obj = root_val
         .as_object_mut()
-        .ok_or_else(|| "O arquivo de configuração deve ser um objeto JSON".to_string())?;
+        .ok_or_else(|| "Configuration file must be a JSON object".to_string())?;
 
     strip_orca_hooks(root_obj, spec.format);
 
@@ -1271,7 +1250,7 @@ fn merge_install_hooks_value(
                 .entry("hooks".to_string())
                 .or_insert_with(|| Value::Object(Map::new()))
                 .as_object_mut()
-                .ok_or_else(|| "O campo 'hooks' na configuração não é um objeto JSON".to_string())?;
+                .ok_or_else(|| "The 'hooks' field in config is not a JSON object".to_string())?;
 
             for event in spec.events {
                 let command = build_hook_command(script_path, spec, event);
@@ -1293,7 +1272,7 @@ fn merge_install_hooks_value(
                     .as_array_mut()
                     .ok_or_else(|| {
                         format!(
-                            "O campo 'hooks.{}' na configuração não é um array JSON",
+                            "The 'hooks.{}' field in config is not a JSON array",
                             event.name
                         )
                     })?;
@@ -1306,7 +1285,7 @@ fn merge_install_hooks_value(
                 .or_insert_with(|| Value::Object(Map::new()))
                 .as_object_mut()
                 .ok_or_else(|| {
-                    format!("O campo '{group_key}' na configuração não é um objeto JSON")
+                    format!("The '{group_key}' field in config is not a JSON object")
                 })?;
 
             for event in spec.events {
@@ -1331,7 +1310,7 @@ fn merge_install_hooks_value(
                     .as_array_mut()
                     .ok_or_else(|| {
                         format!(
-                            "O campo '{group_key}.{}' na configuração não é um array JSON",
+                            "The '{group_key}.{}' field in config is not a JSON array",
                             event.name
                         )
                     })?;
@@ -1360,7 +1339,7 @@ fn merge_uninstall_hooks(
     let mut root_val = parse_config_root(Some(existing_json))?;
     let root_obj = root_val
         .as_object_mut()
-        .ok_or_else(|| "O arquivo de configuração deve ser um objeto JSON".to_string())?;
+        .ok_or_else(|| "Configuration file must be a JSON object".to_string())?;
 
     strip_orca_hooks(root_obj, format);
     serialize_config_root(&root_val)
@@ -1406,7 +1385,7 @@ pub async fn install_agent_hook(
     {
         let _ = (agent_id, server);
         return Err(
-            "Instalação automática de hooks ainda não é suportada neste sistema operacional."
+            "Automatic hook installation is not yet supported on this operating system."
                 .to_string(),
         );
     }
@@ -1415,7 +1394,7 @@ pub async fn install_agent_hook(
     {
         if !server.is_enabled() {
             return Err(
-                "O servidor de status de agentes não iniciou; reinicie o Orca Lite.".to_string(),
+                "The agent status server failed to start; please restart Orca Lite.".to_string(),
             );
         }
         let home = server.require_home_dir()?;
@@ -1432,7 +1411,7 @@ pub async fn install_agent_hook(
             let existing = match fs::read_to_string(&config_path) {
                 Ok(raw) => Some(raw),
                 Err(e) if e.kind() == ErrorKind::NotFound => None,
-                Err(e) => return Err(format!("Falha ao ler configuração: {e}")),
+                Err(e) => return Err(format!("Failed to read config: {e}")),
             };
 
             let updated = merge_install_hooks(existing.as_deref(), &script_path, spec)?;
@@ -1464,7 +1443,7 @@ pub async fn uninstall_agent_hook(
                 write_config_if_changed(&config_path, Some(&raw), &updated)?;
             }
             Err(e) if e.kind() == ErrorKind::NotFound => {}
-            Err(e) => return Err(format!("Falha ao ler configuração: {e}")),
+            Err(e) => return Err(format!("Failed to read config: {e}")),
         }
 
         Ok(inspect_integrations(&home))
@@ -1580,7 +1559,7 @@ mod tests {
     }
 
     #[test]
-    fn parses_codex_and_gemini_and_generic_events() {
+    fn parses_codex_and_generic_events() {
         let codex_legacy = parse_hook_event(
             "term_2",
             None,
@@ -1605,41 +1584,18 @@ mod tests {
         .expect("event_hint should not be shadowed by payload.type");
         assert_eq!(shadowed.status, AgentStatus::Done);
 
-        let gemini_start = parse_hook_event(
-            "term_3",
-            None,
-            Some("gemini"),
-            Some("BeforeAgent"),
-            None,
-            b"{}",
-        )
-        .expect("should parse gemini before agent");
-        assert_eq!(gemini_start.status, AgentStatus::Working);
-        assert_eq!(gemini_start.agent_name.as_deref(), Some("Gemini CLI"));
-
-        let gemini_done = parse_hook_event(
-            "term_3",
-            None,
-            Some("gemini"),
-            Some("AfterAgent"),
-            None,
-            b"{}",
-        )
-        .expect("should parse gemini after agent");
-        assert_eq!(gemini_done.status, AgentStatus::Done);
-
         let direct = parse_hook_event(
             "term_4",
             None,
             Some("opencode"),
             None,
             Some("waiting"),
-            r#"{"message":"Preciso de confirmação"}"#.as_bytes(),
+            r#"{"message":"Needs confirmation"}"#.as_bytes(),
         )
         .expect("should parse direct state override");
         assert_eq!(direct.status, AgentStatus::Waiting);
         assert_eq!(direct.agent_name.as_deref(), Some("opencode"));
-        assert_eq!(direct.message.as_deref(), Some("Preciso de confirmação"));
+        assert_eq!(direct.message.as_deref(), Some("Needs confirmation"));
     }
 
     #[test]
@@ -1861,16 +1817,7 @@ mod tests {
     }
 
     #[test]
-    fn gemini_hook_includes_json_stdout_flag_and_http_parser_extracts_headers() {
-        let spec = find_spec("gemini").unwrap();
-        let script = Path::new("/tmp/orca-hook.sh");
-        let installed = merge_install_hooks(None, script, spec).unwrap();
-        let val: Value = serde_json::from_str(&installed).unwrap();
-        let cmd = val["hooks"]["AfterAgent"][0]["hooks"][0]["command"]
-            .as_str()
-            .unwrap();
-        assert!(cmd.contains("--agent gemini --event AfterAgent --json"));
-
+    fn http_parser_extracts_headers() {
         let raw = b"POST /hook HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Orca-Token: secret123\r\nX-Orca-Tab-Id: term_9\r\nContent-Length: 2\r\n\r\n{}";
         let end = find_header_end(raw).expect("should find header delimiter");
         let (method, path, headers) =
@@ -1917,7 +1864,6 @@ mod tests {
                 "claude:fresh",
                 "claude:work",
                 "codex",
-                "gemini",
                 "antigravity"
             ]
         );

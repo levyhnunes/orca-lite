@@ -6,7 +6,7 @@ import { useAppStore } from "../store/useAppStore";
 export const PROJECT_FILTER_BUTTON_ID = "project-filter-button";
 
 /**
- * Filter icon -> "Projetos" -> checklist of registered projects. Checked projects
+ * Filter icon -> "Projects" -> checklist of registered projects. Checked projects
  * limit what the sidebar lists; with none checked (the default) every project shows.
  */
 export const ProjectFilterMenu = memo(function ProjectFilterMenu() {
@@ -84,7 +84,7 @@ export const ProjectFilterMenu = memo(function ProjectFilterMenu() {
           setProjectsOpen(viaKeyboard);
           setFocusFirstItem(viaKeyboard);
         }}
-        title="Filtrar projetos (⌘P)"
+        title="Filter projects (⌘P)"
         aria-haspopup="menu"
         aria-expanded={open}
         className={`flex h-5 items-center gap-1 rounded px-1 transition hover:bg-surface-hover ${
@@ -118,7 +118,7 @@ export const ProjectFilterMenu = memo(function ProjectFilterMenu() {
                 projectsOpen ? "bg-surface-hover" : ""
               }`}
             >
-              <span className="flex-1">Projetos</span>
+              <span className="flex-1">Projects</span>
               {selectedCount > 0 && (
                 <span className="font-mono text-[10px] text-accent-text">
                   {selectedCount}
@@ -134,7 +134,7 @@ export const ProjectFilterMenu = memo(function ProjectFilterMenu() {
               >
                 {projects.length === 0 ? (
                   <div className="px-2.5 py-2 text-fg-muted">
-                    Nenhum projeto cadastrado.
+                    No projects added yet.
                   </div>
                 ) : (
                   <div className="max-h-80 overflow-y-auto">
@@ -183,11 +183,11 @@ export const ProjectFilterMenu = memo(function ProjectFilterMenu() {
                       onClick={clearProjectFilter}
                       className="text-[11px] text-accent-text hover:underline"
                     >
-                      Mostrar todos
+                      Show all
                     </button>
                   ) : (
                     <span className="text-[10px] text-fg-muted">
-                      Nenhum marcado: todos aparecem.
+                      None checked: all projects are shown.
                     </span>
                   )}
                 </div>

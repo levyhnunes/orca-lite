@@ -661,8 +661,8 @@ class TerminalSessionManager {
         this.resetAgentState(session);
         this.flushOutput(session);
         session.term.write(
-          `\r\n\x1b[90m[Processo encerrado${
-            event.exitCode !== null ? ` com código ${event.exitCode}` : ""
+          `\r\n\x1b[90m[Process exited${
+            event.exitCode !== null ? ` with code ${event.exitCode}` : ""
           }]\x1b[0m\r\n`,
         );
         this.onExitCallback?.(
@@ -676,7 +676,7 @@ class TerminalSessionManager {
       session.ptyId = null;
       this.resetAgentState(session);
       session.term.write(
-        `\r\n\x1b[31mErro ao iniciar PTY: ${String(err)}\x1b[0m\r\n`,
+        `\r\n\x1b[31mFailed to start PTY: ${String(err)}\x1b[0m\r\n`,
       );
       this.onExitCallback?.(session.workspacePath, session.tabId, 1);
     });

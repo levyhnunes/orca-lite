@@ -33,43 +33,43 @@ const STATUS_STYLE: Record<
     border: "border-amber-500/60 bg-amber-500/10",
     text: "text-amber-500",
     symbol: "•",
-    label: "Modificado",
+    label: "Modified",
   },
   added: {
     border: "border-emerald-500/60 bg-emerald-500/10",
     text: "text-emerald-500",
     symbol: "+",
-    label: "Adicionado",
+    label: "Added",
   },
   untracked: {
     border: "border-emerald-500/60 bg-emerald-500/10",
     text: "text-emerald-500",
     symbol: "+",
-    label: "Novo arquivo (untracked)",
+    label: "New file (untracked)",
   },
   deleted: {
     border: "border-red-500/60 bg-red-500/10",
     text: "text-red-500",
     symbol: "−",
-    label: "Removido",
+    label: "Deleted",
   },
   renamed: {
     border: "border-sky-500/60 bg-sky-500/10",
     text: "text-sky-500",
     symbol: "→",
-    label: "Renomeado",
+    label: "Renamed",
   },
   copied: {
     border: "border-sky-500/60 bg-sky-500/10",
     text: "text-sky-500",
     symbol: "C",
-    label: "Copiado",
+    label: "Copied",
   },
   conflicted: {
     border: "border-orange-500/70 bg-orange-500/15",
     text: "text-orange-500",
     symbol: "!",
-    label: "Conflito",
+    label: "Conflicted",
   },
 };
 
@@ -102,7 +102,7 @@ export const FileStatusBadge = memo(function FileStatusBadge({
   const meta = STATUS_STYLE[status] ?? STATUS_STYLE.modified;
   const stageHint =
     staged && unstaged
-      ? " (staged e modificado)"
+      ? " (staged and modified)"
       : staged
         ? " (staged)"
         : "";
@@ -131,7 +131,7 @@ export const GitFileList = memo(function GitFileList({
   if (files.length === 0) {
     return (
       <div className="flex flex-1 items-center justify-center p-4 text-center text-xs text-fg-muted">
-        Nenhum arquivo alterado.
+        No changed files.
       </div>
     );
   }
@@ -165,7 +165,7 @@ export const GitFileList = memo(function GitFileList({
             {file.staged && (
               <span
                 title={
-                  file.unstaged ? "Parcialmente staged" : "Staged para commit"
+                  file.unstaged ? "Partially staged" : "Staged for commit"
                 }
                 className="shrink-0 rounded bg-emerald-500/15 px-1 py-px font-mono text-[9px] font-semibold uppercase text-emerald-500"
               >
@@ -255,7 +255,7 @@ export const GitDiffView = memo(function GitDiffView({
     return (
       <div className="flex h-full flex-col items-center justify-center gap-2 p-6 text-center text-xs text-fg-muted">
         <FileCode2 className="h-6 w-6 opacity-50" />
-        <span>Selecione um arquivo para visualizar o diff.</span>
+        <span>Select a file to view its diff.</span>
       </div>
     );
   }
@@ -306,14 +306,14 @@ export const GitDiffView = memo(function GitDiffView({
       {diffResult?.truncated && (
         <div className="flex shrink-0 items-center gap-1.5 border-b border-line-subtle bg-amber-500/10 px-3 py-1.5 text-[11px] text-amber-500">
           <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
-          <span>Diff grande — exibindo apenas os primeiros trechos.</span>
+          <span>Large diff — showing only the first hunks.</span>
         </div>
       )}
 
       {loading ? (
         <div className="flex flex-1 items-center justify-center gap-2 text-xs text-fg-muted">
           <Loader2 className="h-4 w-4 animate-spin" />
-          <span>Carregando diff...</span>
+          <span>Loading diff...</span>
         </div>
       ) : error ? (
         <div className="flex flex-1 flex-col items-center justify-center gap-2 p-6 text-center text-xs text-danger-text">
@@ -323,11 +323,11 @@ export const GitDiffView = memo(function GitDiffView({
       ) : diffResult?.isBinary ? (
         <div className="flex flex-1 flex-col items-center justify-center gap-2 p-6 text-center text-xs text-fg-muted">
           <FileCode2 className="h-6 w-6 opacity-50" />
-          <span>Arquivo binário — visualização de diff indisponível.</span>
+          <span>Binary file — diff preview unavailable.</span>
         </div>
       ) : parsedLines.length === 0 ? (
         <div className="flex flex-1 items-center justify-center p-6 text-center text-xs text-fg-muted">
-          Sem alterações de conteúdo para exibir.
+          No content changes to display.
         </div>
       ) : (
         <div

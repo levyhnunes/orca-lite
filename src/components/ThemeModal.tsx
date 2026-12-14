@@ -19,7 +19,7 @@ export function ThemeModal({ onClose }: ThemeModalProps) {
 
   return (
     <Modal
-      title="Aparência e Tema"
+      title="Appearance & Theme"
       icon={<Palette className="h-4 w-4 text-accent-icon" />}
       onClose={onClose}
     >
@@ -109,11 +109,11 @@ export function ThemeModal({ onClose }: ThemeModalProps) {
           />
           <div className="min-w-0">
             <div className="text-xs font-medium text-fg">
-              Usar padrão nativo do terminal
+              Use native terminal default
             </div>
             <div className="mt-0.5 text-[11px] leading-snug text-fg-muted">
-              Mantém o terminal nas cores padrão dele, sem seguir o tema do Orca
-              Lite.
+              Keeps the terminal in its default palette instead of following the
+              Orca Lite theme.
             </div>
           </div>
         </label>
@@ -124,7 +124,7 @@ export function ThemeModal({ onClose }: ThemeModalProps) {
             onClick={onClose}
             className="rounded-lg px-3 py-1.5 text-xs font-medium text-fg-muted hover:bg-surface-hover hover:text-fg"
           >
-            Fechar
+            Close
           </button>
         </div>
       </div>

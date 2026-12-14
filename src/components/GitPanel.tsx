@@ -71,7 +71,7 @@ const commitDetailCache = new LruCache<string, GitCommitDetail>(40);
 const commitDiffCache = new LruCache<string, GitDiffResult>(40);
 
 function pluralizeFiles(count: number): string {
-  return count === 1 ? "1 arquivo alterado" : `${count} arquivos alterados`;
+  return count === 1 ? "1 changed file" : `${count} changed files`;
 }
 
 interface CommitRowProps {
@@ -464,7 +464,7 @@ const GitPanelContent = memo(function GitPanelContent({
                 : "text-fg-muted hover:bg-surface-hover hover:text-fg"
             }`}
           >
-            <span>Alterações</span>
+            <span>Changes</span>
             <span
               className={`rounded-full px-1.5 py-px font-mono text-[10px] ${
                 activeTab === "changes"
@@ -486,7 +486,7 @@ const GitPanelContent = memo(function GitPanelContent({
             }`}
           >
             <History className="h-3.5 w-3.5" />
-            <span>Histórico</span>
+            <span>History</span>
           </button>
         </div>
 
@@ -503,7 +503,7 @@ const GitPanelContent = memo(function GitPanelContent({
           <button
             type="button"
             onClick={handleRefresh}
-            title="Atualizar alterações e histórico"
+            title="Refresh changes and history"
             className="flex h-6 w-6 items-center justify-center rounded-md text-fg-muted transition hover:bg-surface-hover hover:text-fg"
           >
             <RefreshCw
@@ -515,8 +515,8 @@ const GitPanelContent = memo(function GitPanelContent({
             onClick={onToggleExpand}
             title={
               expanded
-                ? "Restaurar divisão com terminal"
-                : "Expandir em tela cheia"
+                ? "Restore split view with terminal"
+                : "Expand to full view"
             }
             className="flex h-6 w-6 items-center justify-center rounded-md text-fg-muted transition hover:bg-surface-hover hover:text-fg"
           >
@@ -529,7 +529,7 @@ const GitPanelContent = memo(function GitPanelContent({
           <button
             type="button"
             onClick={onClose}
-            title="Fechar painel Git"
+            title="Close Git panel"
             className="flex h-6 w-6 items-center justify-center rounded-md text-fg-muted transition hover:bg-surface-hover hover:text-fg"
           >
             <X className="h-3.5 w-3.5" />
@@ -548,7 +548,7 @@ const GitPanelContent = memo(function GitPanelContent({
             <div className="flex h-9 shrink-0 items-center justify-between border-b border-line-subtle px-3 text-[11px] font-medium text-fg-muted">
               <span>
                 {pendingLoading
-                  ? "Carregando..."
+                  ? "Loading..."
                   : pluralizeFiles(pendingFiles.length)}
               </span>
             </div>
@@ -559,10 +559,10 @@ const GitPanelContent = memo(function GitPanelContent({
               <div className="flex flex-1 flex-col items-center justify-center gap-2 p-4 text-center text-xs text-fg-muted">
                 <CheckCircle2 className="h-6 w-6 text-emerald-500/70" />
                 <span className="font-medium text-fg-secondary">
-                  Working tree limpa
+                  Clean working tree
                 </span>
                 <span className="text-[11px]">
-                  Nenhuma alteração pendente nesta branch.
+                  No pending changes on this branch.
                 </span>
               </div>
             ) : (
@@ -595,7 +595,7 @@ const GitPanelContent = memo(function GitPanelContent({
               {commitsLoading ? (
                 <div className="flex flex-1 items-center justify-center gap-2 text-xs text-fg-muted">
                   <Loader2 className="h-4 w-4 animate-spin" />
-                  <span>Carregando...</span>
+                  <span>Loading...</span>
                 </div>
               ) : commitsError ? (
                 <div className="p-3 text-xs text-danger-text">
@@ -603,7 +603,7 @@ const GitPanelContent = memo(function GitPanelContent({
                 </div>
               ) : commits.length === 0 ? (
                 <div className="flex flex-1 items-center justify-center p-4 text-center text-xs text-fg-muted">
-                  Nenhum commit encontrado nesta branch.
+                  No commits found on this branch.
                 </div>
               ) : (
                 <div className="min-h-0 flex-1 overflow-y-auto">
@@ -627,7 +627,7 @@ const GitPanelContent = memo(function GitPanelContent({
                         {commitsLoadingMore && (
                           <Loader2 className="h-3 w-3 animate-spin" />
                         )}
-                        <span>Carregar mais commits</span>
+                        <span>Load more commits</span>
                       </button>
                     </div>
                   )}
@@ -654,7 +654,7 @@ const GitPanelContent = memo(function GitPanelContent({
                       <button
                         type="button"
                         onClick={() => handleCopyHash(selectedCommit.hash)}
-                        title={`Copiar hash completo (${selectedCommit.hash})`}
+                        title={`Copy full hash (${selectedCommit.hash})`}
                         className="inline-flex shrink-0 items-center gap-1 rounded bg-badge px-1.5 py-0.5 font-mono text-[10.5px] text-fg-secondary transition hover:bg-surface-hover hover:text-fg"
                       >
                         <GitCommitHorizontal className="h-3 w-3 text-fg-muted" />
@@ -675,7 +675,7 @@ const GitPanelContent = memo(function GitPanelContent({
 
                     <div className="mt-1.5 text-[10.5px] text-fg-muted">
                       {commitDetailLoading
-                        ? "Carregando arquivos..."
+                        ? "Loading files..."
                         : pluralizeFiles(commitDetail?.files.length ?? 0)}
                     </div>
                   </div>
@@ -698,7 +698,7 @@ const GitPanelContent = memo(function GitPanelContent({
                 </>
               ) : (
                 <div className="flex flex-1 items-center justify-center p-4 text-center text-xs text-fg-muted">
-                  Selecione um commit.
+                  Select a commit.
                 </div>
               )}
             </div>
@@ -787,7 +787,7 @@ export const GitPanel = memo(function GitPanel({
       {!expanded && (
         <div
           {...resizeHandlers}
-          title="Arraste para redimensionar"
+          title="Drag to resize"
           className="absolute top-0 bottom-0 -left-1 z-20 w-2 cursor-col-resize transition-colors hover:bg-accent/40 active:bg-accent/60"
         />
       )}

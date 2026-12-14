@@ -1,105 +1,126 @@
 # Orca Lite
 
-Gerenciador leve de projetos, terminais por abas e Git Worktrees construído com **Rust + Tauri v2 + React + xterm.js**.
+Lightweight desktop workspace, tabbed terminal, and Git Worktree manager built with **Rust + Tauri v2 + React + xterm.js**.
 
-## Stack e Arquitetura
+Designed for minimal RAM, CPU, GPU VRAM, DOM, and IPC overhead while running multiple shells and CLI coding agents in parallel.
+
+---
+
+## Features
+
+- **Project & Workspace Management:** Add, filter, and remove project folders from a resizable, collapsible sidebar. Customize projects with per-project emojis (including the native macOS Character Palette picker).
+- **Persistent Background Terminal Tabs:** Switch between tabs, projects, and worktrees without killing running shells, dev servers, builds, or CLI agents. Double-click any tab title to rename it, or restart exited sessions in place.
+- **Integrated Git Worktrees:** Automatically detects Git repositories, lists existing worktrees, creates new worktrees from any branch (defaulting to `../<repo>.worktrees/<branch>`), and removes worktrees with optional `--force` and local branch deletion.
+- **Git Changes & History Panel:** Docked or expanded side panel to inspect working tree pending changes, browse commit history, and view unified file diffs.
+- **CLI Agent Status Badges (Hooks):** Built-in local hook server with one-click setup for **Claude Code**, **Codex CLI**, and **Antigravity CLI**, showing live agent states (`working`, `waiting`, `done`) across tabs and workspaces.
+- **Terminal Ergonomics:**
+  - Terminal font zoom (`⌘+` / `⌘-` / `⌘0`)
+  - Drag-and-drop files onto the window to paste shell-escaped paths into the active terminal
+  - Clickable URLs and OSC 8 hyperlinks opened in the system browser
+  - Smooth wheel scrolling tuned for both normal scrollback and mouse-tracking TUIs (`vim`, `htop`, Claude Code, etc.)
+- **Themes:** Four built-in color themes (**Midnight**, **Obsidian**, **Nordic**, and **Paper**) plus an option to use the native default terminal palette.
+
+---
+
+## Keyboard Shortcuts (macOS)
+
+| Shortcut | Action |
+| --- | --- |
+| `⌘O` | Add project |
+| `⌘P` | Open project filter menu |
+| `⌘B` | Toggle sidebar |
+| `⌘T` | New terminal tab in the active workspace |
+| `⌘W` | Close active tab |
+| `⌘1`–`⌘9` | Switch to tab N |
+| `⌘⇧[` / `⌘⇧]` | Switch to previous / next tab |
+| `⌘+` / `⌘-` / `⌘0` | Zoom terminal font in / out / reset |
+| `⌘K` | Clear terminal |
+| Double-click tab title | Rename tab |
+
+---
+
+## Tech Stack & Architecture
 
 ### Backend (Rust + Tauri v2)
-- **Framework Desktop:** [Tauri v2](https://v2.tauri.app/) (usa a WebView nativa do sistema operacional — WKWebView no macOS e WebView2 no Windows — com consumo bem menor de RAM que Electron)
-- **Emulação PTY nativa:** `portable-pty` com streaming de bytes em tempo real via `tauri::ipc::Channel` (sem corromper sequências UTF-8) e limpeza automática de processos filhos ao fechar abas ou encerrar o app
-- **Git Worktrees:** integração nativa via CLI `git` (`git worktree list/add/remove`, listagem de branches e criação automática em `../<repo>.worktrees/<branch>`)
-- **Persistência:** `serde` / `serde_json` salvando projetos e último workspace ativo em `state.json` no diretório de dados do app
-- **Plugins Tauri:** `tauri-plugin-dialog` (seletor nativo de pastas) e `tauri-plugin-opener` (abertura de links externos)
+- **Desktop Framework:** [Tauri v2](https://v2.tauri.app/) using the OS native WebView (WKWebView on macOS, WebView2 on Windows) for a much smaller memory footprint than Electron.
+- **Native PTY Emulation:** `portable-pty` with raw binary streaming over `tauri::ipc::Channel` (zero Base64 overhead), adaptive output coalescing (0ms latency when idle, bounded burst batching), per-session locking, and automatic child process cleanup on tab close or app exit.
+- **Git Integration:** Non-blocking `git` CLI wrappers for worktree management (`list`/`add`/`remove`), branch listing, working tree status, commit history, and bounded diffs.
+- **Agent Hook Server:** Local loopback HTTP listener (`tokio`) receiving structured lifecycle events from CLI agent hooks and forwarding them to the UI.
+- **Persistence & Plugins:** `serde` / `serde_json` storing workspace and UI state in `state.json` inside the app data directory, plus `tauri-plugin-dialog` (native folder picker) and `tauri-plugin-opener` (external URL opening).
 
 ### Frontend
-- **UI:** React 19 + TypeScript + Vite 6 + Tailwind CSS v4 + `lucide-react`
-- **Estado:** Zustand
-- **Terminal:** `@xterm/xterm` + `@xterm/addon-fit` + `@xterm/addon-web-links` + `@xterm/addon-webgl` (com fallback automático caso o limite de contextos WebGL seja atingido)
+- **UI:** React 19, TypeScript (strict), Vite 6, Tailwind CSS v4, and `lucide-react`.
+- **State:** Zustand v5 with serialized reactive persistence.
+- **Terminal:** `@xterm/xterm` (`@xterm/addon-fit`, `@xterm/addon-web-links`, `@xterm/addon-webgl`) managed imperatively outside React so at most one terminal viewport is mounted and at most one WebGL context is active at any time (with automatic fallback if WebGL context is unavailable or lost).
 
 ---
 
-## Funcionalidades
+## Prerequisites
 
-- **Projetos persistidos:** adicione e remova pastas de projeto pela sidebar.
-- **Abas persistentes em background:** troque entre abas, projetos e worktrees sem matar shells, builds ou agentes CLI (Claude Code, Codex, etc.).
-- **Git Worktrees integradas:** detecta repositórios Git, lista worktrees existentes, cria novas worktrees a partir de qualquer branch e remove com opções `--force` e apagar branch local.
-- **Atalhos de teclado (macOS):**
-  - `⌘O` — Adicionar projeto
-  - `⌘T` — Nova aba de terminal no workspace atual
-  - `⌘W` — Fechar aba atual
-  - `⌘1..9` — Ir para a aba N
-  - `⌘⇧[` / `⌘⇧]` — Alternar entre abas
-  - `⌘K` — Limpar terminal
-  - Clique duplo no título da aba — Renomear aba
+- **Node.js** (v20+) and **pnpm**
+- **Rust / Cargo** (`rustup` or Homebrew)
+- **Git** available in `PATH`
+- **macOS:** Xcode Command Line Tools (`xcode-select --install`)
+- **Windows:** [Microsoft C++ Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/) and [WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/) (pre-installed on Windows 11)
 
 ---
 
-## Pré-requisitos
-
-- **Node.js** (v20+) e **pnpm**
-- **Rust / Cargo** (`rustup` ou Homebrew)
-- **Git** instalado no `PATH`
-- **No macOS:** Xcode Command Line Tools (`xcode-select --install`)
-- **No Windows:** [Microsoft C++ Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/) e [WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/) (já incluso no Windows 11)
-
----
-
-## Como rodar em desenvolvimento
+## Development
 
 ```bash
-cd orca-lite
 pnpm install
 pnpm tauri dev
 ```
 
-Para validar build do frontend e testes/compilação do Rust separadamente:
+To validate the frontend build and Rust tests/compilation separately:
 
 ```bash
 pnpm build
 cargo test --manifest-path src-tauri/Cargo.toml
+cargo check --manifest-path src-tauri/Cargo.toml
 ```
 
 ---
 
-## Como gerar o instalador (`.dmg` e `.exe`)
+## Building Installers (`.dmg` and `.exe`)
 
-O Tauri gera o instalador nativo para o sistema operacional onde o build é executado.
+Tauri builds native installers for the operating system on which the build is executed.
 
-### macOS (`.dmg` e `.app`)
+### macOS (`.dmg` and `.app`)
 
-Execute no macOS:
+Run on macOS:
 
 ```bash
 pnpm tauri build
 ```
 
-Ou para gerar apenas o `.dmg`:
+Or build only the `.dmg`:
 
 ```bash
 pnpm tauri build --bundles dmg
 ```
 
-Os arquivos gerados ficam em:
-- `src-tauri/target/release/bundle/dmg/Orca Lite_0.1.0_aarch64.dmg` *(ou `x64` em Macs Intel)*
+Generated artifacts:
+- `src-tauri/target/release/bundle/dmg/Orca Lite_0.1.0_aarch64.dmg` *(or `x64` on Intel Macs)*
 - `src-tauri/target/release/bundle/macos/Orca Lite.app`
 
-*(Para gerar um binário universal Apple Silicon + Intel, instale os targets `aarch64-apple-darwin` e `x86_64-apple-darwin` via `rustup` e rode `pnpm tauri build --target universal-apple-darwin`.)*
+*(To build a universal Apple Silicon + Intel binary, install the `aarch64-apple-darwin` and `x86_64-apple-darwin` targets via `rustup` and run `pnpm tauri build --target universal-apple-darwin`.)*
 
-### Windows (`.exe` NSIS e `.msi`)
+### Windows (`.exe` NSIS and `.msi`)
 
-Execute em uma máquina **Windows** (ou em um workflow de CI com runner `windows-latest`, como o `tauri-apps/tauri-action` no GitHub Actions):
+Run on **Windows** (or in a CI workflow using a `windows-latest` runner, such as `tauri-apps/tauri-action` on GitHub Actions):
 
 ```powershell
 pnpm install
 pnpm tauri build
 ```
 
-Ou para gerar apenas o instalador `.exe` (NSIS):
+Or build only the `.exe` (NSIS) installer:
 
 ```powershell
 pnpm tauri build --bundles nsis
 ```
 
-Os arquivos gerados ficam em:
+Generated artifacts:
 - `src-tauri\target\release\bundle\nsis\Orca Lite_0.1.0_x64-setup.exe`
 - `src-tauri\target\release\bundle\msi\Orca Lite_0.1.0_x64_en-US.msi`
