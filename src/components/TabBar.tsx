@@ -1,5 +1,5 @@
 import { memo, useCallback, useEffect, useState } from "react";
-import { GitBranch, Plus, Terminal, X } from "lucide-react";
+import { GitBranch, PanelLeft, Plus, Terminal, X } from "lucide-react";
 import { useAppStore } from "../store/useAppStore";
 import type { AgentStatus, TerminalTab } from "../types";
 import { AgentStatusBadge } from "./AgentStatusBadge";
@@ -9,6 +9,10 @@ interface TabBarProps {
   workspaceEmoji: string | null;
   workspacePath: string;
   branchName: string | null;
+  sidebarCollapsed: boolean;
+  onToggleSidebar: () => void;
+  gitPanelOpen: boolean;
+  onToggleGitPanel: () => void;
   tabs: TerminalTab[];
   activeTabId: string | null;
 }
@@ -132,6 +136,10 @@ export const TabBar = memo(function TabBar({
   workspaceEmoji,
   workspacePath,
   branchName,
+  sidebarCollapsed,
+  onToggleSidebar,
+  gitPanelOpen,
+  onToggleGitPanel,
   tabs,
   activeTabId,
 }: TabBarProps) {
@@ -160,9 +168,24 @@ export const TabBar = memo(function TabBar({
   return (
     <header
       data-tauri-drag-region
-      className="flex h-11 shrink-0 select-none items-center justify-between gap-2 border-b border-line-subtle bg-header px-2"
+      className={`flex h-11 shrink-0 select-none items-center justify-between gap-2 border-b border-line-subtle bg-header pr-2 ${
+        sidebarCollapsed ? "pl-[76px]" : "pl-2"
+      }`}
     >
       <div className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto">
+        {sidebarCollapsed && (
+          <>
+            <button
+              type="button"
+              onClick={onToggleSidebar}
+              title="Mostrar sidebar (⌘B)"
+              className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-fg-muted transition hover:bg-surface-hover hover:text-fg"
+            >
+              <PanelLeft className="h-3.5 w-3.5" />
+            </button>
+            <span className="mx-1 h-4 w-px shrink-0 bg-line-subtle" />
+          </>
+        )}
         {tabs.map((tab) => (
           <TabItem
             key={tab.id}
@@ -188,10 +211,10 @@ export const TabBar = memo(function TabBar({
 
       <div
         data-tauri-drag-region
-        className="hidden shrink-0 items-center gap-2 pr-2 text-xs text-fg-muted sm:flex"
+        className="flex shrink-0 items-center gap-2 pr-2 text-xs text-fg-muted"
         title={workspacePath}
       >
-        <span className="flex max-w-[180px] items-center gap-1.5 font-medium text-fg-secondary">
+        <span className="hidden max-w-[180px] items-center gap-1.5 font-medium text-fg-secondary md:flex">
           {workspaceEmoji && (
             <span className="shrink-0 text-sm leading-none">
               {workspaceEmoji}
@@ -200,10 +223,24 @@ export const TabBar = memo(function TabBar({
           <span className="truncate">{workspaceName}</span>
         </span>
         {branchName && (
-          <span className="inline-flex max-w-[160px] items-center gap-1 rounded-md border border-line bg-badge px-2 py-0.5 font-mono text-[11px] text-accent-text">
+          <button
+            type="button"
+            onClick={onToggleGitPanel}
+            aria-pressed={gitPanelOpen}
+            title={
+              gitPanelOpen
+                ? "Fechar painel de alterações e histórico"
+                : "Ver alterações pendentes e histórico da branch"
+            }
+            className={`inline-flex max-w-[180px] cursor-pointer items-center gap-1 rounded-md border px-2 py-0.5 font-mono text-[11px] transition ${
+              gitPanelOpen
+                ? "border-accent-ring bg-accent-soft text-accent-text shadow-xs"
+                : "border-line bg-badge text-accent-text hover:border-accent-ring hover:bg-accent-soft"
+            }`}
+          >
             <GitBranch className="h-3 w-3 shrink-0" />
             <span className="truncate">{branchName}</span>
-          </span>
+          </button>
         )}
       </div>
     </header>

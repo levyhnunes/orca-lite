@@ -29,6 +29,12 @@ pub struct PersistedState {
     /// Terminal font size in px chosen via Cmd +/-; absent = default size.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub terminal_font_size: Option<u8>,
+    /// Sidebar width in px chosen by dragging its edge; absent = default width.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sidebar_width: Option<u16>,
+    /// Whether the left sidebar is collapsed (toggled via Cmd+B).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sidebar_collapsed: bool,
 }
 
 fn state_file_path(app: &AppHandle) -> Result<PathBuf, String> {
@@ -102,6 +108,8 @@ mod tests {
         assert!(!state.terminal_default_theme);
         assert!(state.project_filter_ids.is_empty());
         assert_eq!(state.terminal_font_size, None);
+        assert_eq!(state.sidebar_width, None);
+        assert!(!state.sidebar_collapsed);
     }
 
     #[test]
@@ -126,6 +134,8 @@ mod tests {
             terminal_default_theme: true,
             project_filter_ids: vec!["proj_1".into()],
             terminal_font_size: Some(15),
+            sidebar_width: Some(320),
+            sidebar_collapsed: true,
         };
 
         let json = serde_json::to_string(&state).expect("should serialize");
@@ -135,6 +145,8 @@ mod tests {
         assert!(json.contains("\"terminalDefaultTheme\":true"));
         assert!(json.contains("\"projectFilterIds\":[\"proj_1\"]"));
         assert!(json.contains("\"terminalFontSize\":15"));
+        assert!(json.contains("\"sidebarWidth\":320"));
+        assert!(json.contains("\"sidebarCollapsed\":true"));
 
         let parsed: PersistedState = serde_json::from_str(&json).expect("should deserialize");
         assert_eq!(parsed.projects, state.projects);
@@ -142,5 +154,7 @@ mod tests {
         assert!(parsed.terminal_default_theme);
         assert_eq!(parsed.project_filter_ids, vec!["proj_1".to_string()]);
         assert_eq!(parsed.terminal_font_size, Some(15));
+        assert_eq!(parsed.sidebar_width, Some(320));
+        assert!(parsed.sidebar_collapsed);
     }
 }

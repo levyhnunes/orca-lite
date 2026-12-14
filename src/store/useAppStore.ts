@@ -36,6 +36,15 @@ import type {
   WorktreeInfo,
 } from "../types";
 
+export const DEFAULT_SIDEBAR_WIDTH = 256;
+export const MIN_SIDEBAR_WIDTH = 210;
+export const MAX_SIDEBAR_WIDTH = 520;
+
+export function clampSidebarWidth(width: number): number {
+  if (!Number.isFinite(width)) return DEFAULT_SIDEBAR_WIDTH;
+  return Math.max(MIN_SIDEBAR_WIDTH, Math.min(MAX_SIDEBAR_WIDTH, Math.round(width)));
+}
+
 interface AppStore {
   initialized: boolean;
   theme: ThemeId;
@@ -44,6 +53,10 @@ interface AppStore {
   projectFilterIds: string[];
   /** Terminal font size in px, changed with Cmd + / Cmd - / Cmd 0. */
   terminalFontSize: number;
+  /** Sidebar width in px, changed by dragging its right edge. */
+  sidebarWidth: number;
+  /** Whether the left sidebar is collapsed (Cmd+B). */
+  sidebarCollapsed: boolean;
   projects: Project[];
   repoInfoByProjectId: Record<string, RepoInfo>;
   collapsedProjects: Record<string, boolean>;
@@ -59,6 +72,8 @@ interface AppStore {
   setTerminalDefaultTheme: (useDefault: boolean) => void;
   /** Grows (+1) or shrinks (-1) the terminal font; 0 resets it to the default. */
   zoomTerminal: (step: -1 | 0 | 1) => void;
+  setSidebarWidth: (width: number) => void;
+  toggleSidebar: () => void;
   toggleProjectFilter: (projectId: string) => void;
   clearProjectFilter: () => void;
   showToast: (message: string) => void;
@@ -199,6 +214,8 @@ export const useAppStore = create<AppStore>((set, get) => ({
   terminalDefaultTheme: INITIAL_THEME_PREFS.terminalDefaultTheme,
   projectFilterIds: [],
   terminalFontSize: DEFAULT_TERMINAL_FONT_SIZE,
+  sidebarWidth: DEFAULT_SIDEBAR_WIDTH,
+  sidebarCollapsed: false,
   projects: [],
   repoInfoByProjectId: {},
   collapsedProjects: {},
@@ -231,6 +248,17 @@ export const useAppStore = create<AppStore>((set, get) => ({
         ? state
         : { terminalFontSize: next };
     });
+  },
+
+  setSidebarWidth: (width: number) => {
+    const clamped = clampSidebarWidth(width);
+    set((state) =>
+      state.sidebarWidth === clamped ? state : { sidebarWidth: clamped },
+    );
+  },
+
+  toggleSidebar: () => {
+    set((state) => ({ sidebarCollapsed: !state.sidebarCollapsed }));
   },
 
   toggleProjectFilter: (projectId: string) => {
@@ -290,6 +318,10 @@ export const useAppStore = create<AppStore>((set, get) => ({
         terminalFontSize: clampTerminalFontSize(
           saved.terminalFontSize ?? DEFAULT_TERMINAL_FONT_SIZE,
         ),
+        sidebarWidth: clampSidebarWidth(
+          saved.sidebarWidth ?? DEFAULT_SIDEBAR_WIDTH,
+        ),
+        sidebarCollapsed: Boolean(saved.sidebarCollapsed),
         projectFilterIds: (saved.projectFilterIds ?? []).filter((id) =>
           canonicalProjects.some((p) => p.id === id),
         ),
@@ -811,7 +843,9 @@ useAppStore.subscribe((state, prev) => {
     state.theme === prev.theme &&
     state.terminalDefaultTheme === prev.terminalDefaultTheme &&
     state.projectFilterIds === prev.projectFilterIds &&
-    state.terminalFontSize === prev.terminalFontSize
+    state.terminalFontSize === prev.terminalFontSize &&
+    state.sidebarWidth === prev.sidebarWidth &&
+    state.sidebarCollapsed === prev.sidebarCollapsed
   ) {
     return;
   }
@@ -826,6 +860,11 @@ useAppStore.subscribe((state, prev) => {
       state.terminalFontSize === DEFAULT_TERMINAL_FONT_SIZE
         ? undefined
         : state.terminalFontSize,
+    sidebarWidth:
+      state.sidebarWidth === DEFAULT_SIDEBAR_WIDTH
+        ? undefined
+        : state.sidebarWidth,
+    sidebarCollapsed: state.sidebarCollapsed || undefined,
   };
   persistQueue = persistQueue
     .then(() => savePersistedState(snapshot))

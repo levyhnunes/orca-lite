@@ -16,6 +16,10 @@ export interface PersistedState {
   projectFilterIds?: string[];
   /** Terminal font size in px chosen via Cmd +/-; absent = default size. */
   terminalFontSize?: number;
+  /** Sidebar width in px chosen by dragging its edge; absent = default width. */
+  sidebarWidth?: number;
+  /** Whether the left sidebar is collapsed (toggled via Cmd+B). */
+  sidebarCollapsed?: boolean;
 }
 
 export interface WorktreeInfo {
@@ -36,6 +40,50 @@ export interface RepoInfo {
 export interface CreateWorktreeResult {
   worktree: WorktreeInfo;
   worktrees: WorktreeInfo[];
+}
+
+export type GitFileStatus =
+  | "added"
+  | "modified"
+  | "deleted"
+  | "renamed"
+  | "copied"
+  | "untracked"
+  | "conflicted";
+
+export interface GitFileChange {
+  path: string;
+  oldPath: string | null;
+  status: GitFileStatus;
+  staged: boolean;
+  unstaged: boolean;
+}
+
+export interface GitCommitSummary {
+  hash: string;
+  shortHash: string;
+  subject: string;
+  author: string;
+  timestamp: number;
+}
+
+export interface GitCommitHistoryPage {
+  commits: GitCommitSummary[];
+  hasMore: boolean;
+}
+
+export interface GitCommitDetail {
+  hash: string;
+  body: string;
+  files: GitFileChange[];
+}
+
+export interface GitDiffResult {
+  diff: string;
+  isBinary: boolean;
+  truncated: boolean;
+  additions: number;
+  deletions: number;
 }
 
 export interface TerminalTab {

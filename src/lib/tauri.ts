@@ -5,6 +5,11 @@ import { openUrl } from "@tauri-apps/plugin-opener";
 import type {
   AgentIntegrationInfo,
   CreateWorktreeResult,
+  GitCommitDetail,
+  GitCommitHistoryPage,
+  GitDiffResult,
+  GitFileChange,
+  GitFileStatus,
   PersistedState,
   PtyEvent,
   RepoInfo,
@@ -93,6 +98,43 @@ export function gitRemoveWorktree(params: {
   branchName?: string | null;
 }): Promise<void> {
   return invoke("git_remove_worktree", params);
+}
+
+export function gitPendingChanges(repoPath: string): Promise<GitFileChange[]> {
+  return invoke<GitFileChange[]>("git_pending_changes", { repoPath });
+}
+
+export function gitCommitHistory(params: {
+  repoPath: string;
+  limit?: number;
+  skip?: number;
+}): Promise<GitCommitHistoryPage> {
+  return invoke<GitCommitHistoryPage>("git_commit_history", params);
+}
+
+export function gitCommitFiles(
+  repoPath: string,
+  commitHash: string,
+): Promise<GitCommitDetail> {
+  return invoke<GitCommitDetail>("git_commit_files", { repoPath, commitHash });
+}
+
+export function gitWorkingDiff(params: {
+  repoPath: string;
+  filePath: string;
+  status: GitFileStatus;
+  oldPath?: string | null;
+}): Promise<GitDiffResult> {
+  return invoke<GitDiffResult>("git_working_diff", params);
+}
+
+export function gitCommitDiff(params: {
+  repoPath: string;
+  commitHash: string;
+  filePath: string;
+  oldPath?: string | null;
+}): Promise<GitDiffResult> {
+  return invoke<GitDiffResult>("git_commit_diff", params);
 }
 
 export function ptySpawn(

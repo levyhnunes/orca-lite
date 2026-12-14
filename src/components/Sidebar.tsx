@@ -1,4 +1,12 @@
-import { memo, useMemo } from "react";
+import {
+  memo,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type PointerEvent as ReactPointerEvent,
+} from "react";
 import {
   Bot,
   ChevronDown,
@@ -9,13 +17,18 @@ import {
   GitBranch,
   GitFork,
   Palette,
+  PanelLeft,
   RefreshCw,
   SmilePlus,
   Trash2,
 } from "lucide-react";
 import { useShallow } from "zustand/react/shallow";
 import { aggregateWorkspaceSummaries } from "../lib/agentSignals";
-import { useAppStore } from "../store/useAppStore";
+import {
+  clampSidebarWidth,
+  DEFAULT_SIDEBAR_WIDTH,
+  useAppStore,
+} from "../store/useAppStore";
 import { AgentStatusBadge } from "./AgentStatusBadge";
 import { ProjectFilterMenu } from "./ProjectFilterMenu";
 
@@ -327,6 +340,7 @@ export const Sidebar = memo(function Sidebar({
     activeWorkspacePath,
     tabsByWorkspace,
     projectFilterIds,
+    sidebarWidth,
   } = useAppStore(
     useShallow((s) => ({
       projects: s.projects,
@@ -335,7 +349,80 @@ export const Sidebar = memo(function Sidebar({
       activeWorkspacePath: s.activeWorkspacePath,
       tabsByWorkspace: s.tabsByWorkspace,
       projectFilterIds: s.projectFilterIds,
+      sidebarWidth: s.sidebarWidth,
     })),
+  );
+
+  const [dragWidth, setDragWidth] = useState<number | null>(null);
+  const dragCleanupRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => {
+    return () => {
+      dragCleanupRef.current?.();
+    };
+  }, []);
+
+  const handleToggleSidebar = useCallback(() => {
+    useAppStore.getState().toggleSidebar();
+  }, []);
+
+  const handleResetWidth = useCallback(() => {
+    setDragWidth(null);
+    useAppStore.getState().setSidebarWidth(DEFAULT_SIDEBAR_WIDTH);
+  }, []);
+
+  const handleResizeStart = useCallback(
+    (e: ReactPointerEvent<HTMLDivElement>) => {
+      e.preventDefault();
+      const startX = e.clientX;
+      const startWidth = dragWidth ?? sidebarWidth;
+      const dynamicMax = Math.max(
+        DEFAULT_SIDEBAR_WIDTH,
+        Math.round(window.innerWidth * 0.48),
+      );
+      let rafId: number | null = null;
+      let latestWidth = startWidth;
+
+      const onPointerMove = (moveEv: PointerEvent) => {
+        latestWidth = Math.min(
+          dynamicMax,
+          clampSidebarWidth(startWidth + (moveEv.clientX - startX)),
+        );
+        if (rafId === null) {
+          rafId = window.requestAnimationFrame(() => {
+            rafId = null;
+            setDragWidth(latestWidth);
+          });
+        }
+      };
+
+      const cleanup = () => {
+        if (rafId !== null) {
+          window.cancelAnimationFrame(rafId);
+          rafId = null;
+        }
+        window.removeEventListener("pointermove", onPointerMove);
+        window.removeEventListener("pointerup", finish);
+        window.removeEventListener("pointercancel", finish);
+        document.body.style.cursor = "";
+        document.body.style.userSelect = "";
+        dragCleanupRef.current = null;
+      };
+
+      const finish = () => {
+        cleanup();
+        setDragWidth(null);
+        useAppStore.getState().setSidebarWidth(latestWidth);
+      };
+
+      document.body.style.cursor = "col-resize";
+      document.body.style.userSelect = "none";
+      window.addEventListener("pointermove", onPointerMove);
+      window.addEventListener("pointerup", finish);
+      window.addEventListener("pointercancel", finish);
+      dragCleanupRef.current = cleanup;
+    },
+    [dragWidth, sidebarWidth],
   );
 
   // No project checked in the filter = show every project.
@@ -346,19 +433,44 @@ export const Sidebar = memo(function Sidebar({
     return filtered.length > 0 ? filtered : projects;
   }, [projects, projectFilterIds]);
 
+  const effectiveWidth = dragWidth ?? sidebarWidth;
+
   return (
-    <aside className="flex h-full w-64 shrink-0 select-none flex-col border-r border-line-subtle bg-sidebar">
+    <aside
+      style={{ width: `${effectiveWidth}px`, maxWidth: "48%" }}
+      className="relative flex h-full shrink-0 select-none flex-col border-r border-line-subtle bg-sidebar"
+    >
+      <div
+        onPointerDown={handleResizeStart}
+        onDoubleClick={handleResetWidth}
+        title="Arraste para redimensionar a sidebar (duplo clique para restaurar)"
+        className="absolute top-0 right-0 bottom-0 z-20 w-1.5 translate-x-1/2 cursor-col-resize transition-colors hover:bg-accent/40 active:bg-accent/60"
+      />
+
       <div
         data-tauri-drag-region
-        className="flex h-11 shrink-0 items-center justify-between border-b border-line-subtle pl-[76px] pr-2.5"
+        className="flex h-11 shrink-0 items-center justify-between gap-1 border-b border-line-subtle pl-[76px] pr-2.5"
       >
-        <span
+        <div
           data-tauri-drag-region
-          className="text-xs font-semibold tracking-wide text-fg-secondary"
+          className="flex min-w-0 items-center gap-1.5"
         >
-          Orca Lite
-        </span>
-        <div className="flex items-center gap-0.5">
+          <button
+            type="button"
+            onClick={handleToggleSidebar}
+            title="Ocultar sidebar (⌘B)"
+            className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-fg-muted transition hover:bg-surface-hover hover:text-fg"
+          >
+            <PanelLeft className="h-3.5 w-3.5" />
+          </button>
+          <span
+            data-tauri-drag-region
+            className="truncate text-xs font-semibold tracking-wide text-fg-secondary"
+          >
+            Orca Lite
+          </span>
+        </div>
+        <div className="flex shrink-0 items-center gap-0.5">
           <button
             type="button"
             onClick={onOpenAgentHooksModal}
