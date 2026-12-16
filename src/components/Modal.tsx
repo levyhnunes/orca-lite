@@ -26,34 +26,36 @@ export function Modal({ title, icon, error, onClose, children }: ModalProps) {
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4 backdrop-blur-xs"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4"
       onClick={onClose}
     >
       <div
-        className="w-full max-w-md rounded-xl border border-line bg-surface p-5 shadow-2xl"
+        className="w-full max-w-md overflow-hidden rounded-[6px] border border-line bg-surface shadow-2xl"
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="mb-4 flex items-center justify-between">
+        <div className="flex items-center justify-between border-b border-line-subtle bg-header px-4 py-2.5">
           <div className="flex items-center gap-2">
             {icon}
-            <h2 className="text-sm font-semibold text-fg">{title}</h2>
+            <h2 className="text-[13px] font-medium text-fg">{title}</h2>
           </div>
           <button
             type="button"
             onClick={onClose}
-            className="rounded p-1 text-fg-muted hover:bg-surface-hover hover:text-fg"
+            className="rounded-[3px] p-1 text-fg-muted transition-colors hover:bg-surface-hover hover:text-fg"
           >
-            <X className="h-4 w-4" />
+            <X className="h-3.5 w-3.5" />
           </button>
         </div>
 
-        {children}
+        <div className="p-4">
+          {children}
 
-        {error && (
-          <div className="mt-3 rounded-lg border border-red-500/30 bg-danger-soft px-3 py-2 text-xs text-danger-text">
-            {error}
-          </div>
-        )}
+          {error && (
+            <div className="mt-3 rounded-[3px] border border-red-500/35 bg-danger-soft px-3 py-2 text-xs text-danger-text">
+              {error}
+            </div>
+          )}
+        </div>
       </div>
     </div>
   );

@@ -1,15 +1,27 @@
-import { memo, useCallback, useEffect, useRef, useState } from "react";
-import { Check, ChevronRight, FolderOpen, ListFilter } from "lucide-react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Check, FolderOpen, FolderPlus, Search, X } from "lucide-react";
 import { useShallow } from "zustand/react/shallow";
 import { useAppStore } from "../store/useAppStore";
 
 export const PROJECT_FILTER_BUTTON_ID = "project-filter-button";
 
+interface ProjectFilterMenuProps {
+  workspaceName: string | null;
+  workspaceEmoji: string | null;
+  branchName: string | null;
+  onAddProject: () => void;
+}
+
 /**
- * Filter icon -> "Projects" -> checklist of registered projects. Checked projects
- * limit what the sidebar lists; with none checked (the default) every project shows.
+ * VS Code Command Center pill in the Title Bar.
+ * Opens a Quick Pick checklist to filter which projects appear in the Explorer sidebar (⌘P).
  */
-export const ProjectFilterMenu = memo(function ProjectFilterMenu() {
+export const ProjectFilterMenu = memo(function ProjectFilterMenu({
+  workspaceName,
+  workspaceEmoji,
+  branchName,
+  onAddProject,
+}: ProjectFilterMenuProps) {
   const { projects, selectedIds } = useAppStore(
     useShallow((s) => ({
       projects: s.projects,
@@ -19,16 +31,14 @@ export const ProjectFilterMenu = memo(function ProjectFilterMenu() {
   const { toggleProjectFilter, clearProjectFilter } = useAppStore.getState();
 
   const [open, setOpen] = useState(false);
-  const [projectsOpen, setProjectsOpen] = useState(false);
-  const [focusFirstItem, setFocusFirstItem] = useState(false);
+  const [query, setQuery] = useState("");
   const rootRef = useRef<HTMLDivElement>(null);
-  const firstItemRef = useRef<HTMLButtonElement>(null);
+  const inputRef = useRef<HTMLInputElement>(null);
   const returnFocusRef = useRef<HTMLElement | null>(null);
 
-  // Every close path returns focus to where it was (usually the terminal).
   const close = useCallback(() => {
     setOpen(false);
-    setProjectsOpen(false);
+    setQuery("");
     const previous = returnFocusRef.current;
     returnFocusRef.current = null;
     if (previous?.isConnected) previous.focus();
@@ -37,10 +47,11 @@ export const ProjectFilterMenu = memo(function ProjectFilterMenu() {
   useEffect(() => {
     if (!open) return;
 
+    inputRef.current?.focus();
+
     const onPointerDown = (e: PointerEvent) => {
       if (!rootRef.current?.contains(e.target as Node)) close();
     };
-    // Capture phase so Escape closes the menu instead of reaching the terminal.
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key !== "Escape") return;
       e.preventDefault();
@@ -56,45 +67,72 @@ export const ProjectFilterMenu = memo(function ProjectFilterMenu() {
     };
   }, [open, close]);
 
-  useEffect(() => {
-    if (!focusFirstItem || !projectsOpen) return;
-    firstItemRef.current?.focus();
-    setFocusFirstItem(false);
-  }, [focusFirstItem, projectsOpen]);
+  const filteredProjects = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    if (!q) return projects;
+    return projects.filter(
+      (p) =>
+        p.name.toLowerCase().includes(q) || p.path.toLowerCase().includes(q),
+    );
+  }, [projects, query]);
 
   const selectedCount = selectedIds.length;
 
   return (
-    <div ref={rootRef} className="relative">
+    <div ref={rootRef} className="relative flex w-full max-w-[440px] justify-center">
       <button
         id={PROJECT_FILTER_BUTTON_ID}
         type="button"
-        onClick={(e) => {
+        onClick={() => {
           if (open) {
             close();
             return;
           }
-          // detail 0 = keyboard or programmatic click (⌘P): open straight to the list.
-          const viaKeyboard = e.detail === 0;
           returnFocusRef.current =
             document.activeElement instanceof HTMLElement
               ? document.activeElement
               : null;
           setOpen(true);
-          setProjectsOpen(viaKeyboard);
-          setFocusFirstItem(viaKeyboard);
         }}
-        title="Filter projects (⌘P)"
+        title="Filter projects in Explorer (⌘P)"
         aria-haspopup="menu"
         aria-expanded={open}
-        className={`flex h-5 items-center gap-1 rounded px-1 transition hover:bg-surface-hover ${
-          selectedCount > 0 ? "text-accent-text" : "text-fg-muted hover:text-fg"
+        className={`flex h-[24px] w-full items-center justify-center gap-1.5 rounded-[5px] border px-2.5 text-[12px] transition ${
+          open
+            ? "border-accent bg-surface text-fg"
+            : "border-line bg-input/70 text-fg-secondary hover:border-line-strong hover:bg-surface-hover hover:text-fg"
         }`}
       >
-        <ListFilter className="h-3 w-3" />
-        {selectedCount > 0 && (
-          <span className="font-mono text-[10px] leading-none">
+        <Search className="h-3 w-3 shrink-0 text-fg-muted" />
+        <span className="flex min-w-0 items-center gap-1.5 truncate">
+          {workspaceName ? (
+            <>
+              {workspaceEmoji && (
+                <span className="shrink-0 text-[12px] leading-none">
+                  {workspaceEmoji}
+                </span>
+              )}
+              <span className="truncate font-medium text-fg">
+                {workspaceName}
+              </span>
+              {branchName && (
+                <span className="hidden truncate font-mono text-[11px] text-fg-muted sm:inline">
+                  — {branchName}
+                </span>
+              )}
+            </>
+          ) : (
+            <span className="truncate text-fg-muted">Orca Lite</span>
+          )}
+        </span>
+
+        {selectedCount > 0 ? (
+          <span className="ml-1 shrink-0 rounded-[3px] bg-accent px-1.5 py-px font-mono text-[10px] font-medium leading-none text-accent-fg">
             {selectedCount}
+          </span>
+        ) : (
+          <span className="ml-1 hidden shrink-0 font-mono text-[10px] text-fg-muted/80 sm:inline">
+            ⌘P
           </span>
         )}
       </button>
@@ -102,97 +140,100 @@ export const ProjectFilterMenu = memo(function ProjectFilterMenu() {
       {open && (
         <div
           role="menu"
-          className="absolute right-0 top-full z-50 mt-1 w-40 rounded-md border border-line bg-surface py-1 text-xs shadow-lg"
+          className="fixed left-1/2 top-[38px] z-50 w-[460px] max-w-[calc(100vw-24px)] -translate-x-1/2 overflow-hidden rounded-[6px] border border-line bg-surface shadow-2xl"
         >
-          <div
-            className="relative"
-            onMouseEnter={() => setProjectsOpen(true)}
-          >
+          <div className="flex items-center gap-2 border-b border-line-subtle px-2.5 py-2">
+            <Search className="h-3.5 w-3.5 shrink-0 text-fg-muted" />
+            <input
+              ref={inputRef}
+              type="text"
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              placeholder="Filter Explorer projects by name or path..."
+              className="min-w-0 flex-1 bg-transparent text-[12px] text-fg outline-none placeholder:text-fg-muted"
+            />
+            {query && (
+              <button
+                type="button"
+                onClick={() => setQuery("")}
+                className="rounded-[3px] p-0.5 text-fg-muted hover:bg-surface-hover hover:text-fg"
+              >
+                <X className="h-3 w-3" />
+              </button>
+            )}
+          </div>
+
+          <div className="max-h-72 overflow-y-auto py-1">
+            {projects.length === 0 ? (
+              <div className="px-3 py-4 text-center text-[12px] text-fg-muted">
+                No projects added yet.
+              </div>
+            ) : filteredProjects.length === 0 ? (
+              <div className="px-3 py-4 text-center text-[12px] text-fg-muted">
+                No matching projects.
+              </div>
+            ) : (
+              filteredProjects.map((project) => {
+                const checked = selectedIds.includes(project.id);
+                return (
+                  <button
+                    key={project.id}
+                    type="button"
+                    role="menuitemcheckbox"
+                    aria-checked={checked}
+                    onClick={() => toggleProjectFilter(project.id)}
+                    title={project.path}
+                    className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-[12px] text-fg transition hover:bg-list-active hover:text-list-active-fg focus:bg-list-active focus:text-list-active-fg focus:outline-none"
+                  >
+                    <span
+                      className={`flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded-[2px] border ${
+                        checked
+                          ? "border-accent bg-accent text-accent-fg"
+                          : "border-line-strong bg-input"
+                      }`}
+                    >
+                      {checked && <Check className="h-2.5 w-2.5" />}
+                    </span>
+                    {project.emoji ? (
+                      <span className="w-4 shrink-0 text-center text-[12px] leading-none">
+                        {project.emoji}
+                      </span>
+                    ) : (
+                      <FolderOpen className="h-3.5 w-3.5 shrink-0 text-accent-icon" />
+                    )}
+                    <span className="shrink-0 font-medium">{project.name}</span>
+                    <span className="min-w-0 flex-1 truncate font-mono text-[10.5px] opacity-65">
+                      {project.path}
+                    </span>
+                  </button>
+                );
+              })
+            )}
+          </div>
+
+          <div className="flex items-center justify-between border-t border-line-subtle bg-header/80 px-3 py-1.5 text-[11px] text-fg-muted">
+            {selectedCount > 0 ? (
+              <button
+                type="button"
+                onClick={clearProjectFilter}
+                className="text-accent-text hover:underline"
+              >
+                Clear filter ({selectedCount} selected)
+              </button>
+            ) : (
+              <span>Unchecked = show all projects in Explorer</span>
+            )}
             <button
               type="button"
-              role="menuitem"
-              aria-haspopup="menu"
-              aria-expanded={projectsOpen}
-              onClick={() => setProjectsOpen((v) => !v)}
-              className={`flex w-full items-center gap-2 px-2.5 py-1.5 text-left text-fg transition hover:bg-surface-hover ${
-                projectsOpen ? "bg-surface-hover" : ""
-              }`}
+              onClick={() => {
+                close();
+                onAddProject();
+              }}
+              className="inline-flex items-center gap-1 text-fg-secondary hover:text-fg"
             >
-              <span className="flex-1">Projects</span>
-              {selectedCount > 0 && (
-                <span className="font-mono text-[10px] text-accent-text">
-                  {selectedCount}
-                </span>
-              )}
-              <ChevronRight className="h-3 w-3 text-fg-muted" />
+              <FolderPlus className="h-3 w-3" />
+              <span>Open Folder</span>
             </button>
-
-            {projectsOpen && (
-              <div
-                role="menu"
-                className="absolute left-full top-0 ml-1 w-56 rounded-md border border-line bg-surface py-1 shadow-lg"
-              >
-                {projects.length === 0 ? (
-                  <div className="px-2.5 py-2 text-fg-muted">
-                    No projects added yet.
-                  </div>
-                ) : (
-                  <div className="max-h-80 overflow-y-auto">
-                    {projects.map((project, index) => {
-                      const checked = selectedIds.includes(project.id);
-                      return (
-                        <button
-                          key={project.id}
-                          ref={index === 0 ? firstItemRef : undefined}
-                          type="button"
-                          role="menuitemcheckbox"
-                          aria-checked={checked}
-                          onClick={() => toggleProjectFilter(project.id)}
-                          title={project.path}
-                          className="flex w-full items-center gap-2 px-2.5 py-1.5 text-left text-fg transition hover:bg-surface-hover focus:bg-surface-hover focus:outline-none"
-                        >
-                          <span
-                            className={`flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded-sm border ${
-                              checked
-                                ? "border-accent-ring bg-accent-soft text-accent-text"
-                                : "border-line"
-                            }`}
-                          >
-                            {checked && <Check className="h-2.5 w-2.5" />}
-                          </span>
-                          {project.emoji ? (
-                            <span className="w-3.5 shrink-0 text-center text-[12px] leading-none">
-                              {project.emoji}
-                            </span>
-                          ) : (
-                            <FolderOpen className="h-3.5 w-3.5 shrink-0 text-fg-muted" />
-                          )}
-                          <span className="min-w-0 flex-1 truncate">
-                            {project.name}
-                          </span>
-                        </button>
-                      );
-                    })}
-                  </div>
-                )}
-
-                <div className="mt-1 border-t border-line-subtle px-2.5 pt-1.5 pb-1">
-                  {selectedCount > 0 ? (
-                    <button
-                      type="button"
-                      onClick={clearProjectFilter}
-                      className="text-[11px] text-accent-text hover:underline"
-                    >
-                      Show all
-                    </button>
-                  ) : (
-                    <span className="text-[10px] text-fg-muted">
-                      None checked: all projects are shown.
-                    </span>
-                  )}
-                </div>
-              </div>
-            )}
           </div>
         </div>
       )}

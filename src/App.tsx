@@ -2,17 +2,20 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Plus, Terminal } from "lucide-react";
 import { TauriEvent } from "@tauri-apps/api/event";
 import { useShallow } from "zustand/react/shallow";
+import { ActivityBar } from "./components/ActivityBar";
 import { AgentHooksModal } from "./components/AgentHooksModal";
 import { CreateWorktreeModal } from "./components/CreateWorktreeModal";
 import { EmptyState } from "./components/EmptyState";
 import { GitPanel } from "./components/GitPanel";
 import { ProjectEmojiModal } from "./components/ProjectEmojiModal";
+import { PROJECT_FILTER_BUTTON_ID } from "./components/ProjectFilterMenu";
 import { RemoveWorktreeModal } from "./components/RemoveWorktreeModal";
-import { PROJECT_FILTER_BUTTON_ID, Sidebar } from "./components/Sidebar";
-import { SidebarToggleButton } from "./components/SidebarToggleButton";
+import { Sidebar } from "./components/Sidebar";
+import { StatusBar } from "./components/StatusBar";
 import { TabBar } from "./components/TabBar";
 import { TerminalViewport } from "./components/TerminalViewport";
 import { ThemeModal } from "./components/ThemeModal";
+import { TitleBar } from "./components/TitleBar";
 import { Toast } from "./components/Toast";
 import { baseName, shellEscapePath } from "./lib/paths";
 import { matchGlobalShortcut } from "./lib/shortcuts";
@@ -27,7 +30,6 @@ import type {
 } from "./types";
 
 const EMPTY_TABS: TerminalTab[] = [];
-type GitPanelMode = "closed" | "docked" | "expanded";
 
 export function App() {
   const {
@@ -52,7 +54,7 @@ export function App() {
 
   const [themeModalOpen, setThemeModalOpen] = useState(false);
   const [agentHooksModalOpen, setAgentHooksModalOpen] = useState(false);
-  const [gitPanelMode, setGitPanelMode] = useState<GitPanelMode>("closed");
+  const [gitPanelOpen, setGitPanelOpen] = useState(false);
   const [emojiProject, setEmojiProject] = useState<Project | null>(null);
   const [createWtProject, setCreateWtProject] = useState<Project | null>(null);
   const [removeWtTarget, setRemoveWtTarget] = useState<{
@@ -125,11 +127,7 @@ export function App() {
   }, []);
 
   const handleCloseGitPanel = useCallback(() => {
-    setGitPanelMode("closed");
-  }, []);
-
-  const handleToggleGitPanelExpand = useCallback(() => {
-    setGitPanelMode((mode) => (mode === "expanded" ? "docked" : "expanded"));
+    setGitPanelOpen(false);
   }, []);
 
   // Listen for structured lifecycle events emitted by Rust's local agent hook server.
@@ -189,7 +187,6 @@ export function App() {
       }
 
       if (shortcut.type === "openProjectFilter") {
-        // A programmatic click (detail 0) opens the menu with the project list expanded.
         const button = document.getElementById(PROJECT_FILTER_BUTTON_ID);
         if (button) {
           e.preventDefault();
@@ -226,6 +223,7 @@ export function App() {
         case "newTab":
           e.preventDefault();
           e.stopPropagation();
+          setGitPanelOpen(false);
           store.createTab(wsPath);
           break;
         case "closeTab": {
@@ -240,16 +238,19 @@ export function App() {
         case "prevTab":
           e.preventDefault();
           e.stopPropagation();
+          setGitPanelOpen(false);
           store.cycleActiveWorkspaceTab(-1);
           break;
         case "nextTab":
           e.preventDefault();
           e.stopPropagation();
+          setGitPanelOpen(false);
           store.cycleActiveWorkspaceTab(1);
           break;
         case "selectTab":
           e.preventDefault();
           e.stopPropagation();
+          setGitPanelOpen(false);
           store.selectActiveWorkspaceTabByIndex(shortcut.index);
           break;
       }
@@ -297,6 +298,7 @@ export function App() {
   }, [activeWorkspacePath, projects, repoInfoByProjectId]);
 
   const activeProjectId = activeWorkspaceMeta?.projectId ?? null;
+  const isGitRepo = Boolean(activeWorkspaceMeta?.isGitRepo);
 
   const handleRefreshActiveRepo = useCallback(() => {
     if (activeProjectId) {
@@ -305,19 +307,17 @@ export function App() {
   }, [activeProjectId]);
 
   const handleToggleGitPanel = useCallback(() => {
-    const opening = gitPanelMode === "closed";
-    setGitPanelMode(opening ? "docked" : "closed");
-    if (opening && activeProjectId) {
-      void useAppStore.getState().refreshProjectGit(activeProjectId);
-    }
-  }, [activeProjectId, gitPanelMode]);
+    if (!isGitRepo) return;
+    setGitPanelOpen((open) => {
+      const opening = !open;
+      if (opening && activeProjectId) {
+        void useAppStore.getState().refreshProjectGit(activeProjectId);
+      }
+      return opening;
+    });
+  }, [activeProjectId, isGitRepo]);
 
-  const showGitPanel =
-    gitPanelMode !== "closed" &&
-    Boolean(activeWorkspacePath) &&
-    Boolean(activeWorkspaceMeta?.isGitRepo);
-  const gitPanelExpanded = gitPanelMode === "expanded";
-  const hideTerminalForGit = showGitPanel && gitPanelExpanded;
+  const showGitPanel = gitPanelOpen && Boolean(activeWorkspacePath) && isGitRepo;
 
   const activeWorkspaceTabs = activeWorkspacePath
     ? (tabsByWorkspace[activeWorkspacePath] ?? EMPTY_TABS)
@@ -337,85 +337,112 @@ export function App() {
   }
 
   return (
-    <div className="flex h-full w-full overflow-hidden bg-app text-fg">
-      {!sidebarCollapsed && (
-        <Sidebar
+    <div className="flex h-full w-full flex-col overflow-hidden bg-app text-fg">
+      <TitleBar
+        workspaceName={activeWorkspaceMeta?.name ?? null}
+        workspaceEmoji={activeWorkspaceMeta?.emoji ?? null}
+        branchName={activeWorkspaceMeta?.branch ?? null}
+        isGitRepo={isGitRepo}
+        sidebarCollapsed={sidebarCollapsed}
+        gitPanelOpen={showGitPanel}
+        onToggleGitPanel={handleToggleGitPanel}
+        onAddProject={handleAddProject}
+      />
+
+      <div className="flex min-h-0 flex-1 overflow-hidden">
+        <ActivityBar
+          sidebarCollapsed={sidebarCollapsed}
+          isGitRepo={isGitRepo}
+          gitPanelOpen={showGitPanel}
+          onToggleGitPanel={handleToggleGitPanel}
           onAddProject={handleAddProject}
-          onOpenThemeModal={handleOpenThemeModal}
           onOpenAgentHooksModal={handleOpenAgentHooksModal}
-          onOpenEmojiPicker={handleOpenEmojiPicker}
-          onOpenCreateWorktree={handleOpenCreateWorktree}
-          onOpenRemoveWorktree={handleOpenRemoveWorktree}
+          onOpenThemeModal={handleOpenThemeModal}
         />
-      )}
 
-      <main className="relative flex min-w-0 flex-1 flex-col bg-app">
-        {!activeWorkspacePath ? (
-          <>
-            {sidebarCollapsed && (
-              <div
-                data-tauri-drag-region
-                className="flex h-11 shrink-0 items-center border-b border-line-subtle bg-header pl-[76px] pr-2"
-              >
-                <SidebarToggleButton collapsed={true} />
-              </div>
-            )}
-            <EmptyState onAddProject={handleAddProject} />
-          </>
-        ) : (
-          <>
-            <TabBar
-              workspaceName={activeWorkspaceMeta?.name ?? ""}
-              workspaceEmoji={activeWorkspaceMeta?.emoji ?? null}
-              workspacePath={activeWorkspacePath}
-              branchName={activeWorkspaceMeta?.branch ?? null}
-              sidebarCollapsed={sidebarCollapsed}
-              gitPanelOpen={showGitPanel}
-              onToggleGitPanel={handleToggleGitPanel}
-              tabs={activeWorkspaceTabs}
-              activeTabId={activeTabId}
-            />
-
-            <div className="relative flex min-h-0 flex-1 overflow-hidden">
-              {!hideTerminalForGit && (
-                <div className="relative min-h-0 min-w-0 flex-1">
-                  {activeTab ? (
-                    <TerminalViewport tab={activeTab} />
-                  ) : (
-                    <div className="flex h-full w-full flex-col items-center justify-center gap-3 text-xs text-fg-muted">
-                      <Terminal className="h-7 w-7 text-fg-muted" />
-                      <p>No terminal tabs open in this workspace.</p>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          useAppStore.getState().createTab(activeWorkspacePath)
-                        }
-                        className="inline-flex items-center gap-1.5 rounded-lg bg-accent-soft px-3 py-1.5 font-medium text-accent-text transition hover:bg-accent-soft-hover"
-                      >
-                        <Plus className="h-3.5 w-3.5" />
-                        Open terminal (⌘T)
-                      </button>
-                    </div>
-                  )}
-                </div>
-              )}
-
-              {showGitPanel && (
-                <GitPanel
-                  workspacePath={activeWorkspacePath}
-                  branchName={activeWorkspaceMeta?.branch ?? null}
-                  expanded={gitPanelExpanded}
-                  onToggleExpand={handleToggleGitPanelExpand}
-                  onRefreshRepo={handleRefreshActiveRepo}
-                  onClose={handleCloseGitPanel}
-                />
-              )}
-            </div>
-          </>
+        {!sidebarCollapsed && (
+          <Sidebar
+            onAddProject={handleAddProject}
+            onOpenEmojiPicker={handleOpenEmojiPicker}
+            onOpenCreateWorktree={handleOpenCreateWorktree}
+            onOpenRemoveWorktree={handleOpenRemoveWorktree}
+          />
         )}
 
-        <Toast />
-      </main>
+        <main className="relative flex min-w-0 flex-1 flex-col bg-app">
+          {!activeWorkspacePath ? (
+            <EmptyState
+              onAddProject={handleAddProject}
+              onOpenThemeModal={handleOpenThemeModal}
+              onOpenAgentHooksModal={handleOpenAgentHooksModal}
+            />
+          ) : (
+            <>
+              <TabBar
+                workspacePath={activeWorkspacePath}
+                branchName={activeWorkspaceMeta?.branch ?? null}
+                isGitRepo={isGitRepo}
+                gitPanelOpen={showGitPanel}
+                onToggleGitPanel={handleToggleGitPanel}
+                onFocusTerminal={handleCloseGitPanel}
+                tabs={activeWorkspaceTabs}
+                activeTabId={activeTabId}
+              />
+
+              <div className="relative flex min-h-0 flex-1 overflow-hidden">
+                {showGitPanel ? (
+                  <GitPanel
+                    workspacePath={activeWorkspacePath}
+                    branchName={activeWorkspaceMeta?.branch ?? null}
+                    onRefreshRepo={handleRefreshActiveRepo}
+                    onClose={handleCloseGitPanel}
+                  />
+                ) : (
+                  <div className="relative min-h-0 min-w-0 flex-1">
+                    {activeTab ? (
+                      <TerminalViewport tab={activeTab} />
+                    ) : (
+                      <div className="flex h-full w-full flex-col items-center justify-center gap-3 bg-terminal text-xs text-fg-muted">
+                        <Terminal
+                          className="h-8 w-8 text-fg-muted/50"
+                          strokeWidth={1.4}
+                        />
+                        <p>No terminal tabs open in this workspace.</p>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            useAppStore
+                              .getState()
+                              .createTab(activeWorkspacePath)
+                          }
+                          className="inline-flex items-center gap-1.5 rounded-[2px] bg-accent px-3 py-1.5 text-xs font-medium text-accent-fg transition hover:bg-accent-hover"
+                        >
+                          <Plus className="h-3.5 w-3.5" />
+                          New Terminal (⌘T)
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            </>
+          )}
+
+          <Toast />
+        </main>
+      </div>
+
+      <StatusBar
+        workspaceName={activeWorkspaceMeta?.name ?? null}
+        branchName={activeWorkspaceMeta?.branch ?? null}
+        isGitRepo={isGitRepo}
+        tabCount={activeWorkspaceTabs.length}
+        activeTab={activeTab}
+        onToggleGitPanel={handleToggleGitPanel}
+        onOpenAgentHooksModal={handleOpenAgentHooksModal}
+        onOpenThemeModal={handleOpenThemeModal}
+        onAddProject={handleAddProject}
+      />
 
       {themeModalOpen && <ThemeModal onClose={handleCloseThemeModal} />}
 

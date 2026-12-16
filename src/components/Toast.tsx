@@ -1,3 +1,4 @@
+import { Info } from "lucide-react";
 import { useAppStore } from "../store/useAppStore";
 
 export function Toast() {
@@ -5,8 +6,9 @@ export function Toast() {
   if (!toast) return null;
 
   return (
-    <div className="pointer-events-none absolute bottom-4 right-4 z-40 rounded-lg border border-line bg-surface/95 px-3.5 py-2 text-xs text-fg shadow-xl">
-      {toast}
+    <div className="pointer-events-none absolute right-3 bottom-3 z-40 flex max-w-sm items-center gap-2 rounded-[4px] border border-line bg-surface px-3 py-2 text-[12px] text-fg shadow-2xl">
+      <Info className="h-3.5 w-3.5 shrink-0 text-accent-icon" />
+      <span className="leading-snug">{toast}</span>
     </div>
   );
 }

@@ -1,4 +1,10 @@
-export type ThemeId = "midnight" | "obsidian" | "nordic" | "paper";
+export type ThemeId =
+  | "vscode-dark"
+  | "vscode-light"
+  | "midnight"
+  | "obsidian"
+  | "nordic"
+  | "paper";
 
 export interface Project {
   id: string;

@@ -34,18 +34,18 @@ export const TerminalViewport = memo(function TerminalViewport({
         className="min-h-0 flex-1 overflow-hidden pt-2 pr-2.5 pb-1.5 pl-3"
       />
       {tab.status === "exited" && (
-        <div className="flex items-center justify-between border-t border-line-subtle bg-header px-4 py-2 text-xs text-fg-muted">
+        <div className="flex items-center justify-between border-t border-line-subtle bg-header px-3 py-1.5 text-[12px] text-fg-muted">
           <span>
-            Shell exited
-            {tab.exitCode !== null ? ` (code ${tab.exitCode})` : ""}.
+            Terminal process exited
+            {tab.exitCode !== null ? ` with code ${tab.exitCode}` : ""}.
           </span>
           <button
             type="button"
             onClick={handleRestart}
-            className="inline-flex items-center gap-1.5 rounded-md bg-accent-soft px-2.5 py-1 font-medium text-accent-text transition hover:bg-accent-soft-hover"
+            className="inline-flex items-center gap-1.5 rounded-[2px] bg-accent px-2.5 py-1 text-[11.5px] font-medium text-accent-fg transition hover:bg-accent-hover"
           >
-            <RotateCw className="h-3.5 w-3.5" />
-            Restart terminal
+            <RotateCw className="h-3 w-3" />
+            Restart Terminal
           </button>
         </div>
       )}

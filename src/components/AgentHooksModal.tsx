@@ -93,7 +93,7 @@ export function AgentHooksModal({ onClose }: AgentHooksModalProps) {
               return (
                 <div
                   key={agent.id}
-                  className="flex items-center justify-between gap-3 rounded-lg border border-line-subtle bg-input px-3 py-2.5"
+                  className="flex items-center justify-between gap-3 rounded-[4px] border border-line-subtle bg-input/60 px-3 py-2.5"
                 >
                   <div className="min-w-0 flex-1">
                     <div className="flex items-center gap-2">
@@ -123,10 +123,10 @@ export function AgentHooksModal({ onClose }: AgentHooksModalProps) {
                     type="button"
                     disabled={busyAgentId !== null}
                     onClick={() => handleToggle(agent.id, agent.installed)}
-                    className={`inline-flex shrink-0 items-center gap-1.5 rounded-md px-2.5 py-1.5 text-xs font-medium transition disabled:opacity-50 ${
+                    className={`inline-flex shrink-0 items-center gap-1.5 rounded-[2px] px-2.5 py-1 text-xs font-medium transition disabled:opacity-50 ${
                       agent.installed
-                        ? "border border-line bg-surface text-fg-muted hover:border-danger-text/40 hover:bg-danger-soft hover:text-danger-text"
-                        : "bg-accent-soft text-accent-text hover:bg-accent-soft-hover"
+                        ? "border border-line bg-surface text-fg-secondary hover:border-danger-text/40 hover:bg-danger-soft hover:text-danger-text"
+                        : "bg-accent text-accent-fg hover:bg-accent-hover"
                     }`}
                   >
                     {isBusy ? (
@@ -144,7 +144,7 @@ export function AgentHooksModal({ onClose }: AgentHooksModalProps) {
           </div>
         )}
 
-        <div className="rounded-lg border border-line-subtle bg-surface px-3 py-2.5 text-[11px] leading-relaxed text-fg-muted">
+        <div className="rounded-[4px] border border-line-subtle bg-header/70 px-3 py-2.5 text-[11px] leading-relaxed text-fg-muted">
           <div className="font-medium text-fg-secondary">
             Automatic fallback enabled
           </div>
@@ -159,7 +159,7 @@ export function AgentHooksModal({ onClose }: AgentHooksModalProps) {
           <button
             type="button"
             onClick={onClose}
-            className="rounded-lg px-3 py-1.5 text-xs font-medium text-fg-muted hover:bg-surface-hover hover:text-fg"
+            className="rounded-[2px] border border-line bg-surface px-3 py-1.5 text-xs font-medium text-fg transition hover:bg-surface-hover"
           >
             Close
           </button>

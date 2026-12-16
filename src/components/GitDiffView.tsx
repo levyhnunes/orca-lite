@@ -27,46 +27,39 @@ interface FileStatusBadgeProps {
 
 const STATUS_STYLE: Record<
   GitFileStatus,
-  { border: string; text: string; symbol: string; label: string }
+  { text: string; symbol: string; label: string }
 > = {
   modified: {
-    border: "border-amber-500/60 bg-amber-500/10",
     text: "text-amber-500",
-    symbol: "•",
+    symbol: "M",
     label: "Modified",
   },
   added: {
-    border: "border-emerald-500/60 bg-emerald-500/10",
     text: "text-emerald-500",
-    symbol: "+",
+    symbol: "A",
     label: "Added",
   },
   untracked: {
-    border: "border-emerald-500/60 bg-emerald-500/10",
     text: "text-emerald-500",
-    symbol: "+",
-    label: "New file (untracked)",
+    symbol: "U",
+    label: "Untracked",
   },
   deleted: {
-    border: "border-red-500/60 bg-red-500/10",
     text: "text-red-500",
-    symbol: "−",
+    symbol: "D",
     label: "Deleted",
   },
   renamed: {
-    border: "border-sky-500/60 bg-sky-500/10",
     text: "text-sky-500",
-    symbol: "→",
+    symbol: "R",
     label: "Renamed",
   },
   copied: {
-    border: "border-sky-500/60 bg-sky-500/10",
     text: "text-sky-500",
     symbol: "C",
     label: "Copied",
   },
   conflicted: {
-    border: "border-orange-500/70 bg-orange-500/15",
     text: "text-orange-500",
     symbol: "!",
     label: "Conflicted",
@@ -110,7 +103,7 @@ export const FileStatusBadge = memo(function FileStatusBadge({
   return (
     <span
       title={`${meta.label}${stageHint}`}
-      className={`inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-[3px] border font-mono text-[11px] font-bold leading-none ${meta.border} ${meta.text}`}
+      className={`inline-flex w-3.5 shrink-0 items-center justify-center font-mono text-[11px] font-semibold leading-none ${meta.text}`}
     >
       {meta.symbol}
     </span>
@@ -151,15 +144,23 @@ export const GitFileList = memo(function GitFileList({
             type="button"
             onClick={() => onSelect(file)}
             title={title}
-            className={`flex w-full items-center gap-2 px-2.5 py-1.5 text-left text-xs transition ${
+            className={`flex h-[24px] w-full items-center gap-2 px-2.5 text-left text-[12px] transition-colors ${
               isSelected
-                ? "bg-accent-soft text-fg"
+                ? "bg-list-active text-list-active-fg"
                 : "text-fg-secondary hover:bg-surface-hover hover:text-fg"
             }`}
           >
             <span className="min-w-0 flex-1 truncate">
-              {dir && <span className="text-fg-muted">{dir}</span>}
               <span className="font-medium">{name}</span>
+              {dir && (
+                <span
+                  className={`ml-1.5 text-[11px] ${
+                    isSelected ? "text-list-active-fg/70" : "text-fg-muted"
+                  }`}
+                >
+                  {dir.replace(/\/$/, "")}
+                </span>
+              )}
             </span>
 
             {file.staged && (
@@ -167,7 +168,7 @@ export const GitFileList = memo(function GitFileList({
                 title={
                   file.unstaged ? "Partially staged" : "Staged for commit"
                 }
-                className="shrink-0 rounded bg-emerald-500/15 px-1 py-px font-mono text-[9px] font-semibold uppercase text-emerald-500"
+                className="shrink-0 rounded-[2px] bg-emerald-500/15 px-1 py-px font-mono text-[9px] font-semibold uppercase text-emerald-500"
               >
                 S
               </span>
@@ -273,7 +274,7 @@ export const GitDiffView = memo(function GitDiffView({
 
   return (
     <div className="flex h-full min-w-0 flex-col bg-app">
-      <div className="flex h-9 shrink-0 items-center justify-between gap-2 border-b border-line-subtle bg-header px-3 text-xs">
+      <div className="flex h-[26px] shrink-0 items-center justify-between gap-2 border-b border-line-subtle bg-header px-3 text-[11.5px]">
         <div
           className="min-w-0 flex-1 truncate font-mono text-[11.5px]"
           title={file.oldPath ? `${file.oldPath} → ${file.path}` : file.path}

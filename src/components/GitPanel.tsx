@@ -15,8 +15,6 @@ import {
   GitCommitHorizontal,
   History,
   Loader2,
-  Maximize2,
-  Minimize2,
   RefreshCw,
   X,
 } from "lucide-react";
@@ -28,7 +26,6 @@ import {
   gitPendingChanges,
   gitWorkingDiff,
 } from "../lib/tauri";
-import { useHorizontalResize } from "../lib/useHorizontalResize";
 import type {
   GitCommitDetail,
   GitCommitSummary,
@@ -40,7 +37,6 @@ import { GitDiffView, GitFileList } from "./GitDiffView";
 type GitPanelTab = "changes" | "history";
 
 const COMMITS_PAGE_SIZE = 50;
-const MIN_PANEL_WIDTH = 400;
 
 class LruCache<K, V> {
   private map = new Map<K, V>();
@@ -98,16 +94,20 @@ const CommitRow = memo(function CommitRow({
       type="button"
       onClick={() => onSelect(commit.hash)}
       title={tooltip}
-      className={`flex w-full flex-col gap-1 border-b border-line-subtle/60 px-2.5 py-2 text-left transition ${
+      className={`flex w-full flex-col gap-0.5 border-b border-line-subtle/60 px-2.5 py-1.5 text-left transition-colors ${
         isSelected
-          ? "bg-accent-soft text-fg"
+          ? "bg-list-active text-list-active-fg"
           : "text-fg-secondary hover:bg-surface-hover hover:text-fg"
       }`}
     >
-      <span className="line-clamp-2 text-xs font-medium leading-snug">
+      <span className="line-clamp-2 text-[12px] font-medium leading-snug">
         {commit.subject}
       </span>
-      <span className="flex items-center gap-1 truncate text-[10.5px] text-fg-muted">
+      <span
+        className={`flex items-center gap-1 truncate text-[10.5px] ${
+          isSelected ? "text-list-active-fg/75" : "text-fg-muted"
+        }`}
+      >
         <span className="truncate">{commit.author}</span>
         <span>•</span>
         <span className="shrink-0">{relativeTime}</span>
@@ -121,8 +121,6 @@ interface GitPanelContentProps {
   branchName: string | null;
   activeTab: GitPanelTab;
   onChangeTab: (tab: GitPanelTab) => void;
-  expanded: boolean;
-  onToggleExpand: () => void;
   onRefreshRepo: () => void;
   onClose: () => void;
 }
@@ -132,8 +130,6 @@ const GitPanelContent = memo(function GitPanelContent({
   branchName,
   activeTab,
   onChangeTab,
-  expanded,
-  onToggleExpand,
   onRefreshRepo,
   onClose,
 }: GitPanelContentProps) {
@@ -452,23 +448,23 @@ const GitPanelContent = memo(function GitPanelContent({
 
   return (
     <>
-      {/* Panel header: GitHub Desktop-style tabs + actions */}
-      <div className="flex h-10 shrink-0 select-none items-center justify-between gap-2 border-b border-line-subtle bg-header px-2.5">
-        <div className="flex items-center gap-1">
+      {/* Panel header: VS Code Panel-style underlined tabs + actions */}
+      <div className="flex h-[35px] shrink-0 select-none items-stretch justify-between gap-2 border-b border-line-subtle bg-header px-2">
+        <div className="flex items-stretch gap-3 pl-1">
           <button
             type="button"
             onClick={() => onChangeTab("changes")}
-            className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-medium transition ${
+            className={`relative inline-flex items-center gap-1.5 border-b-[2px] text-[11px] font-medium uppercase tracking-[0.04em] transition-colors ${
               activeTab === "changes"
-                ? "bg-accent-soft text-accent-text ring-1 ring-inset ring-accent-ring"
-                : "text-fg-muted hover:bg-surface-hover hover:text-fg"
+                ? "border-accent text-fg"
+                : "border-transparent text-fg-muted hover:text-fg"
             }`}
           >
             <span>Changes</span>
             <span
-              className={`rounded-full px-1.5 py-px font-mono text-[10px] ${
-                activeTab === "changes"
-                  ? "bg-accent/20 text-accent-text"
+              className={`rounded-full px-1.5 py-px font-mono text-[10px] leading-tight ${
+                activeTab === "changes" && pendingFiles.length > 0
+                  ? "bg-accent text-accent-fg"
                   : "bg-badge text-fg-muted"
               }`}
             >
@@ -479,22 +475,22 @@ const GitPanelContent = memo(function GitPanelContent({
           <button
             type="button"
             onClick={() => onChangeTab("history")}
-            className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-medium transition ${
+            className={`relative inline-flex items-center gap-1.5 border-b-[2px] text-[11px] font-medium uppercase tracking-[0.04em] transition-colors ${
               activeTab === "history"
-                ? "bg-accent-soft text-accent-text ring-1 ring-inset ring-accent-ring"
-                : "text-fg-muted hover:bg-surface-hover hover:text-fg"
+                ? "border-accent text-fg"
+                : "border-transparent text-fg-muted hover:text-fg"
             }`}
           >
-            <History className="h-3.5 w-3.5" />
+            <History className="h-3 w-3" />
             <span>History</span>
           </button>
         </div>
 
-        <div className="flex items-center gap-1">
+        <div className="flex items-center gap-0.5">
           {branchName && (
             <span
               title={branchName}
-              className="hidden max-w-[140px] items-center gap-1 truncate pr-1 font-mono text-[11px] text-fg-muted lg:inline-flex"
+              className="hidden max-w-[140px] items-center gap-1 truncate pr-1.5 font-mono text-[11px] text-fg-muted lg:inline-flex"
             >
               <GitBranch className="h-3 w-3 shrink-0" />
               <span className="truncate">{branchName}</span>
@@ -504,7 +500,7 @@ const GitPanelContent = memo(function GitPanelContent({
             type="button"
             onClick={handleRefresh}
             title="Refresh changes and history"
-            className="flex h-6 w-6 items-center justify-center rounded-md text-fg-muted transition hover:bg-surface-hover hover:text-fg"
+            className="flex h-6 w-6 items-center justify-center rounded-[3px] text-fg-muted transition hover:bg-surface-hover hover:text-fg"
           >
             <RefreshCw
               className={`h-3.5 w-3.5 ${isRefreshing ? "animate-spin" : ""}`}
@@ -512,25 +508,9 @@ const GitPanelContent = memo(function GitPanelContent({
           </button>
           <button
             type="button"
-            onClick={onToggleExpand}
-            title={
-              expanded
-                ? "Restore split view with terminal"
-                : "Expand to full view"
-            }
-            className="flex h-6 w-6 items-center justify-center rounded-md text-fg-muted transition hover:bg-surface-hover hover:text-fg"
-          >
-            {expanded ? (
-              <Minimize2 className="h-3.5 w-3.5" />
-            ) : (
-              <Maximize2 className="h-3.5 w-3.5" />
-            )}
-          </button>
-          <button
-            type="button"
             onClick={onClose}
-            title="Close Git panel"
-            className="flex h-6 w-6 items-center justify-center rounded-md text-fg-muted transition hover:bg-surface-hover hover:text-fg"
+            title="Close Source Control view"
+            className="flex h-6 w-6 items-center justify-center rounded-[3px] text-fg-muted transition hover:bg-surface-hover hover:text-fg"
           >
             <X className="h-3.5 w-3.5" />
           </button>
@@ -540,12 +520,8 @@ const GitPanelContent = memo(function GitPanelContent({
       {/* Body: active tab's left column(s) + single shared DiffViewer */}
       <div className="flex min-h-0 flex-1 overflow-hidden">
         {activeTab === "changes" ? (
-          <div
-            className={`flex shrink-0 flex-col border-r border-line-subtle bg-sidebar ${
-              expanded ? "w-72" : "w-56"
-            }`}
-          >
-            <div className="flex h-9 shrink-0 items-center justify-between border-b border-line-subtle px-3 text-[11px] font-medium text-fg-muted">
+          <div className="flex w-72 shrink-0 flex-col border-r border-line-subtle bg-sidebar">
+            <div className="flex h-[26px] shrink-0 items-center justify-between border-b border-line-subtle px-2.5 text-[10.5px] font-semibold uppercase tracking-[0.04em] text-fg-muted">
               <span>
                 {pendingLoading
                   ? "Loading..."
@@ -577,12 +553,8 @@ const GitPanelContent = memo(function GitPanelContent({
           /* Commits + Commit files: stacked below 660px container width, side-by-side above (zero JS re-render on drag) */
           <div className="flex w-56 shrink-0 flex-col overflow-hidden border-r border-line-subtle bg-sidebar @[660px]:w-auto @[660px]:flex-row @[660px]:border-r-0">
             {/* Column 1: Commits list */}
-            <div
-              className={`flex min-h-0 flex-1 flex-col border-b border-line-subtle @[660px]:flex-none @[660px]:border-r @[660px]:border-b-0 ${
-                expanded ? "@[660px]:w-64" : "@[660px]:w-52"
-              }`}
-            >
-              <div className="flex h-9 shrink-0 items-center justify-between border-b border-line-subtle px-3 text-[11px] font-medium text-fg-muted">
+            <div className="flex min-h-0 flex-1 flex-col border-b border-line-subtle @[660px]:w-64 @[660px]:flex-none @[660px]:border-r @[660px]:border-b-0">
+              <div className="flex h-[26px] shrink-0 items-center justify-between border-b border-line-subtle px-2.5 text-[10.5px] font-semibold uppercase tracking-[0.04em] text-fg-muted">
                 <span>Commits</span>
                 {commits.length > 0 && (
                   <span className="font-mono text-[10px]">
@@ -622,7 +594,7 @@ const GitPanelContent = memo(function GitPanelContent({
                         type="button"
                         disabled={commitsLoadingMore}
                         onClick={handleLoadMoreCommits}
-                        className="flex w-full items-center justify-center gap-1.5 rounded-md border border-line bg-surface px-2 py-1.5 text-[11px] font-medium text-fg-secondary transition hover:bg-surface-hover hover:text-fg disabled:opacity-50"
+                        className="flex w-full items-center justify-center gap-1.5 rounded-[2px] border border-line bg-surface px-2 py-1.5 text-[11px] font-medium text-fg-secondary transition hover:bg-surface-hover hover:text-fg disabled:opacity-50"
                       >
                         {commitsLoadingMore && (
                           <Loader2 className="h-3 w-3 animate-spin" />
@@ -636,11 +608,7 @@ const GitPanelContent = memo(function GitPanelContent({
             </div>
 
             {/* Column 2: Selected commit header + changed files */}
-            <div
-              className={`flex min-h-0 flex-1 flex-col @[660px]:flex-none @[660px]:border-r @[660px]:border-line-subtle ${
-                expanded ? "@[660px]:w-64" : "@[660px]:w-52"
-              }`}
-            >
+            <div className="flex min-h-0 flex-1 flex-col @[660px]:w-64 @[660px]:flex-none @[660px]:border-r @[660px]:border-line-subtle">
               {selectedCommit ? (
                 <>
                   <div className="shrink-0 border-b border-line-subtle bg-header/70 px-2.5 py-2">
@@ -722,8 +690,6 @@ const GitPanelContent = memo(function GitPanelContent({
 interface GitPanelProps {
   workspacePath: string;
   branchName: string | null;
-  expanded: boolean;
-  onToggleExpand: () => void;
   onRefreshRepo: () => void;
   onClose: () => void;
 }
@@ -731,33 +697,10 @@ interface GitPanelProps {
 export const GitPanel = memo(function GitPanel({
   workspacePath,
   branchName,
-  expanded,
-  onToggleExpand,
   onRefreshRepo,
   onClose,
 }: GitPanelProps) {
   const [activeTab, setActiveTab] = useState<GitPanelTab>("changes");
-  const [panelWidth, setPanelWidth] = useState<number>(() =>
-    Math.max(
-      MIN_PANEL_WIDTH,
-      Math.min(820, Math.round(window.innerWidth * 0.54)),
-    ),
-  );
-  const panelRef = useRef<HTMLElement | null>(null);
-
-  const clampPanelWidth = useCallback((rawWidth: number) => {
-    const parentWidth =
-      panelRef.current?.parentElement?.clientWidth ?? window.innerWidth;
-    const maxWidth = Math.max(MIN_PANEL_WIDTH, Math.round(parentWidth * 0.82));
-    return Math.max(MIN_PANEL_WIDTH, Math.min(maxWidth, rawWidth));
-  }, []);
-
-  const resizeHandlers = useHorizontalResize({
-    targetRef: panelRef,
-    edge: "left",
-    clampWidth: clampPanelWidth,
-    onCommit: setPanelWidth,
-  });
 
   const handleKeyDown = useCallback(
     (e: ReactKeyboardEvent<HTMLElement>) => {
@@ -771,35 +714,16 @@ export const GitPanel = memo(function GitPanel({
 
   return (
     <aside
-      ref={panelRef}
       tabIndex={-1}
       onKeyDown={handleKeyDown}
-      style={
-        expanded ? undefined : { width: `${panelWidth}px`, maxWidth: "82%" }
-      }
-      className={
-        expanded
-          ? "@container relative flex h-full min-w-0 flex-1 flex-col bg-surface outline-none"
-          : "@container relative flex h-full shrink-0 flex-col border-l border-line-subtle bg-surface outline-none"
-      }
+      className="@container relative flex h-full min-w-0 flex-1 flex-col bg-surface outline-none"
     >
-      {/* Left resize handle (only when docked side-by-side) */}
-      {!expanded && (
-        <div
-          {...resizeHandlers}
-          title="Drag to resize"
-          className="absolute top-0 bottom-0 -left-1 z-20 w-2 cursor-col-resize transition-colors hover:bg-accent/40 active:bg-accent/60"
-        />
-      )}
-
       <GitPanelContent
         key={workspacePath}
         workspacePath={workspacePath}
         branchName={branchName}
         activeTab={activeTab}
         onChangeTab={setActiveTab}
-        expanded={expanded}
-        onToggleExpand={onToggleExpand}
         onRefreshRepo={onRefreshRepo}
         onClose={onClose}
       />

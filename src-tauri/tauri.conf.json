@@ -21,7 +21,7 @@
         "resizable": true,
         "titleBarStyle": "Overlay",
         "hiddenTitle": true,
-        "backgroundColor": "#0d1015"
+        "backgroundColor": "#181818"
       }
     ],
     "security": {

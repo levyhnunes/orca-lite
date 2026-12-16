@@ -92,14 +92,14 @@ export function ProjectEmojiModal({
               value={customInput}
               onChange={handleInputChange}
               placeholder="Pick or paste an emoji..."
-              className="min-w-0 flex-1 rounded-lg border border-line bg-input px-3 py-2 text-xs text-fg outline-none focus:border-accent"
+              className="min-w-0 flex-1 rounded-[2px] border border-line bg-input px-2.5 py-1.5 text-xs text-fg outline-none focus:border-accent"
             />
             <button
               type="button"
               onMouseDown={(e) => e.preventDefault()}
               onClick={handleOpenNativePicker}
               title="Open system emoji picker (⌃⌘Space)"
-              className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-line bg-input px-2.5 py-2 text-xs font-medium text-fg-secondary transition hover:border-accent-ring hover:bg-surface-hover hover:text-fg"
+              className="inline-flex shrink-0 items-center gap-1.5 rounded-[2px] border border-line bg-surface px-2.5 py-1.5 text-xs font-medium text-fg-secondary transition hover:border-line-strong hover:bg-surface-hover hover:text-fg"
             >
               <SmilePlus className="h-3.5 w-3.5 text-amber-500" />
               Open picker
@@ -107,7 +107,7 @@ export function ProjectEmojiModal({
             <button
               type="submit"
               disabled={!previewEmoji}
-              className="shrink-0 rounded-lg bg-accent px-3 py-2 text-xs font-semibold text-accent-fg transition hover:bg-accent-hover disabled:cursor-not-allowed disabled:opacity-50"
+              className="shrink-0 rounded-[2px] bg-accent px-3 py-1.5 text-xs font-medium text-accent-fg transition hover:bg-accent-hover disabled:cursor-not-allowed disabled:opacity-50"
             >
               Apply
             </button>
@@ -127,10 +127,10 @@ export function ProjectEmojiModal({
                   type="button"
                   onClick={() => handlePickPreset(emoji)}
                   title={`Use ${emoji}`}
-                  className={`flex h-9 items-center justify-center rounded-lg text-base transition ${
+                  className={`flex h-9 items-center justify-center rounded-[3px] text-base transition ${
                     isSelected
-                      ? "bg-accent-soft ring-1 ring-inset ring-accent-ring"
-                      : "bg-input hover:bg-surface-hover"
+                      ? "bg-accent-soft ring-1 ring-inset ring-accent"
+                      : "bg-input/60 hover:bg-surface-hover"
                   }`}
                 >
                   {emoji}
@@ -145,7 +145,7 @@ export function ProjectEmojiModal({
             <button
               type="button"
               onClick={handleRemove}
-              className="inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium text-danger-text transition hover:bg-danger-soft"
+              className="inline-flex items-center gap-1.5 rounded-[2px] px-2.5 py-1.5 text-xs font-medium text-danger-text transition hover:bg-danger-soft"
             >
               <Trash2 className="h-3.5 w-3.5" />
               Remove emoji
@@ -157,7 +157,7 @@ export function ProjectEmojiModal({
           <button
             type="button"
             onClick={onClose}
-            className="rounded-lg px-3 py-1.5 text-xs font-medium text-fg-muted hover:bg-surface-hover hover:text-fg"
+            className="rounded-[2px] border border-line bg-surface px-3 py-1.5 text-xs font-medium text-fg transition hover:bg-surface-hover"
           >
             Close
           </button>

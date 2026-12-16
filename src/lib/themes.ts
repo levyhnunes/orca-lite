@@ -8,16 +8,74 @@ export interface AppTheme {
   terminal: ITheme;
 }
 
-export const DEFAULT_THEME_ID: ThemeId = "midnight";
+export const DEFAULT_THEME_ID: ThemeId = "vscode-dark";
 const TERMINAL_NATIVE_DEFAULT_THEME: ITheme = {};
 const THEME_STORAGE_KEY = "orca-lite.theme";
 const TERMINAL_DEFAULT_STORAGE_KEY = "orca-lite.terminalDefaultTheme";
 
 export const THEMES: readonly AppTheme[] = [
   {
+    id: "vscode-dark",
+    name: "Dark Modern",
+    description: "VS Code Dark Modern",
+    terminal: {
+      background: "#1f1f1f",
+      foreground: "#cccccc",
+      cursor: "#aeafad",
+      cursorAccent: "#1f1f1f",
+      selectionBackground: "#264f78",
+      selectionInactiveBackground: "#3a3d41",
+      black: "#000000",
+      red: "#cd3131",
+      green: "#0dbc79",
+      yellow: "#e5e510",
+      blue: "#2472c8",
+      magenta: "#bc3fbc",
+      cyan: "#11a8cd",
+      white: "#e5e5e5",
+      brightBlack: "#666666",
+      brightRed: "#f14c4c",
+      brightGreen: "#23d18b",
+      brightYellow: "#f5f543",
+      brightBlue: "#3b8eea",
+      brightMagenta: "#d670d6",
+      brightCyan: "#29b8db",
+      brightWhite: "#e5e5e5",
+    },
+  },
+  {
+    id: "vscode-light",
+    name: "Light Modern",
+    description: "VS Code Light Modern",
+    terminal: {
+      background: "#ffffff",
+      foreground: "#333333",
+      cursor: "#333333",
+      cursorAccent: "#ffffff",
+      selectionBackground: "#add6ff",
+      selectionInactiveBackground: "#e5ebf1",
+      black: "#000000",
+      red: "#cd3131",
+      green: "#107c10",
+      yellow: "#949800",
+      blue: "#0451a5",
+      magenta: "#bc05bc",
+      cyan: "#0598bc",
+      white: "#555555",
+      brightBlack: "#666666",
+      brightRed: "#cd3131",
+      brightGreen: "#14ce14",
+      brightYellow: "#b5ba00",
+      brightBlue: "#0451a5",
+      brightMagenta: "#bc05bc",
+      brightCyan: "#0598bc",
+      brightWhite: "#a5a5a5",
+    },
+  },
+  {
     id: "midnight",
     name: "Midnight",
-    description: "Default deep blue",
+    description: "Deep slate blue",
     terminal: {
       background: "#0d1015",
       foreground: "#e4e7ef",
@@ -140,12 +198,16 @@ export function isThemeId(value: unknown): value is ThemeId {
   return typeof value === "string" && Object.hasOwn(THEME_BY_ID, value);
 }
 
+export function getThemeById(id: ThemeId): AppTheme {
+  return THEME_BY_ID[id] ?? THEME_BY_ID[DEFAULT_THEME_ID];
+}
+
 export function resolveTerminalTheme(
   id: ThemeId,
   useDefault: boolean,
 ): ITheme {
   if (useDefault) return TERMINAL_NATIVE_DEFAULT_THEME;
-  return (THEME_BY_ID[id] ?? THEME_BY_ID[DEFAULT_THEME_ID]).terminal;
+  return getThemeById(id).terminal;
 }
 
 function readCachedThemePrefs(): {

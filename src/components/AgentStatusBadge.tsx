@@ -101,7 +101,7 @@ export const AgentStatusBadge = memo(function AgentStatusBadge({
       role="status"
       title={tooltip}
       aria-label={tooltip}
-      className={`inline-flex shrink-0 items-center gap-1 rounded-full px-1.5 py-0.5 text-[10px] font-medium leading-none ring-1 ring-inset ${config.toneClass} ${hideOnHover ? "group-hover:hidden" : ""}`}
+      className={`inline-flex shrink-0 items-center gap-1 rounded-[3px] px-1.5 py-0.5 text-[10px] font-medium leading-none ring-1 ring-inset ${config.toneClass} ${hideOnHover ? "group-hover:hidden" : ""}`}
     >
       {config.icon}
       <span>{label}</span>

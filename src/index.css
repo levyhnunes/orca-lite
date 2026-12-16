@@ -4,11 +4,22 @@
 @theme inline {
   --color-app: var(--bg-app);
   --color-terminal: var(--bg-terminal, var(--bg-app));
+  --color-titlebar: var(--bg-titlebar);
+  --color-activitybar: var(--bg-activitybar);
+  --color-statusbar: var(--bg-statusbar);
+  --color-statusbar-fg: var(--statusbar-fg);
+  --color-statusbar-badge: var(--bg-statusbar-badge);
+  --color-statusbar-badge-hover: var(--bg-statusbar-badge-hover);
+  --color-statusbar-badge-fg: var(--statusbar-badge-fg);
   --color-sidebar: var(--bg-sidebar);
   --color-header: var(--bg-header);
+  --color-tab-inactive: var(--bg-tab-inactive);
+  --color-tab-hover: var(--bg-tab-hover);
   --color-surface: var(--bg-surface);
   --color-surface-hover: var(--bg-surface-hover);
   --color-surface-active: var(--bg-surface-active);
+  --color-list-active: var(--bg-list-active);
+  --color-list-active-fg: var(--list-active-fg);
   --color-badge: var(--bg-badge);
   --color-input: var(--bg-input);
   --color-line-subtle: var(--line-subtle);
@@ -39,23 +50,140 @@
 }
 
 :root {
-  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "Segoe UI", sans-serif;
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", system-ui, sans-serif;
 }
 
+/* VS Code Dark Modern (Default) */
 :root,
+[data-theme="vscode-dark"] {
+  color-scheme: dark;
+
+  --bg-app: #1f1f1f;
+  --bg-terminal: var(--bg-app);
+  --bg-titlebar: #181818;
+  --bg-activitybar: #181818;
+  --bg-statusbar: #181818;
+  --statusbar-fg: #cccccc;
+  --bg-statusbar-badge: #0078d4;
+  --bg-statusbar-badge-hover: #026ec1;
+  --statusbar-badge-fg: #ffffff;
+  --bg-sidebar: #181818;
+  --bg-header: #181818;
+  --bg-tab-inactive: #181818;
+  --bg-tab-hover: #1f1f1f;
+  --bg-surface: #252526;
+  --bg-surface-hover: #2a2d2e;
+  --bg-surface-active: #1f1f1f;
+  --bg-list-active: #04395e;
+  --list-active-fg: #ffffff;
+  --bg-badge: #313131;
+  --bg-input: #313131;
+  --line-subtle: #2b2b2b;
+  --line-default: #3c3c3c;
+  --line-strong: #525252;
+  --text-primary: #cccccc;
+  --text-secondary: #bbbbbb;
+  --text-muted: #868686;
+  --accent: #0078d4;
+  --accent-hover: #026ec1;
+  --accent-fg: #ffffff;
+  --accent-soft: rgba(0, 120, 212, 0.2);
+  --accent-soft-hover: rgba(0, 120, 212, 0.3);
+  --accent-ring: #0078d4;
+  --accent-text: #4daafc;
+  --accent-icon: #3794ff;
+  --worktree-icon: #4ec9b0;
+  --danger-soft: rgba(241, 76, 76, 0.16);
+  --danger-text: #f48771;
+  --diff-add-bg: rgba(155, 185, 85, 0.16);
+  --diff-add-gutter: rgba(155, 185, 85, 0.24);
+  --diff-add-text: #89d185;
+  --diff-del-bg: rgba(255, 0, 0, 0.16);
+  --diff-del-gutter: rgba(255, 0, 0, 0.24);
+  --diff-del-text: #f48771;
+  --diff-hunk-bg: rgba(0, 120, 212, 0.14);
+  --diff-hunk-text: #75beff;
+  --scrollbar-thumb: rgba(121, 121, 121, 0.4);
+  --scrollbar-thumb-hover: rgba(100, 100, 100, 0.7);
+}
+
+/* VS Code Light Modern */
+[data-theme="vscode-light"] {
+  color-scheme: light;
+
+  --bg-app: #ffffff;
+  --bg-terminal: var(--bg-app);
+  --bg-titlebar: #f8f8f8;
+  --bg-activitybar: #f8f8f8;
+  --bg-statusbar: #f8f8f8;
+  --statusbar-fg: #3b3b3b;
+  --bg-statusbar-badge: #005fb8;
+  --bg-statusbar-badge-hover: #0258a8;
+  --statusbar-badge-fg: #ffffff;
+  --bg-sidebar: #f8f8f8;
+  --bg-header: #f8f8f8;
+  --bg-tab-inactive: #f8f8f8;
+  --bg-tab-hover: #ffffff;
+  --bg-surface: #ffffff;
+  --bg-surface-hover: #e8e8e8;
+  --bg-surface-active: #ffffff;
+  --bg-list-active: #e4e6f1;
+  --list-active-fg: #1f1f1f;
+  --bg-badge: #e5e5e5;
+  --bg-input: #ffffff;
+  --line-subtle: #e5e5e5;
+  --line-default: #cecece;
+  --line-strong: #a6a6a6;
+  --text-primary: #3b3b3b;
+  --text-secondary: #616161;
+  --text-muted: #767676;
+  --accent: #005fb8;
+  --accent-hover: #0258a8;
+  --accent-fg: #ffffff;
+  --accent-soft: rgba(0, 95, 184, 0.12);
+  --accent-soft-hover: rgba(0, 95, 184, 0.2);
+  --accent-ring: #005fb8;
+  --accent-text: #005fb8;
+  --accent-icon: #005fb8;
+  --worktree-icon: #007f5f;
+  --danger-soft: rgba(205, 49, 49, 0.1);
+  --danger-text: #c72e0f;
+  --diff-add-bg: rgba(155, 185, 85, 0.2);
+  --diff-add-gutter: rgba(155, 185, 85, 0.3);
+  --diff-add-text: #2e7d32;
+  --diff-del-bg: rgba(255, 0, 0, 0.12);
+  --diff-del-gutter: rgba(255, 0, 0, 0.2);
+  --diff-del-text: #c62828;
+  --diff-hunk-bg: rgba(0, 95, 184, 0.08);
+  --diff-hunk-text: #005fb8;
+  --scrollbar-thumb: rgba(100, 100, 100, 0.3);
+  --scrollbar-thumb-hover: rgba(100, 100, 100, 0.55);
+}
+
 [data-theme="midnight"] {
   color-scheme: dark;
 
   --bg-app: #0d1015;
   --bg-terminal: var(--bg-app);
+  --bg-titlebar: #0b0e13;
+  --bg-activitybar: #090c11;
+  --bg-statusbar: #0b0e13;
+  --statusbar-fg: #d4d4d8;
+  --bg-statusbar-badge: #0ea5e9;
+  --bg-statusbar-badge-hover: #38bdf8;
+  --statusbar-badge-fg: #020617;
   --bg-sidebar: #0b0e13;
-  --bg-header: #11151d;
+  --bg-header: #0b0e13;
+  --bg-tab-inactive: #0b0e13;
+  --bg-tab-hover: #131822;
   --bg-surface: #12161f;
   --bg-surface-hover: rgba(39, 39, 42, 0.58);
-  --bg-surface-active: #1b2230;
+  --bg-surface-active: #0d1015;
+  --bg-list-active: #162638;
+  --list-active-fg: #f4f4f5;
   --bg-badge: rgba(39, 39, 42, 0.9);
-  --bg-input: #0b0e13;
-  --line-subtle: rgba(39, 39, 42, 0.78);
+  --bg-input: #141923;
+  --line-subtle: rgba(39, 39, 42, 0.85);
   --line-default: #27272a;
   --line-strong: #3f3f46;
   --text-primary: #f4f4f5;
@@ -64,9 +192,9 @@
   --accent: #0ea5e9;
   --accent-hover: #38bdf8;
   --accent-fg: #020617;
-  --accent-soft: rgba(14, 165, 233, 0.15);
-  --accent-soft-hover: rgba(14, 165, 233, 0.25);
-  --accent-ring: rgba(14, 165, 233, 0.35);
+  --accent-soft: rgba(14, 165, 233, 0.16);
+  --accent-soft-hover: rgba(14, 165, 233, 0.26);
+  --accent-ring: rgba(14, 165, 233, 0.55);
   --accent-text: #7dd3fc;
   --accent-icon: #38bdf8;
   --worktree-icon: #34d399;
@@ -80,8 +208,8 @@
   --diff-del-text: #fca5a5;
   --diff-hunk-bg: rgba(14, 165, 233, 0.1);
   --diff-hunk-text: #7dd3fc;
-  --scrollbar-thumb: rgba(148, 163, 184, 0.2);
-  --scrollbar-thumb-hover: rgba(148, 163, 184, 0.35);
+  --scrollbar-thumb: rgba(148, 163, 184, 0.22);
+  --scrollbar-thumb-hover: rgba(148, 163, 184, 0.4);
 }
 
 [data-theme="obsidian"] {
@@ -89,13 +217,24 @@
 
   --bg-app: #08080a;
   --bg-terminal: var(--bg-app);
+  --bg-titlebar: #050507;
+  --bg-activitybar: #040406;
+  --bg-statusbar: #050507;
+  --statusbar-fg: #d4d4d8;
+  --bg-statusbar-badge: #8b5cf6;
+  --bg-statusbar-badge-hover: #a78bfa;
+  --statusbar-badge-fg: #ffffff;
   --bg-sidebar: #050507;
-  --bg-header: #0d0d11;
+  --bg-header: #050507;
+  --bg-tab-inactive: #050507;
+  --bg-tab-hover: #101015;
   --bg-surface: #111116;
   --bg-surface-hover: rgba(255, 255, 255, 0.06);
-  --bg-surface-active: #1a1826;
+  --bg-surface-active: #08080a;
+  --bg-list-active: #1f1933;
+  --list-active-fg: #fafafa;
   --bg-badge: rgba(255, 255, 255, 0.08);
-  --bg-input: #070709;
+  --bg-input: #101015;
   --line-subtle: rgba(255, 255, 255, 0.08);
   --line-default: #22222a;
   --line-strong: #343442;
@@ -107,7 +246,7 @@
   --accent-fg: #ffffff;
   --accent-soft: rgba(139, 92, 246, 0.18);
   --accent-soft-hover: rgba(139, 92, 246, 0.28);
-  --accent-ring: rgba(167, 139, 250, 0.38);
+  --accent-ring: rgba(167, 139, 250, 0.55);
   --accent-text: #c4b5fd;
   --accent-icon: #a78bfa;
   --worktree-icon: #34d399;
@@ -121,8 +260,8 @@
   --diff-del-text: #fca5a5;
   --diff-hunk-bg: rgba(139, 92, 246, 0.12);
   --diff-hunk-text: #c4b5fd;
-  --scrollbar-thumb: rgba(161, 161, 170, 0.2);
-  --scrollbar-thumb-hover: rgba(161, 161, 170, 0.36);
+  --scrollbar-thumb: rgba(161, 161, 170, 0.24);
+  --scrollbar-thumb-hover: rgba(161, 161, 170, 0.42);
 }
 
 [data-theme="nordic"] {
@@ -130,13 +269,24 @@
 
   --bg-app: #1e2430;
   --bg-terminal: var(--bg-app);
+  --bg-titlebar: #191e28;
+  --bg-activitybar: #171c26;
+  --bg-statusbar: #191e28;
+  --statusbar-fg: #d8dee9;
+  --bg-statusbar-badge: #5e81ac;
+  --bg-statusbar-badge-hover: #81a1c1;
+  --statusbar-badge-fg: #eceff4;
   --bg-sidebar: #191e28;
-  --bg-header: #242b38;
+  --bg-header: #191e28;
+  --bg-tab-inactive: #191e28;
+  --bg-tab-hover: #242b38;
   --bg-surface: #262e3d;
   --bg-surface-hover: rgba(76, 86, 106, 0.38);
-  --bg-surface-active: #2f384a;
+  --bg-surface-active: #1e2430;
+  --bg-list-active: #2e3b4e;
+  --list-active-fg: #eceff4;
   --bg-badge: rgba(76, 86, 106, 0.45);
-  --bg-input: #1b212c;
+  --bg-input: #232a37;
   --line-subtle: rgba(76, 86, 106, 0.42);
   --line-default: #3b4559;
   --line-strong: #4c566a;
@@ -148,7 +298,7 @@
   --accent-fg: #191e28;
   --accent-soft: rgba(136, 192, 208, 0.16);
   --accent-soft-hover: rgba(136, 192, 208, 0.26);
-  --accent-ring: rgba(136, 192, 208, 0.38);
+  --accent-ring: rgba(136, 192, 208, 0.55);
   --accent-text: #8fbcbb;
   --accent-icon: #88c0d0;
   --worktree-icon: #a3be8c;
@@ -162,8 +312,8 @@
   --diff-del-text: #e0828b;
   --diff-hunk-bg: rgba(136, 192, 208, 0.12);
   --diff-hunk-text: #88c0d0;
-  --scrollbar-thumb: rgba(216, 222, 233, 0.18);
-  --scrollbar-thumb-hover: rgba(216, 222, 233, 0.32);
+  --scrollbar-thumb: rgba(216, 222, 233, 0.22);
+  --scrollbar-thumb-hover: rgba(216, 222, 233, 0.38);
 }
 
 [data-theme="paper"] {
@@ -171,13 +321,24 @@
 
   --bg-app: #ffffff;
   --bg-terminal: var(--bg-app);
+  --bg-titlebar: #f3f5f8;
+  --bg-activitybar: #eef1f5;
+  --bg-statusbar: #f3f5f8;
+  --statusbar-fg: #334155;
+  --bg-statusbar-badge: #0284c7;
+  --bg-statusbar-badge-hover: #0369a1;
+  --statusbar-badge-fg: #ffffff;
   --bg-sidebar: #f3f5f8;
-  --bg-header: #f8fafc;
+  --bg-header: #f3f5f8;
+  --bg-tab-inactive: #f3f5f8;
+  --bg-tab-hover: #ffffff;
   --bg-surface: #ffffff;
   --bg-surface-hover: rgba(15, 23, 42, 0.06);
   --bg-surface-active: #ffffff;
+  --bg-list-active: #dbeafe;
+  --list-active-fg: #0f172a;
   --bg-badge: rgba(15, 23, 42, 0.07);
-  --bg-input: #f8fafc;
+  --bg-input: #ffffff;
   --line-subtle: #e2e8f0;
   --line-default: #cbd5e1;
   --line-strong: #94a3b8;
@@ -187,9 +348,9 @@
   --accent: #0284c7;
   --accent-hover: #0369a1;
   --accent-fg: #ffffff;
-  --accent-soft: rgba(2, 132, 199, 0.11);
-  --accent-soft-hover: rgba(2, 132, 199, 0.18);
-  --accent-ring: rgba(2, 132, 199, 0.32);
+  --accent-soft: rgba(2, 132, 199, 0.12);
+  --accent-soft-hover: rgba(2, 132, 199, 0.2);
+  --accent-ring: rgba(2, 132, 199, 0.45);
   --accent-text: #0369a1;
   --accent-icon: #0284c7;
   --worktree-icon: #059669;
@@ -203,8 +364,8 @@
   --diff-del-text: #b91c1c;
   --diff-hunk-bg: rgba(2, 132, 199, 0.08);
   --diff-hunk-text: #0369a1;
-  --scrollbar-thumb: rgba(15, 23, 42, 0.16);
-  --scrollbar-thumb-hover: rgba(15, 23, 42, 0.3);
+  --scrollbar-thumb: rgba(15, 23, 42, 0.18);
+  --scrollbar-thumb-hover: rgba(15, 23, 42, 0.34);
 }
 
 [data-terminal-theme="native"] {
@@ -223,10 +384,10 @@ body,
   color: var(--text-primary);
 }
 
-/* Subtle theme-aware scrollbars */
+/* VS Code-style flat square scrollbars */
 ::-webkit-scrollbar {
-  width: 6px;
-  height: 6px;
+  width: 8px;
+  height: 8px;
 }
 
 ::-webkit-scrollbar-track {
@@ -235,11 +396,17 @@ body,
 
 ::-webkit-scrollbar-thumb {
   background: var(--scrollbar-thumb);
-  border-radius: 9999px;
+  border-radius: 0;
 }
 
 ::-webkit-scrollbar-thumb:hover {
   background: var(--scrollbar-thumb-hover);
+}
+
+/* Thin horizontal scrollbar for the VS Code editor tab strip */
+.vscode-tabs-scroll::-webkit-scrollbar {
+  width: 0;
+  height: 3px;
 }
 
 /* xterm clean viewport (padding lives on mount container so viewport matches canvas height) */

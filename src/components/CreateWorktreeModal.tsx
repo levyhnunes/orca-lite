@@ -79,7 +79,7 @@ export function CreateWorktreeModal({
             value={branchName}
             onChange={(e) => setBranchName(e.target.value)}
             placeholder="e.g., feat/new-terminal"
-            className="w-full rounded-lg border border-line bg-input px-3 py-2 font-mono text-xs text-fg outline-none focus:border-accent"
+            className="w-full rounded-[2px] border border-line bg-input px-2.5 py-1.5 font-mono text-xs text-fg outline-none focus:border-accent"
           />
           {branchExists && (
             <p className="mt-1 text-[11px] text-accent-text">
@@ -96,7 +96,7 @@ export function CreateWorktreeModal({
             <select
               value={baseRef}
               onChange={(e) => setBaseRef(e.target.value)}
-              className="w-full rounded-lg border border-line bg-input px-3 py-2 font-mono text-xs text-fg outline-none focus:border-accent"
+              className="w-full rounded-[2px] border border-line bg-input px-2.5 py-1.5 font-mono text-xs text-fg outline-none focus:border-accent"
             >
               <option value="">Current HEAD</option>
               {branches.map((b) => (
@@ -109,7 +109,7 @@ export function CreateWorktreeModal({
         )}
 
         <div
-          className="truncate rounded-lg border border-line-subtle bg-input px-3 py-2 text-[11px] text-fg-muted"
+          className="truncate rounded-[3px] border border-line-subtle bg-input/60 px-2.5 py-1.5 text-[11px] text-fg-muted"
           title={previewPath}
         >
           <span className="text-fg-muted">Destination: </span>
@@ -121,14 +121,14 @@ export function CreateWorktreeModal({
             type="button"
             onClick={onClose}
             disabled={loading}
-            className="rounded-lg px-3 py-1.5 text-xs font-medium text-fg-muted hover:bg-surface-hover hover:text-fg"
+            className="rounded-[2px] border border-line bg-surface px-3 py-1.5 text-xs font-medium text-fg transition hover:bg-surface-hover"
           >
             Cancel
           </button>
           <button
             type="submit"
             disabled={loading}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-accent px-3.5 py-1.5 text-xs font-semibold text-accent-fg transition hover:bg-accent-hover disabled:opacity-60"
+            className="inline-flex items-center gap-1.5 rounded-[2px] bg-accent px-3.5 py-1.5 text-xs font-medium text-accent-fg transition hover:bg-accent-hover disabled:opacity-60"
           >
             {loading && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
             Create worktree
