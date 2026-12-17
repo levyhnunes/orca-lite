@@ -1,0 +1,31 @@
+schema: spec-driven
+skillsScope: project
+
+# Constraints that guide OpenSpec artifacts and workflows without repeating
+# facts discoverable from the codebase (see AGENTS.md for full architecture).
+context: |
+  Primary goal: extreme runtime performance and minimal RAM, CPU, GPU VRAM, DOM nodes, and IPC overhead.
+  Never trade hot-path performance or add redundant background work for convenience.
+  Preserve AGENTS.md invariants:
+  - Terminal lifecycle lives outside React in TerminalSessionManager; render at most 1 active TerminalViewport and at most 1 active WebGL context (disposed on detach).
+  - Keep PTY streaming binary over tauri::ipc::Channel with CoalesceBuffer; avoid Base64 or extra copies.
+  - All Rust commands doing subprocesses, filesystem I/O, or PTY syscalls must be async using spawn_blocking, without holding the sessions map lock across blocking calls.
+  - Keep single sources of truth for shortcuts (src/lib/shortcuts.ts), persistence (useAppStore.subscribe), and canonical paths/worktree layout (Rust).
+  - Target macOS primarily while keeping cross-platform compatibility (Windows/Linux) intact.
+
+rules:
+  proposal:
+    - Explicitly state what is out of scope.
+  design:
+    - Note any impact on RAM, CPU, GPU VRAM, DOM nodes, IPC overhead, or AGENTS.md invariants.
+  tasks:
+    - "End with verification: `pnpm build`, `cargo test --manifest-path src-tauri/Cargo.toml`, and `cargo build --manifest-path src-tauri/Cargo.toml` (0 errors, 0 warnings)."
+
+operations:
+  apply:
+    guidance:
+      - "Run `pnpm build`, `cargo test --manifest-path src-tauri/Cargo.toml`, and `cargo build --manifest-path src-tauri/Cargo.toml` before marking implementation complete."
+      - "Add or update Rust unit tests when changing git.rs, pty.rs, store.rs, or agent_hooks.rs."
+  archive:
+    guidance:
+      - Summarize the archived change and updated specs concisely.
