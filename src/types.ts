@@ -55,6 +55,19 @@ export interface GitRepoUpdatedEvent {
   repoInfo: RepoInfo;
 }
 
+export interface GitBranchInfo {
+  name: string;
+  shortName: string;
+  isRemote: boolean;
+  isCurrent: boolean;
+  remote: string | null;
+}
+
+export interface GitSyncResult {
+  message: string;
+  branches: GitBranchInfo[];
+}
+
 export interface CreateWorktreeResult {
   worktree: WorktreeInfo;
   worktrees: WorktreeInfo[];

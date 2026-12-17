@@ -54,6 +54,8 @@ pub fn run() {
             pty::pty_kill,
             git::git_inspect_repo,
             git::git_list_branches,
+            git::git_fetch,
+            git::git_pull,
             git::git_create_worktree,
             git::git_remove_worktree,
             git::git_pending_changes,

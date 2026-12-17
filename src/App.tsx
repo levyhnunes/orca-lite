@@ -524,14 +524,15 @@ export function App() {
       {createWtProject && (
         <CreateWorktreeModal
           project={createWtProject}
-          worktreesDir={
-            repoInfoByProjectId[createWtProject.id]?.worktreesDir ?? null
-          }
+          repoInfo={repoInfoByProjectId[createWtProject.id] ?? null}
           onClose={handleCloseCreateModal}
           onCreate={async (branchName, baseRef) => {
             await useAppStore
               .getState()
               .createWorktree(createWtProject.id, branchName, baseRef);
+          }}
+          onSyncRepo={() => {
+            void useAppStore.getState().refreshProjectGit(createWtProject.id);
           }}
         />
       )}

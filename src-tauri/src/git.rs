@@ -29,6 +29,23 @@ pub struct RepoInfo {
     pub worktrees: Vec<WorktreeInfo>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitBranchInfo {
+    pub name: String,
+    pub short_name: String,
+    pub is_remote: bool,
+    pub is_current: bool,
+    pub remote: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitSyncResult {
+    pub message: String,
+    pub branches: Vec<GitBranchInfo>,
+}
+
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CreateWorktreeResult {
@@ -97,18 +114,25 @@ fn git_command(cwd: &str, args: &[&str]) -> Command {
     cmd
 }
 
-fn run_git(cwd: &str, args: &[&str]) -> Result<String, String> {
+fn run_git_output(cwd: &str, args: &[&str]) -> Result<(String, String), String> {
     let output = git_command(cwd, args)
         .output()
         .map_err(|e| format!("Failed to run git: {e}"))?;
 
     if output.status.success() {
-        Ok(String::from_utf8_lossy(&output.stdout).to_string())
+        Ok((
+            String::from_utf8_lossy(&output.stdout).to_string(),
+            String::from_utf8_lossy(&output.stderr).to_string(),
+        ))
     } else {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
         let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
         Err(if !stderr.is_empty() { stderr } else { stdout })
     }
+}
+
+fn run_git(cwd: &str, args: &[&str]) -> Result<String, String> {
+    run_git_output(cwd, args).map(|(stdout, _)| stdout)
 }
 
 async fn spawn_git_task<T, F>(label: &'static str, f: F) -> Result<T, String>
@@ -267,18 +291,260 @@ pub async fn git_inspect_repo(path: String) -> Result<RepoInfo, String> {
     spawn_git_task("inspect", move || Ok(inspect_repo_sync(&path))).await
 }
 
+fn parse_branches_output(output: &str) -> Vec<GitBranchInfo> {
+    let mut current = Vec::new();
+    let mut local = Vec::new();
+    let mut remote = Vec::new();
+
+    for line in output.lines() {
+        let trimmed = line.trim_end_matches('\r');
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut fields = trimmed.split('\x1f');
+        let Some(head_marker) = fields.next() else {
+            continue;
+        };
+        let Some(refname) = fields.next() else {
+            continue;
+        };
+        let symref = fields.next().unwrap_or("").trim();
+
+        if let Some(name) = refname.strip_prefix("refs/heads/") {
+            if name.is_empty() {
+                continue;
+            }
+            let is_current = head_marker.trim() == "*";
+            let info = GitBranchInfo {
+                name: name.to_string(),
+                short_name: name.to_string(),
+                is_remote: false,
+                is_current,
+                remote: None,
+            };
+            if is_current {
+                current.push(info);
+            } else {
+                local.push(info);
+            }
+        } else if let Some(rest) = refname.strip_prefix("refs/remotes/") {
+            if !symref.is_empty() || refname.ends_with("/HEAD") {
+                continue;
+            }
+            let Some((remote_name, short_name)) = rest.split_once('/') else {
+                continue;
+            };
+            if remote_name.is_empty() || short_name.is_empty() {
+                continue;
+            }
+            remote.push(GitBranchInfo {
+                name: rest.to_string(),
+                short_name: short_name.to_string(),
+                is_remote: true,
+                is_current: false,
+                remote: Some(remote_name.to_string()),
+            });
+        }
+    }
+
+    current.extend(local);
+    current.extend(remote);
+    current
+}
+
+fn list_branches_sync(repo_path: &str) -> Result<Vec<GitBranchInfo>, String> {
+    let output = run_git(
+        repo_path,
+        &[
+            "for-each-ref",
+            "--sort=-committerdate",
+            "--format=%(HEAD)%1f%(refname)%1f%(symref)",
+            "refs/heads",
+            "refs/remotes",
+        ],
+    )?;
+    Ok(parse_branches_output(&output))
+}
+
+fn ensure_has_remotes(repo_path: &str) -> Result<Vec<String>, String> {
+    let remotes: Vec<String> = run_git(repo_path, &["remote"])?
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .collect();
+    if remotes.is_empty() {
+        return Err("No Git remotes configured for this repository.".to_string());
+    }
+    Ok(remotes)
+}
+
+fn count_fetch_updates(stderr: &str) -> usize {
+    stderr
+        .lines()
+        .filter(|line| {
+            line.contains(" -> ")
+                || line.contains("[new branch]")
+                || line.contains("[new tag]")
+                || line.contains("[deleted]")
+        })
+        .count()
+}
+
+fn summarize_fetch_stderr(stderr: &str) -> String {
+    match count_fetch_updates(stderr) {
+        0 => "Already up to date.".to_string(),
+        1 => "Fetched 1 ref update.".to_string(),
+        n => format!("Fetched {n} ref updates."),
+    }
+}
+
+fn is_already_up_to_date(stdout: &str, stderr: &str) -> bool {
+    let check = |s: &str| {
+        let lower = s.to_ascii_lowercase();
+        lower.contains("already up to date") || lower.contains("already up-to-date")
+    };
+    check(stdout) || check(stderr)
+}
+
+fn fetch_repo_sync(repo_path: &str) -> Result<GitSyncResult, String> {
+    ensure_has_remotes(repo_path)?;
+    let (_, stderr) = run_git_output(repo_path, &["fetch", "--all", "--prune"])?;
+    let branches = list_branches_sync(repo_path)?;
+    Ok(GitSyncResult {
+        message: summarize_fetch_stderr(&stderr),
+        branches,
+    })
+}
+
+fn pull_repo_sync(repo_path: &str, target_branch: Option<&str>) -> Result<GitSyncResult, String> {
+    ensure_has_remotes(repo_path)?;
+
+    let target = target_branch.map(str::trim).filter(|s| !s.is_empty());
+    let message = match target {
+        None => {
+            let (stdout, stderr) = run_git_output(repo_path, &["pull", "--ff-only"])?;
+            let current = run_git(repo_path, &["rev-parse", "--abbrev-ref", "HEAD"])
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty() && s != "HEAD");
+            if is_already_up_to_date(&stdout, &stderr) {
+                match current {
+                    Some(branch) => format!("{branch} is already up to date."),
+                    None => "Already up to date.".to_string(),
+                }
+            } else {
+                match current {
+                    Some(branch) => format!("Pulled latest changes into {branch}."),
+                    None => "Pulled latest changes.".to_string(),
+                }
+            }
+        }
+        Some(branch) => {
+            let local_ref = format!("refs/heads/{branch}");
+            let local_exists =
+                run_git(repo_path, &["show-ref", "--verify", "--quiet", &local_ref]).is_ok();
+
+            if local_exists {
+                let wt_output =
+                    run_git(repo_path, &["worktree", "list", "--porcelain"]).unwrap_or_default();
+                let mut worktrees = parse_porcelain_worktrees(&wt_output);
+                normalize_worktree_paths(&mut worktrees);
+
+                if let Some(wt) = worktrees
+                    .iter()
+                    .find(|w| w.branch.as_deref() == Some(branch))
+                {
+                    let (stdout, stderr) = run_git_output(&wt.path, &["pull", "--ff-only"])?;
+                    if is_already_up_to_date(&stdout, &stderr) {
+                        format!("{branch} is already up to date.")
+                    } else {
+                        format!("Pulled latest changes into {branch}.")
+                    }
+                } else {
+                    let upstream_out = run_git(
+                        repo_path,
+                        &[
+                            "for-each-ref",
+                            "--format=%(upstream:remotename)%1f%(upstream:remoteref)",
+                            &local_ref,
+                        ],
+                    )?;
+                    let first_line = upstream_out
+                        .lines()
+                        .next()
+                        .unwrap_or("")
+                        .trim_end_matches('\r');
+                    let (remote_name, remote_ref) = first_line
+                        .split_once('\x1f')
+                        .map(|(r, rf)| (r.trim(), rf.trim()))
+                        .unwrap_or(("", ""));
+
+                    if remote_name.is_empty() || remote_ref.is_empty() {
+                        return Err(format!(
+                            "Branch '{branch}' has no upstream tracking branch configured."
+                        ));
+                    }
+
+                    let local_refspec = format!("{remote_ref}:refs/heads/{branch}");
+                    let remote_tracking_refspec = remote_ref
+                        .strip_prefix("refs/heads/")
+                        .map(|short| format!("+{remote_ref}:refs/remotes/{remote_name}/{short}"));
+
+                    let mut args = vec!["fetch", remote_name, &local_refspec];
+                    if let Some(ref tracking) = remote_tracking_refspec {
+                        args.push(tracking.as_str());
+                    }
+
+                    let (_, stderr) = run_git_output(repo_path, &args)?;
+                    if count_fetch_updates(&stderr) == 0 {
+                        format!("{branch} is already up to date.")
+                    } else {
+                        format!("Updated {branch} (fast-forward).")
+                    }
+                }
+            } else {
+                let remote_ref = format!("refs/remotes/{branch}");
+                let remote_exists =
+                    run_git(repo_path, &["show-ref", "--verify", "--quiet", &remote_ref]).is_ok();
+                if !remote_exists {
+                    return Err(format!("Branch '{branch}' was not found."));
+                }
+                let Some((remote_name, _)) = branch.split_once('/') else {
+                    return Err(format!("Invalid remote branch '{branch}'."));
+                };
+                let (_, stderr) =
+                    run_git_output(repo_path, &["fetch", "--prune", remote_name])?;
+                if count_fetch_updates(&stderr) == 0 {
+                    format!("{branch} is already up to date.")
+                } else {
+                    format!("Fetched latest {branch}.")
+                }
+            }
+        }
+    };
+
+    let branches = list_branches_sync(repo_path)?;
+    Ok(GitSyncResult { message, branches })
+}
+
 #[tauri::command]
-pub async fn git_list_branches(repo_path: String) -> Result<Vec<String>, String> {
-    spawn_git_task("list branches", move || {
-        let output = run_git(
-            &repo_path,
-            &["for-each-ref", "--format=%(refname:short)", "refs/heads"],
-        )?;
-        Ok(output
-            .lines()
-            .map(|l| l.trim().to_string())
-            .filter(|l| !l.is_empty())
-            .collect())
+pub async fn git_list_branches(repo_path: String) -> Result<Vec<GitBranchInfo>, String> {
+    spawn_git_task("list branches", move || list_branches_sync(&repo_path)).await
+}
+
+#[tauri::command]
+pub async fn git_fetch(repo_path: String) -> Result<GitSyncResult, String> {
+    spawn_git_task("fetch", move || fetch_repo_sync(&repo_path)).await
+}
+
+#[tauri::command]
+pub async fn git_pull(
+    repo_path: String,
+    target_branch: Option<String>,
+) -> Result<GitSyncResult, String> {
+    spawn_git_task("pull", move || {
+        pull_repo_sync(&repo_path, target_branch.as_deref())
     })
     .await
 }
@@ -325,7 +591,35 @@ pub async fn git_create_worktree(
         if branch_exists {
             run_git(&repo_root, &["worktree", "add", &target_str, branch])?;
         } else if let Some(base) = base_ref.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            run_git(&repo_root, &["worktree", "add", "-b", branch, &target_str, base])?;
+            let local_base_ref = format!("refs/heads/{base}");
+            let base_is_local =
+                run_git(&repo_root, &["show-ref", "--verify", "--quiet", &local_base_ref]).is_ok();
+            let remote_base_ref = format!("refs/remotes/{base}");
+            let base_is_remote = !base_is_local
+                && run_git(
+                    &repo_root,
+                    &["show-ref", "--verify", "--quiet", &remote_base_ref],
+                )
+                .is_ok();
+            let tracks_same_branch = base_is_remote
+                && base
+                    .split_once('/')
+                    .map(|(_, short)| short == branch)
+                    .unwrap_or(false);
+
+            if base_is_remote && !tracks_same_branch {
+                run_git(
+                    &repo_root,
+                    &["worktree", "add", "--no-track", "-b", branch, &target_str, base],
+                )?;
+            } else if tracks_same_branch {
+                run_git(
+                    &repo_root,
+                    &["worktree", "add", "--track", "-b", branch, &target_str, base],
+                )?;
+            } else {
+                run_git(&repo_root, &["worktree", "add", "-b", branch, &target_str, base])?;
+            }
         } else {
             run_git(&repo_root, &["worktree", "add", "-b", branch, &target_str])?;
         }
@@ -1110,6 +1404,133 @@ index 111..222 100644
         assert_eq!(main_common.as_ref(), Some(&expected));
         assert_eq!(linked_common.as_ref(), Some(&expected));
         assert_eq!(plain_common, None);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn parses_local_and_remote_branches_with_current_first() {
+        let sample = "\
+ \x1frefs/heads/feat/ui\x1f
+*\x1frefs/heads/main\x1f
+ \x1frefs/remotes/origin/HEAD\x1frefs/remotes/origin/main
+ \x1frefs/remotes/origin/main\x1f
+ \x1frefs/remotes/origin/feat/remote-only\x1f
+ \x1frefs/remotes/upstream/release/v2\x1f
+";
+        let branches = parse_branches_output(sample);
+        assert_eq!(branches.len(), 5);
+
+        assert_eq!(branches[0].name, "main");
+        assert!(branches[0].is_current);
+        assert!(!branches[0].is_remote);
+
+        assert_eq!(branches[1].name, "feat/ui");
+        assert!(!branches[1].is_current);
+        assert!(!branches[1].is_remote);
+
+        assert_eq!(branches[2].name, "origin/main");
+        assert_eq!(branches[2].short_name, "main");
+        assert_eq!(branches[2].remote.as_deref(), Some("origin"));
+        assert!(branches[2].is_remote);
+
+        assert_eq!(branches[3].name, "origin/feat/remote-only");
+        assert_eq!(branches[3].short_name, "feat/remote-only");
+
+        assert_eq!(branches[4].name, "upstream/release/v2");
+        assert_eq!(branches[4].remote.as_deref(), Some("upstream"));
+        assert_eq!(branches[4].short_name, "release/v2");
+    }
+
+    #[test]
+    fn summarizes_fetch_stderr_counts() {
+        assert_eq!(summarize_fetch_stderr(""), "Already up to date.");
+        assert_eq!(
+            summarize_fetch_stderr("From origin\n * [new branch] feat/x -> origin/feat/x\n"),
+            "Fetched 1 ref update."
+        );
+        assert_eq!(
+            summarize_fetch_stderr(
+                "From origin\n   111..222 main -> origin/main\n - [deleted] (none) -> origin/old\n"
+            ),
+            "Fetched 2 ref updates."
+        );
+    }
+
+    #[test]
+    fn fetches_and_pulls_current_and_non_checked_out_branches() {
+        let unique = format!(
+            "orca-lite-sync-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        );
+        let root = std::env::temp_dir().join(unique);
+        let bare_dir = root.join("remote.git");
+        let repo_a = root.join("repo-a");
+        let repo_b = root.join("repo-b");
+
+        std::fs::create_dir_all(&bare_dir).expect("create bare dir");
+        std::fs::create_dir_all(&repo_a).expect("create repo-a dir");
+
+        let bare_str = bare_dir.to_string_lossy().to_string();
+        let a_str = repo_a.to_string_lossy().to_string();
+        let b_str = repo_b.to_string_lossy().to_string();
+
+        // Repo without remotes should fail cleanly
+        run_git(&a_str, &["init", "-b", "main"]).expect("init a");
+        run_git(&a_str, &["config", "user.email", "test@example.com"]).expect("email a");
+        run_git(&a_str, &["config", "user.name", "Test"]).expect("name a");
+        run_git(&a_str, &["commit", "--allow-empty", "-m", "initial"]).expect("commit 1");
+        assert!(fetch_repo_sync(&a_str).is_err());
+
+        // Set up bare remote and push main
+        run_git(&bare_str, &["init", "--bare", "-b", "main"]).expect("init bare");
+        run_git(&a_str, &["remote", "add", "origin", &bare_str]).expect("add remote");
+        run_git(&a_str, &["push", "-u", "origin", "main"]).expect("push main");
+
+        // Clone into repo-b, push a new commit on main and a new branch feat/remote-new
+        run_git(
+            &root.to_string_lossy(),
+            &["clone", &bare_str, &b_str],
+        )
+        .expect("clone b");
+        run_git(&b_str, &["config", "user.email", "test@example.com"]).expect("email b");
+        run_git(&b_str, &["config", "user.name", "Test"]).expect("name b");
+        run_git(&b_str, &["commit", "--allow-empty", "-m", "second on main"]).expect("commit 2");
+        run_git(&b_str, &["push", "origin", "main"]).expect("push main 2");
+        run_git(&b_str, &["checkout", "-b", "feat/remote-new"]).expect("checkout feat");
+        run_git(&b_str, &["commit", "--allow-empty", "-m", "feat commit"]).expect("commit feat");
+        run_git(&b_str, &["push", "origin", "feat/remote-new"]).expect("push feat");
+
+        // 1. Fetch in repo-a discovers origin/feat/remote-new
+        let fetched = fetch_repo_sync(&a_str).expect("fetch in repo-a");
+        assert!(fetched
+            .branches
+            .iter()
+            .any(|b| b.is_remote && b.name == "origin/feat/remote-new"));
+        assert!(fetched.message.starts_with("Fetched"));
+
+        // 2. Pull current branch (main) in repo-a fast-forwards main
+        let pulled_main = pull_repo_sync(&a_str, None).expect("pull main");
+        assert!(pulled_main.message.contains("Pulled latest changes into main"));
+        let pulled_again = pull_repo_sync(&a_str, Some("main")).expect("pull main again");
+        assert_eq!(pulled_again.message, "main is already up to date.");
+
+        // 3. Switch repo-a off main, push another commit to main from repo-b, and pull non-checked-out main
+        run_git(&a_str, &["checkout", "-b", "local-work"]).expect("checkout local-work");
+        run_git(&b_str, &["checkout", "main"]).expect("b checkout main");
+        run_git(&b_str, &["commit", "--allow-empty", "-m", "third on main"]).expect("commit 3");
+        run_git(&b_str, &["push", "origin", "main"]).expect("push main 3");
+
+        let pulled_bg = pull_repo_sync(&a_str, Some("main")).expect("pull non-checked-out main");
+        assert_eq!(pulled_bg.message, "Updated main (fast-forward).");
+
+        let main_a_head = run_git(&a_str, &["rev-parse", "refs/heads/main"]).expect("rev-parse a");
+        let main_b_head = run_git(&b_str, &["rev-parse", "refs/heads/main"]).expect("rev-parse b");
+        assert_eq!(main_a_head.trim(), main_b_head.trim());
 
         let _ = std::fs::remove_dir_all(&root);
     }

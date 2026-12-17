@@ -15,7 +15,7 @@ export function Modal({ title, icon, error, onClose, children }: ModalProps) {
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
+      if (e.key === "Escape" && !e.defaultPrevented) {
         e.preventDefault();
         onCloseRef.current();
       }
@@ -30,10 +30,10 @@ export function Modal({ title, icon, error, onClose, children }: ModalProps) {
       onClick={onClose}
     >
       <div
-        className="w-full max-w-md overflow-hidden rounded-[6px] border border-line bg-surface shadow-2xl"
+        className="w-full max-w-md rounded-[6px] border border-line bg-surface shadow-2xl"
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="flex items-center justify-between border-b border-line-subtle bg-header px-4 py-2.5">
+        <div className="flex items-center justify-between rounded-t-[5px] border-b border-line-subtle bg-header px-4 py-2.5">
           <div className="flex items-center gap-2">
             {icon}
             <h2 className="text-[13px] font-medium text-fg">{title}</h2>

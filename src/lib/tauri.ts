@@ -10,11 +10,13 @@ import { openUrl } from "@tauri-apps/plugin-opener";
 import type {
   AgentIntegrationInfo,
   CreateWorktreeResult,
+  GitBranchInfo,
   GitCommitDetail,
   GitCommitHistoryPage,
   GitDiffResult,
   GitFileChange,
   GitFileStatus,
+  GitSyncResult,
   PersistedState,
   PtyEvent,
   RepoInfo,
@@ -166,8 +168,22 @@ export function gitProbeNonGitProjects(
   return invoke("git_probe_non_git_projects", { projects });
 }
 
-export function gitListBranches(repoPath: string): Promise<string[]> {
-  return invoke<string[]>("git_list_branches", { repoPath });
+export function gitListBranches(repoPath: string): Promise<GitBranchInfo[]> {
+  return invoke<GitBranchInfo[]>("git_list_branches", { repoPath });
+}
+
+export function gitFetch(repoPath: string): Promise<GitSyncResult> {
+  return invoke<GitSyncResult>("git_fetch", { repoPath });
+}
+
+export function gitPull(
+  repoPath: string,
+  targetBranch?: string,
+): Promise<GitSyncResult> {
+  return invoke<GitSyncResult>("git_pull", {
+    repoPath,
+    targetBranch: targetBranch || undefined,
+  });
 }
 
 export function gitCreateWorktree(params: {
