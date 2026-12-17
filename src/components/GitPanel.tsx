@@ -73,12 +73,14 @@ function pluralizeFiles(count: number): string {
 interface CommitRowProps {
   commit: GitCommitSummary;
   isSelected: boolean;
+  isFocused: boolean;
   onSelect: (hash: string) => void;
 }
 
 const CommitRow = memo(function CommitRow({
   commit,
   isSelected,
+  isFocused,
   onSelect,
 }: CommitRowProps) {
   const { relativeTime, tooltip } = useMemo(
@@ -92,11 +94,14 @@ const CommitRow = memo(function CommitRow({
   return (
     <button
       type="button"
+      data-selected={isSelected || undefined}
       onClick={() => onSelect(commit.hash)}
       title={tooltip}
       className={`flex w-full flex-col gap-0.5 border-b border-line-subtle/60 px-2.5 py-1.5 text-left transition-colors ${
         isSelected
-          ? "bg-list-active text-list-active-fg"
+          ? isFocused
+            ? "bg-list-active text-list-active-fg"
+            : "bg-surface-hover text-fg"
           : "text-fg-secondary hover:bg-surface-hover hover:text-fg"
       }`}
     >
@@ -105,7 +110,7 @@ const CommitRow = memo(function CommitRow({
       </span>
       <span
         className={`flex items-center gap-1 truncate text-[10.5px] ${
-          isSelected ? "text-list-active-fg/75" : "text-fg-muted"
+          isSelected && isFocused ? "text-list-active-fg/75" : "text-fg-muted"
         }`}
       >
         <span className="truncate">{commit.author}</span>
@@ -170,7 +175,25 @@ const GitPanelContent = memo(function GitPanelContent({
 
   const [copiedHash, setCopiedHash] = useState<string | null>(null);
   const [refreshTick, setRefreshTick] = useState(0);
+  const [historyFocus, setHistoryFocus] = useState<"commits" | "files">(
+    "commits",
+  );
   const historyLoadMoreRef = useRef(0);
+  const asideRef = useRef<HTMLElement | null>(null);
+  const commitsListRef = useRef<HTMLDivElement | null>(null);
+
+  // Focus the panel on mount so arrow keys and Escape work immediately after ⌘⇧G
+  useEffect(() => {
+    asideRef.current?.focus({ preventScroll: true });
+  }, []);
+
+  // Keep the selected commit visible when navigating with arrow keys
+  useEffect(() => {
+    if (activeTab !== "history" || !selectedCommitHash) return;
+    commitsListRef.current
+      ?.querySelector<HTMLElement>('[data-selected="true"]')
+      ?.scrollIntoView({ block: "nearest" });
+  }, [activeTab, selectedCommitHash]);
 
   // Load pending changes on mount & manual refresh
   useEffect(() => {
@@ -439,15 +462,137 @@ const GitPanelContent = memo(function GitPanelContent({
     setSelectedPendingPath(file.path);
   }, []);
 
+  const handleSelectCommit = useCallback((hash: string) => {
+    setHistoryFocus("commits");
+    setSelectedCommitHash(hash);
+  }, []);
+
   const handleSelectCommitFile = useCallback((file: GitFileChange) => {
+    setHistoryFocus("files");
     setSelectedCommitFilePath(file.path);
   }, []);
+
+  const handleKeyDown = useCallback(
+    (e: ReactKeyboardEvent<HTMLElement>) => {
+      if (e.key === "Escape") {
+        e.stopPropagation();
+        onClose();
+        return;
+      }
+
+      if (e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) return;
+
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.tagName === "SELECT")
+      ) {
+        return;
+      }
+
+      const isUp = e.key === "ArrowUp";
+      const isDown = e.key === "ArrowDown";
+      const isLeft = e.key === "ArrowLeft";
+      const isRight = e.key === "ArrowRight";
+      if (!isUp && !isDown && !isLeft && !isRight) return;
+
+      e.preventDefault();
+      e.stopPropagation();
+
+      if (document.activeElement !== asideRef.current) {
+        asideRef.current?.focus({ preventScroll: true });
+      }
+
+      if (activeTab === "changes") {
+        if (isRight) {
+          setHistoryFocus("commits");
+          onChangeTab("history");
+          return;
+        }
+        if (isLeft || pendingFiles.length === 0) return;
+
+        const delta = isUp ? -1 : 1;
+        const curIdx = pendingFiles.findIndex(
+          (f) => f.path === selectedPendingPath,
+        );
+        const nextIdx =
+          curIdx === -1
+            ? 0
+            : Math.max(0, Math.min(pendingFiles.length - 1, curIdx + delta));
+        setSelectedPendingPath(pendingFiles[nextIdx].path);
+        return;
+      }
+
+      const commitFiles = commitDetail?.files ?? [];
+
+      if (isRight) {
+        if (historyFocus === "commits" && commitFiles.length > 0) {
+          setHistoryFocus("files");
+          if (
+            !selectedCommitFilePath ||
+            !commitFiles.some((f) => f.path === selectedCommitFilePath)
+          ) {
+            setSelectedCommitFilePath(commitFiles[0].path);
+          }
+        }
+        return;
+      }
+
+      if (isLeft) {
+        if (historyFocus === "files" && commits.length > 0) {
+          setHistoryFocus("commits");
+        } else {
+          onChangeTab("changes");
+        }
+        return;
+      }
+
+      const delta = isUp ? -1 : 1;
+      if (historyFocus === "files" && commitFiles.length > 0) {
+        const curIdx = commitFiles.findIndex(
+          (f) => f.path === selectedCommitFilePath,
+        );
+        const nextIdx =
+          curIdx === -1
+            ? 0
+            : Math.max(0, Math.min(commitFiles.length - 1, curIdx + delta));
+        setSelectedCommitFilePath(commitFiles[nextIdx].path);
+      } else if (commits.length > 0) {
+        setHistoryFocus("commits");
+        const curIdx = commits.findIndex((c) => c.hash === selectedCommitHash);
+        const nextIdx =
+          curIdx === -1
+            ? 0
+            : Math.max(0, Math.min(commits.length - 1, curIdx + delta));
+        setSelectedCommitHash(commits[nextIdx].hash);
+      }
+    },
+    [
+      activeTab,
+      commitDetail?.files,
+      commits,
+      historyFocus,
+      onChangeTab,
+      onClose,
+      pendingFiles,
+      selectedCommitFilePath,
+      selectedCommitHash,
+      selectedPendingPath,
+    ],
+  );
 
   const isRefreshing =
     pendingLoading || (activeTab === "history" && commitsLoading);
 
   return (
-    <>
+    <aside
+      ref={asideRef}
+      tabIndex={-1}
+      onKeyDown={handleKeyDown}
+      className="@container relative flex h-full min-w-0 flex-1 flex-col bg-surface outline-none"
+    >
       {/* Panel header: VS Code Panel-style underlined tabs + actions */}
       <div className="flex h-[35px] shrink-0 select-none items-stretch justify-between gap-2 border-b border-line-subtle bg-header px-2">
         <div className="flex items-stretch gap-3 pl-1">
@@ -578,13 +723,14 @@ const GitPanelContent = memo(function GitPanelContent({
                   No commits found on this branch.
                 </div>
               ) : (
-                <div className="min-h-0 flex-1 overflow-y-auto">
+                <div ref={commitsListRef} className="min-h-0 flex-1 overflow-y-auto">
                   {commits.map((commit) => (
                     <CommitRow
                       key={commit.hash}
                       commit={commit}
                       isSelected={commit.hash === selectedCommitHash}
-                      onSelect={setSelectedCommitHash}
+                      isFocused={historyFocus === "commits"}
+                      onSelect={handleSelectCommit}
                     />
                   ))}
 
@@ -660,6 +806,7 @@ const GitPanelContent = memo(function GitPanelContent({
                     <GitFileList
                       files={commitDetail?.files ?? []}
                       selectedPath={selectedCommitFilePath}
+                      isFocused={historyFocus === "files"}
                       onSelect={handleSelectCommitFile}
                     />
                   )}
@@ -683,7 +830,7 @@ const GitPanelContent = memo(function GitPanelContent({
           />
         </div>
       </div>
-    </>
+    </aside>
   );
 });
 
@@ -702,31 +849,15 @@ export const GitPanel = memo(function GitPanel({
 }: GitPanelProps) {
   const [activeTab, setActiveTab] = useState<GitPanelTab>("changes");
 
-  const handleKeyDown = useCallback(
-    (e: ReactKeyboardEvent<HTMLElement>) => {
-      if (e.key === "Escape") {
-        e.stopPropagation();
-        onClose();
-      }
-    },
-    [onClose],
-  );
-
   return (
-    <aside
-      tabIndex={-1}
-      onKeyDown={handleKeyDown}
-      className="@container relative flex h-full min-w-0 flex-1 flex-col bg-surface outline-none"
-    >
-      <GitPanelContent
-        key={workspacePath}
-        workspacePath={workspacePath}
-        branchName={branchName}
-        activeTab={activeTab}
-        onChangeTab={setActiveTab}
-        onRefreshRepo={onRefreshRepo}
-        onClose={onClose}
-      />
-    </aside>
+    <GitPanelContent
+      key={workspacePath}
+      workspacePath={workspacePath}
+      branchName={branchName}
+      activeTab={activeTab}
+      onChangeTab={setActiveTab}
+      onRefreshRepo={onRefreshRepo}
+      onClose={onClose}
+    />
   );
 });

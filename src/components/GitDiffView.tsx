@@ -170,14 +170,25 @@ export const FileStatusBadge = memo(function FileStatusBadge({
 interface GitFileListProps {
   files: GitFileChange[];
   selectedPath: string | null;
+  isFocused?: boolean;
   onSelect: (file: GitFileChange) => void;
 }
 
 export const GitFileList = memo(function GitFileList({
   files,
   selectedPath,
+  isFocused = true,
   onSelect,
 }: GitFileListProps) {
+  const listRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!selectedPath) return;
+    listRef.current
+      ?.querySelector<HTMLElement>('[data-selected="true"]')
+      ?.scrollIntoView({ block: "nearest" });
+  }, [selectedPath]);
+
   if (files.length === 0) {
     return (
       <div className="flex flex-1 items-center justify-center p-4 text-center text-xs text-fg-muted">
@@ -187,7 +198,7 @@ export const GitFileList = memo(function GitFileList({
   }
 
   return (
-    <div className="min-h-0 flex-1 overflow-y-auto py-1">
+    <div ref={listRef} className="min-h-0 flex-1 overflow-y-auto py-1">
       {files.map((file) => {
         const isSelected = file.path === selectedPath;
         const { dir, name } = splitFilePath(file.path);
@@ -199,11 +210,14 @@ export const GitFileList = memo(function GitFileList({
           <button
             key={file.path}
             type="button"
+            data-selected={isSelected || undefined}
             onClick={() => onSelect(file)}
             title={title}
             className={`flex h-[24px] w-full items-center gap-2 px-2.5 text-left text-[12px] transition-colors ${
               isSelected
-                ? "bg-list-active text-list-active-fg"
+                ? isFocused
+                  ? "bg-list-active text-list-active-fg"
+                  : "bg-surface-hover text-fg"
                 : "text-fg-secondary hover:bg-surface-hover hover:text-fg"
             }`}
           >
@@ -212,7 +226,9 @@ export const GitFileList = memo(function GitFileList({
               {dir && (
                 <span
                   className={`ml-1.5 text-[11px] ${
-                    isSelected ? "text-list-active-fg/70" : "text-fg-muted"
+                    isSelected && isFocused
+                      ? "text-list-active-fg/70"
+                      : "text-fg-muted"
                   }`}
                 >
                   {dir.replace(/\/$/, "")}
