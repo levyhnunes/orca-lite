@@ -14,6 +14,7 @@ import {
   gitCreateWorktree,
   gitInspectRepo,
   gitRemoveWorktree,
+  gitSyncWatchers,
   loadPersistedState,
   savePersistedState,
 } from "../lib/tauri";
@@ -90,6 +91,7 @@ interface AppStore {
   setProjectEmoji: (projectId: string, emoji: string | null) => void;
   toggleProjectCollapsed: (projectId: string) => void;
   refreshProjectGit: (projectId: string) => Promise<void>;
+  applyExternalRepoInfo: (projectId: string, repoInfo: RepoInfo) => void;
 
   createWorktree: (
     projectId: string,
@@ -211,9 +213,52 @@ function collectTabIds(
   return ids;
 }
 
+function areRepoInfosEqual(a: RepoInfo | undefined, b: RepoInfo): boolean {
+  if (!a) return false;
+  if (
+    a.isGitRepo !== b.isGitRepo ||
+    a.currentBranch !== b.currentBranch ||
+    a.worktreesDir !== b.worktreesDir ||
+    a.worktrees.length !== b.worktrees.length
+  ) {
+    return false;
+  }
+  for (let i = 0; i < a.worktrees.length; i += 1) {
+    const wa = a.worktrees[i];
+    const wb = b.worktrees[i];
+    if (
+      wa.path !== wb.path ||
+      wa.head !== wb.head ||
+      wa.branch !== wb.branch ||
+      wa.isMain !== wb.isMain ||
+      wa.isDetached !== wb.isDetached
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function haveProjectPathsChanged(a: Project[], b: Project[]): boolean {
+  if (a.length !== b.length) return true;
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i].id !== b[i].id || a[i].path !== b[i].path) return true;
+  }
+  return false;
+}
+
+function syncProjectWatchers(projects: Project[]): void {
+  void gitSyncWatchers(
+    projects.map((p) => ({ projectId: p.id, path: p.path })),
+  ).catch((err) => {
+    console.error("Failed to sync git watchers:", err);
+  });
+}
+
 let toastTimer: number | null = null;
 let persistQueue: Promise<void> = Promise.resolve();
 let hydrating = false;
+const removingWorktreePaths = new Set<string>();
 
 export const useAppStore = create<AppStore>((set, get) => ({
   initialized: false,
@@ -509,16 +554,112 @@ export const useAppStore = create<AppStore>((set, get) => ({
   refreshProjectGit: async (projectId: string) => {
     const project = get().projects.find((p) => p.id === projectId);
     if (!project) return;
+    const prevInfo = get().repoInfoByProjectId[projectId];
     try {
       const info = await gitInspectRepo(project.path);
-      set((state) => ({
-        repoInfoByProjectId: {
-          ...state.repoInfoByProjectId,
-          [projectId]: info,
-        },
-      }));
+      get().applyExternalRepoInfo(projectId, info);
+      if (prevInfo && !prevInfo.isGitRepo && info.isGitRepo) {
+        syncProjectWatchers(get().projects);
+      }
     } catch (err) {
       console.error("Failed to refresh git info:", err);
+    }
+  },
+
+  applyExternalRepoInfo: (projectId: string, repoInfo: RepoInfo) => {
+    const before = get();
+    const project = before.projects.find((p) => p.id === projectId);
+    if (!project) return;
+
+    const prevInfo = before.repoInfoByProjectId[projectId];
+    if (areRepoInfosEqual(prevInfo, repoInfo)) return;
+
+    const prevLinked = (prevInfo?.worktrees ?? []).filter(
+      (wt) => !wt.isMain && wt.path !== project.path,
+    );
+    const nextPaths = new Set(
+      repoInfo.isGitRepo ? repoInfo.worktrees.map((wt) => wt.path) : [],
+    );
+    const removedWorktrees = prevLinked.filter(
+      (wt) => !nextPaths.has(wt.path) && !removingWorktreePaths.has(wt.path),
+    );
+
+    if (removedWorktrees.length === 0) {
+      set((current) => {
+        if (!current.projects.some((p) => p.id === projectId)) return current;
+        if (areRepoInfosEqual(current.repoInfoByProjectId[projectId], repoInfo)) {
+          return current;
+        }
+        return {
+          repoInfoByProjectId: {
+            ...current.repoInfoByProjectId,
+            [projectId]: repoInfo,
+          },
+        };
+      });
+      return;
+    }
+
+    const removedPaths = removedWorktrees.map((wt) => wt.path);
+    const removedPathsSet = new Set(removedPaths);
+    const removedTabIds = collectTabIds(before.tabsByWorkspace, removedPaths);
+
+    for (const tabId of removedTabIds) {
+      clearTabNotificationCooldown(tabId);
+    }
+    if (removedTabIds.length > 0) {
+      void terminalSessions.destroyMany(removedTabIds);
+    }
+
+    set((current) => {
+      if (!current.projects.some((p) => p.id === projectId)) return current;
+
+      const currentTabIds = collectTabIds(current.tabsByWorkspace, removedPaths);
+      const allRemovedTabIds = new Set([...removedTabIds, ...currentTabIds]);
+      const nextTabsByWorkspace = omitKeys(current.tabsByWorkspace, removedPaths);
+      const nextActiveTabByWorkspace = omitKeys(
+        current.activeTabByWorkspace,
+        removedPaths,
+      );
+      const nextAgentStateByTabId = omitKeys(
+        current.agentStateByTabId,
+        allRemovedTabIds,
+      );
+      const nextAgentSummaryByWorkspace = omitKeys(
+        current.agentSummaryByWorkspace,
+        removedPaths,
+      );
+
+      const base = {
+        repoInfoByProjectId: {
+          ...current.repoInfoByProjectId,
+          [projectId]: repoInfo,
+        },
+        tabsByWorkspace: nextTabsByWorkspace,
+        activeTabByWorkspace: nextActiveTabByWorkspace,
+        agentStateByTabId: nextAgentStateByTabId,
+        agentSummaryByWorkspace: nextAgentSummaryByWorkspace,
+      };
+
+      if (
+        current.activeWorkspacePath !== null &&
+        removedPathsSet.has(current.activeWorkspacePath)
+      ) {
+        return {
+          ...base,
+          ...activateWorkspacePatch(base, project.path),
+        };
+      }
+
+      return base;
+    });
+
+    if (removedWorktrees.length === 1) {
+      const label =
+        removedWorktrees[0].branch ?? baseName(removedWorktrees[0].path);
+      get().showToast(`Worktree "${label}" was removed.`);
+    } else {
+      get().showToast(`${removedWorktrees.length} worktrees were removed.`);
     }
   },
 
@@ -567,56 +708,77 @@ export const useAppStore = create<AppStore>((set, get) => ({
     const project = state.projects.find((p) => p.id === projectId);
     if (!project) return;
 
-    // Destroy open sessions inside this worktree before git removes the directory.
-    await terminalSessions.destroyMany(
-      collectTabIds(state.tabsByWorkspace, [worktreePath]),
-    );
-
-    await gitRemoveWorktree({
-      repoPath: project.path,
-      worktreePath,
-      force,
-      deleteBranch,
-      branchName,
-    });
-
-    set((current) => {
-      const nextTabsByWorkspace = omitKeys(current.tabsByWorkspace, [
-        worktreePath,
-      ]);
-      const nextActiveTabByWorkspace = omitKeys(current.activeTabByWorkspace, [
-        worktreePath,
-      ]);
-      const existingInfo = current.repoInfoByProjectId[projectId];
-      const nextRepoInfo = existingInfo
-        ? {
-            ...current.repoInfoByProjectId,
-            [projectId]: {
-              ...existingInfo,
-              worktrees: existingInfo.worktrees.filter(
-                (wt) => wt.path !== worktreePath,
-              ),
-            },
-          }
-        : current.repoInfoByProjectId;
-
-      const base = {
-        repoInfoByProjectId: nextRepoInfo,
-        tabsByWorkspace: nextTabsByWorkspace,
-        activeTabByWorkspace: nextActiveTabByWorkspace,
-      };
-
-      if (current.activeWorkspacePath === worktreePath) {
-        return {
-          ...base,
-          ...activateWorkspacePatch(base, project.path),
-        };
+    removingWorktreePaths.add(worktreePath);
+    try {
+      const removedTabIds = collectTabIds(state.tabsByWorkspace, [worktreePath]);
+      for (const tabId of removedTabIds) {
+        clearTabNotificationCooldown(tabId);
       }
 
-      return base;
-    });
+      // Destroy open sessions inside this worktree before git removes the directory.
+      await terminalSessions.destroyMany(removedTabIds);
 
-    get().showToast("Worktree removed.");
+      await gitRemoveWorktree({
+        repoPath: project.path,
+        worktreePath,
+        force,
+        deleteBranch,
+        branchName,
+      });
+
+      set((current) => {
+        const currentTabIds = collectTabIds(current.tabsByWorkspace, [
+          worktreePath,
+        ]);
+        const nextTabsByWorkspace = omitKeys(current.tabsByWorkspace, [
+          worktreePath,
+        ]);
+        const nextActiveTabByWorkspace = omitKeys(current.activeTabByWorkspace, [
+          worktreePath,
+        ]);
+        const nextAgentStateByTabId = omitKeys(current.agentStateByTabId, [
+          ...removedTabIds,
+          ...currentTabIds,
+        ]);
+        const nextAgentSummaryByWorkspace = omitKeys(
+          current.agentSummaryByWorkspace,
+          [worktreePath],
+        );
+        const existingInfo = current.repoInfoByProjectId[projectId];
+        const nextRepoInfo = existingInfo
+          ? {
+              ...current.repoInfoByProjectId,
+              [projectId]: {
+                ...existingInfo,
+                worktrees: existingInfo.worktrees.filter(
+                  (wt) => wt.path !== worktreePath,
+                ),
+              },
+            }
+          : current.repoInfoByProjectId;
+
+        const base = {
+          repoInfoByProjectId: nextRepoInfo,
+          tabsByWorkspace: nextTabsByWorkspace,
+          activeTabByWorkspace: nextActiveTabByWorkspace,
+          agentStateByTabId: nextAgentStateByTabId,
+          agentSummaryByWorkspace: nextAgentSummaryByWorkspace,
+        };
+
+        if (current.activeWorkspacePath === worktreePath) {
+          return {
+            ...base,
+            ...activateWorkspacePatch(base, project.path),
+          };
+        }
+
+        return base;
+      });
+
+      get().showToast("Worktree removed.");
+    } finally {
+      removingWorktreePaths.delete(worktreePath);
+    }
   },
 
   selectWorkspace: (workspacePath: string) => {
@@ -865,6 +1027,16 @@ useAppStore.subscribe((state, prev) => {
   if (state.terminalFontSize !== prev.terminalFontSize) {
     terminalSessions.setFontSize(state.terminalFontSize);
   }
+});
+
+// Single reactive Git metadata watcher sync pipeline reacting after hydration
+// and whenever project ids or paths change.
+useAppStore.subscribe((state, prev) => {
+  if (!state.initialized) return;
+  if (prev.initialized && !haveProjectPathsChanged(prev.projects, state.projects)) {
+    return;
+  }
+  syncProjectWatchers(state.projects);
 });
 
 // Single serialized persistence pipeline reacting to persisted-state changes

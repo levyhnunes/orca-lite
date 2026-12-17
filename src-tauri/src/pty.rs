@@ -194,8 +194,16 @@ pub async fn pty_spawn(
             cmd.arg("-l");
         }
 
-        if !cwd.is_empty() && std::path::Path::new(&cwd).is_dir() {
-            cmd.cwd(&cwd);
+        let resolved_cwd = if cwd.is_empty() {
+            String::new()
+        } else {
+            crate::store::normalize_path_clean(std::path::Path::new(&cwd))
+                .to_string_lossy()
+                .to_string()
+        };
+
+        if !resolved_cwd.is_empty() && std::path::Path::new(&resolved_cwd).is_dir() {
+            cmd.cwd(&resolved_cwd);
         }
 
         cmd.env("TERM", "xterm-256color");
@@ -203,7 +211,7 @@ pub async fn pty_spawn(
         cmd.env("TERM_PROGRAM", "orca-lite");
         cmd.env("ORCA_LITE_PTY_ID", &id);
         cmd.env("ORCA_LITE_TAB_ID", &tab_id);
-        cmd.env("ORCA_LITE_WORKSPACE", &cwd);
+        cmd.env("ORCA_LITE_WORKSPACE", &resolved_cwd);
         if let Some((hook_url, hook_token, hook_script)) = &hook_env {
             cmd.env("ORCA_LITE_HOOK_URL", hook_url);
             cmd.env("ORCA_LITE_HOOK_TOKEN", hook_token);

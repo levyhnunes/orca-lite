@@ -75,6 +75,90 @@ pub async fn save_state(app: AppHandle, state: PersistedState) -> Result<(), Str
     .map_err(|e| format!("Save state task failed: {e}"))?
 }
 
+/// Strips Windows extended-length verbatim prefixes (`\\?\C:\...` -> `C:\...`,
+/// `\\?\UNC\server\share` -> `\\server\share`) when the simplified path fits
+/// within Win32's legacy `MAX_PATH`. `std::fs::canonicalize` on Windows always
+/// emits `\\?\...`, which `cmd.exe` rejects as an unsupported UNC directory
+/// (falling back to `C:\Windows`) and which breaks equality with Git paths.
+#[cfg(any(windows, test))]
+pub(crate) fn strip_windows_verbatim_prefix(raw: &str) -> String {
+    const MAX_LEGACY_WIN_PATH: usize = 259;
+
+    if let Some(rest) = raw
+        .strip_prefix(r"\\?\UNC\")
+        .or_else(|| raw.strip_prefix(r"\\?\unc\"))
+    {
+        let simplified = format!(r"\\{rest}");
+        if simplified.encode_utf16().count() <= MAX_LEGACY_WIN_PATH {
+            return simplified;
+        }
+        return raw.to_string();
+    }
+
+    if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        let bytes = rest.as_bytes();
+        let is_drive_path = bytes.len() >= 2
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && (bytes.len() == 2 || bytes[2] == b'\\' || bytes[2] == b'/');
+        if is_drive_path && rest.encode_utf16().count() <= MAX_LEGACY_WIN_PATH {
+            return rest.to_string();
+        }
+    }
+
+    raw.to_string()
+}
+
+/// Normalizes a Windows path string: strips any `\\?\` verbatim prefix,
+/// converts forward slashes (such as from Git on Windows) to backslashes,
+/// and trims trailing separators except on drive roots (`C:\`).
+#[cfg(any(windows, test))]
+pub(crate) fn normalize_windows_path_string(raw: &str) -> String {
+    let stripped = strip_windows_verbatim_prefix(raw);
+    let mut normalized = stripped.replace('/', r"\");
+    while normalized.ends_with('\\') && normalized.len() > 3 {
+        if normalized == r"\\" {
+            break;
+        }
+        normalized.pop();
+    }
+    normalized
+}
+
+/// Canonicalizes an existing path on disk and returns a clean, shell-safe
+/// representation. On Windows, strips the `\\?\` verbatim prefix emitted by
+/// `std::fs::canonicalize` and enforces backslash separators so workspace keys,
+/// Git worktrees, and shell `cwd` all match.
+pub(crate) fn canonicalize_path_clean(path: &Path) -> Option<PathBuf> {
+    let canon = fs::canonicalize(path).ok()?;
+    #[cfg(windows)]
+    {
+        Some(PathBuf::from(normalize_windows_path_string(
+            &canon.to_string_lossy(),
+        )))
+    }
+    #[cfg(not(windows))]
+    {
+        Some(canon)
+    }
+}
+
+/// Best-effort clean path normalization for paths that may or may not exist yet
+/// on disk (e.g. a newly created worktree target or a `cwd` passed to PTY/Git).
+pub(crate) fn normalize_path_clean(path: &Path) -> PathBuf {
+    if let Some(canon) = canonicalize_path_clean(path) {
+        return canon;
+    }
+    #[cfg(windows)]
+    {
+        PathBuf::from(normalize_windows_path_string(&path.to_string_lossy()))
+    }
+    #[cfg(not(windows))]
+    {
+        path.to_path_buf()
+    }
+}
+
 #[tauri::command]
 pub async fn canonicalize_directory(path: String) -> Option<String> {
     tauri::async_runtime::spawn_blocking(move || {
@@ -82,9 +166,7 @@ pub async fn canonicalize_directory(path: String) -> Option<String> {
         if !p.is_dir() {
             return None;
         }
-        fs::canonicalize(p)
-            .ok()
-            .map(|canon| canon.to_string_lossy().to_string())
+        canonicalize_path_clean(p).map(|canon| canon.to_string_lossy().to_string())
     })
     .await
     .ok()
@@ -163,5 +245,43 @@ mod tests {
         assert_eq!(parsed.sidebar_width, Some(320));
         assert!(parsed.sidebar_collapsed);
         assert_eq!(parsed.agent_notifications, Some(false));
+    }
+
+    #[test]
+    fn strips_windows_verbatim_prefixes_and_normalizes_separators() {
+        assert_eq!(
+            strip_windows_verbatim_prefix(r"\\?\C:\Users\dev\repo"),
+            r"C:\Users\dev\repo"
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(r"\\?\D:\"),
+            r"D:\"
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(r"\\?\UNC\fileserver\share\repo"),
+            r"\\fileserver\share\repo"
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix("/Users/dev/repo"),
+            "/Users/dev/repo"
+        );
+
+        assert_eq!(
+            normalize_windows_path_string(r"\\?\C:\Users\João\repo.worktrees\feat-1\"),
+            r"C:\Users\João\repo.worktrees\feat-1"
+        );
+        assert_eq!(
+            normalize_windows_path_string("C:/Users/dev/repo.worktrees/feat-1/"),
+            r"C:\Users\dev\repo.worktrees\feat-1"
+        );
+        assert_eq!(
+            normalize_windows_path_string(r"C:/Users/dev/repo.worktrees\feat-1"),
+            r"C:\Users\dev\repo.worktrees\feat-1"
+        );
+        assert_eq!(normalize_windows_path_string(r"\\?\C:\"), r"C:\");
+
+        // Paths exceeding legacy MAX_PATH must keep the \\?\ verbatim prefix.
+        let long_path = format!(r"\\?\C:\{}", "a".repeat(260));
+        assert_eq!(strip_windows_verbatim_prefix(&long_path), long_path);
     }
 }

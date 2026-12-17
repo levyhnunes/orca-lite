@@ -1,8 +1,10 @@
 mod agent_hooks;
 mod git;
+mod git_watcher;
 mod pty;
 mod store;
 
+use git_watcher::GitWatcher;
 use pty::PtyManager;
 use tauri::Manager;
 
@@ -42,6 +44,7 @@ pub fn run() {
                     agent_hooks::AgentHookServer::disabled(app.handle())
                 });
             app.manage(hook_server);
+            app.manage(GitWatcher::start(app.handle()));
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -58,6 +61,8 @@ pub fn run() {
             git::git_commit_files,
             git::git_working_diff,
             git::git_commit_diff,
+            git_watcher::git_sync_watchers,
+            git_watcher::git_probe_non_git_projects,
             store::load_state,
             store::save_state,
             store::canonicalize_directory,
@@ -72,6 +77,8 @@ pub fn run() {
             if let tauri::RunEvent::Exit = event {
                 let manager = app_handle.state::<PtyManager>();
                 manager.kill_all();
+                let watcher = app_handle.state::<GitWatcher>();
+                watcher.shutdown();
             }
         });
 }

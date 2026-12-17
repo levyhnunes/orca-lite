@@ -19,11 +19,16 @@ import { TitleBar } from "./components/TitleBar";
 import { Toast } from "./components/Toast";
 import { baseName, shellEscapePath } from "./lib/paths";
 import { matchGlobalShortcut } from "./lib/shortcuts";
-import { pickFolder, subscribeTauriEvent } from "./lib/tauri";
+import {
+  gitProbeNonGitProjects,
+  pickFolder,
+  subscribeTauriEvent,
+} from "./lib/tauri";
 import { terminalSessions } from "./lib/terminalSessions";
 import { useAppStore } from "./store/useAppStore";
 import type {
   AgentHookEvent,
+  GitRepoUpdatedEvent,
   Project,
   TerminalTab,
   WorktreeInfo,
@@ -145,6 +150,45 @@ export function App() {
       ),
     [],
   );
+
+  // Listen for reactive Git metadata updates emitted by Rust's .git watcher.
+  useEffect(
+    () =>
+      subscribeTauriEvent<GitRepoUpdatedEvent>(
+        "git-repo-updated",
+        ({ projectId, repoInfo }) => {
+          useAppStore.getState().applyExternalRepoInfo(projectId, repoInfo);
+        },
+        "Failed to listen for git repository updates",
+      ),
+    [],
+  );
+
+  // Lightweight window-focus probe for non-Git projects so folders initialized
+  // later with `git init` upgrade automatically without watching working trees.
+  useEffect(() => {
+    const onWindowFocus = () => {
+      const {
+        initialized: isInit,
+        projects: currentProjects,
+        repoInfoByProjectId: infoById,
+      } = useAppStore.getState();
+      if (!isInit) return;
+
+      const nonGitProjects = currentProjects
+        .filter((p) => infoById[p.id]?.isGitRepo === false)
+        .map((p) => ({ projectId: p.id, path: p.path }));
+
+      if (nonGitProjects.length === 0) return;
+
+      void gitProbeNonGitProjects(nonGitProjects).catch((err) => {
+        console.error("Failed to probe non-git projects:", err);
+      });
+    };
+
+    window.addEventListener("focus", onWindowFocus);
+    return () => window.removeEventListener("focus", onWindowFocus);
+  }, []);
 
   // Files dropped on the window are pasted into the visible terminal as escaped paths,
   // like native macOS terminals (Claude Code reads dropped screenshots this way).

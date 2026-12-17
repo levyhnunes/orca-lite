@@ -38,8 +38,9 @@ export function CreateWorktreeModal({
 
   const branchExists = branches.includes(branchName.trim());
   const folderSlug = sanitizePreview(branchName) || "<branch>";
+  const pathSep = worktreesDir?.includes("\\") ? "\\" : "/";
   const previewPath = worktreesDir
-    ? `${worktreesDir}/${folderSlug}`
+    ? `${worktreesDir}${pathSep}${folderSlug}`
     : `../${project.name}.worktrees/${folderSlug}`;
 
   const handleSubmit = async (e: React.FormEvent) => {

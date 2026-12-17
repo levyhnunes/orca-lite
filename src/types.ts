@@ -45,6 +45,16 @@ export interface RepoInfo {
   worktrees: WorktreeInfo[];
 }
 
+export interface WatchedProjectInput {
+  projectId: string;
+  path: string;
+}
+
+export interface GitRepoUpdatedEvent {
+  projectId: string;
+  repoInfo: RepoInfo;
+}
+
 export interface CreateWorktreeResult {
   worktree: WorktreeInfo;
   worktrees: WorktreeInfo[];

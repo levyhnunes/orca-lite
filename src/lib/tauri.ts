@@ -18,6 +18,7 @@ import type {
   PersistedState,
   PtyEvent,
   RepoInfo,
+  WatchedProjectInput,
 } from "../types";
 
 export function subscribeTauriEvent<T>(
@@ -151,6 +152,18 @@ export function openNativeEmojiPicker(): Promise<boolean> {
 
 export function gitInspectRepo(path: string): Promise<RepoInfo> {
   return invoke<RepoInfo>("git_inspect_repo", { path });
+}
+
+export function gitSyncWatchers(
+  projects: WatchedProjectInput[],
+): Promise<void> {
+  return invoke("git_sync_watchers", { projects });
+}
+
+export function gitProbeNonGitProjects(
+  projects: WatchedProjectInput[],
+): Promise<void> {
+  return invoke("git_probe_non_git_projects", { projects });
 }
 
 export function gitListBranches(repoPath: string): Promise<string[]> {

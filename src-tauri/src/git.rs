@@ -10,7 +10,7 @@ const BINARY_SNIFF_BYTES: usize = 8192;
 const DEFAULT_COMMIT_LIMIT: u32 = 50;
 const MAX_COMMIT_LIMIT: u32 = 200;
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WorktreeInfo {
     pub path: String,
@@ -20,7 +20,7 @@ pub struct WorktreeInfo {
     pub is_detached: bool,
 }
 
-#[derive(Clone, Debug, Default, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RepoInfo {
     pub is_git_repo: bool,
@@ -82,11 +82,18 @@ pub struct GitDiffResult {
 }
 
 fn git_command(cwd: &str, args: &[&str]) -> Command {
+    let clean_cwd = crate::store::normalize_path_clean(Path::new(cwd));
     let mut cmd = Command::new("git");
-    cmd.current_dir(cwd)
+    cmd.current_dir(clean_cwd)
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("LC_ALL", "C")
         .args(args);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
     cmd
 }
 
@@ -129,8 +136,8 @@ fn parse_porcelain_worktrees(output: &str) -> Vec<WorktreeInfo> {
     let mut current: Option<WorktreeInfo> = None;
 
     for line in output.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
+        let trimmed = line.trim_end_matches('\r');
+        if trimmed.trim().is_empty() {
             if let Some(wt) = current.take() {
                 worktrees.push(wt);
             }
@@ -149,6 +156,7 @@ fn parse_porcelain_worktrees(output: &str) -> Vec<WorktreeInfo> {
                 is_detached: false,
             });
         } else if let Some(wt) = current.as_mut() {
+            let trimmed = trimmed.trim();
             if let Some(rest) = trimmed.strip_prefix("HEAD ") {
                 wt.head = rest.chars().take(8).collect();
             } else if let Some(rest) = trimmed.strip_prefix("branch ") {
@@ -166,6 +174,14 @@ fn parse_porcelain_worktrees(output: &str) -> Vec<WorktreeInfo> {
     worktrees
 }
 
+fn normalize_worktree_paths(worktrees: &mut [WorktreeInfo]) {
+    for wt in worktrees {
+        wt.path = crate::store::normalize_path_clean(Path::new(&wt.path))
+            .to_string_lossy()
+            .to_string();
+    }
+}
+
 fn sanitize_branch_folder(branch: &str) -> String {
     branch
         .trim()
@@ -179,7 +195,33 @@ fn sanitize_branch_folder(branch: &str) -> String {
         .to_string()
 }
 
-fn inspect_repo_sync(path: &str) -> RepoInfo {
+pub(crate) fn resolve_git_common_dir(path: &str) -> Option<PathBuf> {
+    let base = Path::new(path);
+    if !base.is_dir() {
+        return None;
+    }
+
+    let raw = run_git(path, &["rev-parse", "--path-format=absolute", "--git-common-dir"])
+        .or_else(|_| run_git(path, &["rev-parse", "--git-common-dir"]))
+        .ok()?;
+
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let candidate = PathBuf::from(trimmed);
+    let resolved = if candidate.is_absolute() {
+        candidate
+    } else {
+        base.join(candidate)
+    };
+
+    let canonical = crate::store::normalize_path_clean(&resolved);
+    canonical.is_dir().then_some(canonical)
+}
+
+pub(crate) fn inspect_repo_sync(path: &str) -> RepoInfo {
     if !Path::new(path).is_dir() {
         return RepoInfo::default();
     }
@@ -187,10 +229,13 @@ fn inspect_repo_sync(path: &str) -> RepoInfo {
     let Ok(root_out) = run_git(path, &["rev-parse", "--show-toplevel"]) else {
         return RepoInfo::default();
     };
-    let root = root_out.trim().to_string();
+    let root = crate::store::normalize_path_clean(Path::new(root_out.trim()))
+        .to_string_lossy()
+        .to_string();
 
     let wt_output = run_git(&root, &["worktree", "list", "--porcelain"]).unwrap_or_default();
-    let worktrees = parse_porcelain_worktrees(&wt_output);
+    let mut worktrees = parse_porcelain_worktrees(&wt_output);
+    normalize_worktree_paths(&mut worktrees);
 
     let current_branch = worktrees
         .iter()
@@ -203,7 +248,11 @@ fn inspect_repo_sync(path: &str) -> RepoInfo {
                 .filter(|s| !s.is_empty())
         });
 
-    let worktrees_dir = Some(worktrees_base_dir(&root).to_string_lossy().to_string());
+    let worktrees_dir = Some(
+        crate::store::normalize_path_clean(&worktrees_base_dir(&root))
+            .to_string_lossy()
+            .to_string(),
+    );
 
     RepoInfo {
         is_git_repo: true,
@@ -246,8 +295,9 @@ pub async fn git_create_worktree(
             return Err("Branch name cannot be empty.".to_string());
         }
 
-        let repo_root = run_git(&repo_path, &["rev-parse", "--show-toplevel"])?
-            .trim()
+        let repo_root_raw = run_git(&repo_path, &["rev-parse", "--show-toplevel"])?;
+        let repo_root = crate::store::normalize_path_clean(Path::new(repo_root_raw.trim()))
+            .to_string_lossy()
             .to_string();
 
         let folder_name = sanitize_branch_folder(branch);
@@ -265,7 +315,9 @@ pub async fn git_create_worktree(
                 .map_err(|e| format!("Could not create worktrees directory: {e}"))?;
         }
 
-        let target_str = target_path.to_string_lossy().to_string();
+        let target_str = crate::store::normalize_path_clean(&target_path)
+            .to_string_lossy()
+            .to_string();
         let ref_check = format!("refs/heads/{branch}");
         let branch_exists =
             run_git(&repo_root, &["show-ref", "--verify", "--quiet", &ref_check]).is_ok();
@@ -279,10 +331,10 @@ pub async fn git_create_worktree(
         }
 
         let wt_output = run_git(&repo_root, &["worktree", "list", "--porcelain"])?;
-        let worktrees = parse_porcelain_worktrees(&wt_output);
+        let mut worktrees = parse_porcelain_worktrees(&wt_output);
+        normalize_worktree_paths(&mut worktrees);
 
-        let canonical_target = std::fs::canonicalize(&target_path)
-            .unwrap_or(target_path)
+        let canonical_target = crate::store::normalize_path_clean(&target_path)
             .to_string_lossy()
             .to_string();
 
@@ -996,5 +1048,69 @@ index 111..222 100644
         assert!(validate_commit_hash("2a7142ad4").is_ok());
         assert!(validate_commit_hash("--exec=evil").is_err());
         assert!(validate_commit_hash("abc").is_err());
+    }
+
+    #[test]
+    fn compares_repo_info_for_equality() {
+        let wt_a = WorktreeInfo {
+            path: "/repo".to_string(),
+            head: "12345678".to_string(),
+            branch: Some("main".to_string()),
+            is_main: true,
+            is_detached: false,
+        };
+        let repo_a = RepoInfo {
+            is_git_repo: true,
+            current_branch: Some("main".to_string()),
+            worktrees_dir: Some("/repo.worktrees".to_string()),
+            worktrees: vec![wt_a.clone()],
+        };
+        let repo_b = repo_a.clone();
+        let mut repo_c = repo_a.clone();
+        repo_c.worktrees[0].branch = Some("feat/new".to_string());
+
+        assert_eq!(repo_a, repo_b);
+        assert_ne!(repo_a, repo_c);
+    }
+
+    #[test]
+    fn resolves_common_git_dir_for_main_and_linked_worktree() {
+        let unique = format!(
+            "orca-lite-git-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        );
+        let root = std::env::temp_dir().join(unique);
+        let repo_dir = root.join("repo");
+        let non_git_dir = root.join("plain");
+        let linked_wt_dir = root.join("linked-wt");
+
+        std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+        std::fs::create_dir_all(&non_git_dir).expect("create non-git dir");
+
+        let repo_str = repo_dir.to_string_lossy().to_string();
+        let non_git_str = non_git_dir.to_string_lossy().to_string();
+        let linked_str = linked_wt_dir.to_string_lossy().to_string();
+
+        let _ = run_git(&repo_str, &["init", "-b", "main"]).expect("git init");
+        let _ = run_git(&repo_str, &["config", "user.email", "test@example.com"]);
+        let _ = run_git(&repo_str, &["config", "user.name", "Test"]);
+        let _ = run_git(&repo_str, &["commit", "--allow-empty", "-m", "init"]).expect("commit");
+        let _ = run_git(&repo_str, &["worktree", "add", "-b", "feat", &linked_str])
+            .expect("worktree add");
+
+        let main_common = resolve_git_common_dir(&repo_str);
+        let linked_common = resolve_git_common_dir(&linked_str);
+        let plain_common = resolve_git_common_dir(&non_git_str);
+
+        let expected = std::fs::canonicalize(repo_dir.join(".git")).expect("canonical .git");
+        assert_eq!(main_common.as_ref(), Some(&expected));
+        assert_eq!(linked_common.as_ref(), Some(&expected));
+        assert_eq!(plain_common, None);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
