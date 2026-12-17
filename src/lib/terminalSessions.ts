@@ -378,17 +378,19 @@ class TerminalSessionManager {
       // OSC 8 hyperlinks (e.g. links printed by gh / Claude Code). Without this,
       // xterm falls back to a window.confirm() "potentially dangerous" prompt.
       linkHandler: {
-        activate: (_event, uri) => {
-          if (/^https?:\/\//i.test(uri)) openExternalUrl(uri);
-        },
+        activate: (event, uri) => openTerminalLink(event, uri),
         allowNonHttpProtocols: false,
       },
     });
 
+    const openTerminalLink = (event: MouseEvent, uri: string) => {
+      if (event.button !== 0 || term.hasSelection()) return;
+      if (!/^https?:\/\//i.test(uri)) return;
+      void openExternalUrl(uri);
+    };
+
     const fitAddon = new FitAddon();
-    const webLinksAddon = new WebLinksAddon((_event, uri) => {
-      openExternalUrl(uri);
-    });
+    const webLinksAddon = new WebLinksAddon(openTerminalLink);
     term.loadAddon(fitAddon);
     term.loadAddon(webLinksAddon);
 

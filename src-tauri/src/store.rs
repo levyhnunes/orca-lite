@@ -35,6 +35,9 @@ pub struct PersistedState {
     /// Whether the left sidebar is collapsed (toggled via Cmd+B).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub sidebar_collapsed: bool,
+    /// Whether desktop notifications for agent events are enabled; absent = true.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_notifications: Option<bool>,
 }
 
 fn state_file_path(app: &AppHandle) -> Result<PathBuf, String> {
@@ -110,6 +113,7 @@ mod tests {
         assert_eq!(state.terminal_font_size, None);
         assert_eq!(state.sidebar_width, None);
         assert!(!state.sidebar_collapsed);
+        assert_eq!(state.agent_notifications, None);
     }
 
     #[test]
@@ -136,6 +140,7 @@ mod tests {
             terminal_font_size: Some(15),
             sidebar_width: Some(320),
             sidebar_collapsed: true,
+            agent_notifications: Some(false),
         };
 
         let json = serde_json::to_string(&state).expect("should serialize");
@@ -147,6 +152,7 @@ mod tests {
         assert!(json.contains("\"terminalFontSize\":15"));
         assert!(json.contains("\"sidebarWidth\":320"));
         assert!(json.contains("\"sidebarCollapsed\":true"));
+        assert!(json.contains("\"agentNotifications\":false"));
 
         let parsed: PersistedState = serde_json::from_str(&json).expect("should deserialize");
         assert_eq!(parsed.projects, state.projects);
@@ -156,5 +162,6 @@ mod tests {
         assert_eq!(parsed.terminal_font_size, Some(15));
         assert_eq!(parsed.sidebar_width, Some(320));
         assert!(parsed.sidebar_collapsed);
+        assert_eq!(parsed.agent_notifications, Some(false));
     }
 }

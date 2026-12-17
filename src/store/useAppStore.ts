@@ -1,5 +1,9 @@
 import { create } from "zustand";
 import {
+  clearTabNotificationCooldown,
+  maybeNotifyAgentTransition,
+} from "../lib/agentNotifications";
+import {
   aggregateWorkspaceAgentStatus,
   areWorkspaceSummariesEqual,
 } from "../lib/agentSignals";
@@ -57,6 +61,8 @@ interface AppStore {
   sidebarWidth: number;
   /** Whether the left sidebar is collapsed (Cmd+B). */
   sidebarCollapsed: boolean;
+  /** Whether OS notifications are sent for background agent waiting/done events. */
+  agentNotifications: boolean;
   projects: Project[];
   repoInfoByProjectId: Record<string, RepoInfo>;
   collapsedProjects: Record<string, boolean>;
@@ -74,6 +80,7 @@ interface AppStore {
   zoomTerminal: (step: -1 | 0 | 1) => void;
   setSidebarWidth: (width: number) => void;
   toggleSidebar: () => void;
+  setAgentNotifications: (enabled: boolean) => void;
   toggleProjectFilter: (projectId: string) => void;
   clearProjectFilter: () => void;
   showToast: (message: string) => void;
@@ -216,6 +223,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
   terminalFontSize: DEFAULT_TERMINAL_FONT_SIZE,
   sidebarWidth: DEFAULT_SIDEBAR_WIDTH,
   sidebarCollapsed: false,
+  agentNotifications: true,
   projects: [],
   repoInfoByProjectId: {},
   collapsedProjects: {},
@@ -259,6 +267,14 @@ export const useAppStore = create<AppStore>((set, get) => ({
 
   toggleSidebar: () => {
     set((state) => ({ sidebarCollapsed: !state.sidebarCollapsed }));
+  },
+
+  setAgentNotifications: (enabled: boolean) => {
+    set((state) =>
+      state.agentNotifications === enabled
+        ? state
+        : { agentNotifications: enabled },
+    );
   },
 
   toggleProjectFilter: (projectId: string) => {
@@ -322,6 +338,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
           saved.sidebarWidth ?? DEFAULT_SIDEBAR_WIDTH,
         ),
         sidebarCollapsed: Boolean(saved.sidebarCollapsed),
+        agentNotifications: saved.agentNotifications ?? true,
         projectFilterIds: (saved.projectFilterIds ?? []).filter((id) =>
           canonicalProjects.some((p) => p.id === id),
         ),
@@ -632,6 +649,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
   },
 
   closeTab: (workspacePath: string, tabId: string) => {
+    clearTabNotificationCooldown(tabId);
     void terminalSessions.destroy(tabId);
 
     set((state) => {
@@ -754,9 +772,12 @@ export const useAppStore = create<AppStore>((set, get) => ({
     workspacePath: string,
     nextState: TabAgentState | null,
   ) => {
+    const before = get();
+    const prevState = before.agentStateByTabId[tabId];
+
     set((state) => {
-      const prevState = state.agentStateByTabId[tabId];
-      if (nextState === null && !prevState) return state;
+      const currentPrev = state.agentStateByTabId[tabId];
+      if (nextState === null && !currentPrev) return state;
 
       const nextAgentStateByTabId =
         nextState === null
@@ -784,6 +805,19 @@ export const useAppStore = create<AppStore>((set, get) => ({
         agentStateByTabId: nextAgentStateByTabId,
         agentSummaryByWorkspace: nextAgentSummaryByWorkspace,
       };
+    });
+
+    maybeNotifyAgentTransition({
+      enabled: before.agentNotifications,
+      tabId,
+      workspacePath,
+      prevState,
+      nextState,
+      activeWorkspacePath: before.activeWorkspacePath,
+      activeTabId: before.activeTabByWorkspace[workspacePath],
+      projects: before.projects,
+      repoInfoByProjectId: before.repoInfoByProjectId,
+      tabs: before.tabsByWorkspace[workspacePath],
     });
   },
 }));
@@ -845,7 +879,8 @@ useAppStore.subscribe((state, prev) => {
     state.projectFilterIds === prev.projectFilterIds &&
     state.terminalFontSize === prev.terminalFontSize &&
     state.sidebarWidth === prev.sidebarWidth &&
-    state.sidebarCollapsed === prev.sidebarCollapsed
+    state.sidebarCollapsed === prev.sidebarCollapsed &&
+    state.agentNotifications === prev.agentNotifications
   ) {
     return;
   }
@@ -865,6 +900,7 @@ useAppStore.subscribe((state, prev) => {
         ? undefined
         : state.sidebarWidth,
     sidebarCollapsed: state.sidebarCollapsed || undefined,
+    agentNotifications: state.agentNotifications ? undefined : false,
   };
   persistQueue = persistQueue
     .then(() => savePersistedState(snapshot))

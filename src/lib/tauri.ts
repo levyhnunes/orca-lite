@@ -1,6 +1,11 @@
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
+import {
+  isPermissionGranted,
+  requestPermission,
+  sendNotification,
+} from "@tauri-apps/plugin-notification";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import type {
   AgentIntegrationInfo,
@@ -50,11 +55,81 @@ export async function pickFolder(): Promise<string | null> {
   return typeof selected === "string" ? selected : null;
 }
 
+const ALLOWED_EXTERNAL_PROTOCOLS = new Set([
+  "http:",
+  "https:",
+  "mailto:",
+  "tel:",
+]);
+
 export async function openExternalUrl(url: string): Promise<void> {
+  let normalized: string;
   try {
-    await openUrl(url);
+    const parsed = new URL(url);
+    if (!ALLOWED_EXTERNAL_PROTOCOLS.has(parsed.protocol)) return;
+    // tauri-plugin-opener validates URL scopes with case-sensitive globs (e.g. "https://*").
+    normalized = url.replace(/^[a-z][a-z0-9+.-]*:/i, (scheme) =>
+      scheme.toLowerCase(),
+    );
+  } catch {
+    return;
+  }
+
+  try {
+    await openUrl(normalized);
   } catch (err) {
     console.error("Failed to open external url:", err);
+  }
+}
+
+let cachedNotificationPermission: boolean | null = null;
+let pendingPermissionCheck: Promise<boolean> | null = null;
+
+/**
+ * Ensures OS notification permission is granted, caching the result so repeated
+ * agent transitions don't incur extra IPC calls or overlapping prompts.
+ */
+export function ensureNotificationPermission(
+  forceRecheck = false,
+): Promise<boolean> {
+  if (!forceRecheck && cachedNotificationPermission !== null) {
+    return Promise.resolve(cachedNotificationPermission);
+  }
+  if (pendingPermissionCheck) {
+    return pendingPermissionCheck;
+  }
+
+  pendingPermissionCheck = (async () => {
+    try {
+      let granted = await isPermissionGranted();
+      if (!granted) {
+        granted = (await requestPermission()) === "granted";
+      }
+      cachedNotificationPermission = granted;
+      return granted;
+    } catch {
+      cachedNotificationPermission = false;
+      return false;
+    } finally {
+      pendingPermissionCheck = null;
+    }
+  })();
+
+  return pendingPermissionCheck;
+}
+
+export async function sendDesktopNotification(
+  title: string,
+  body?: string,
+): Promise<boolean> {
+  const granted = await ensureNotificationPermission();
+  if (!granted) return false;
+  try {
+    sendNotification(body ? { title, body } : { title });
+    return true;
+  } catch (err) {
+    console.error("Failed to send desktop notification:", err);
+    return false;
   }
 }
 

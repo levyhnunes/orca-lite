@@ -26,6 +26,8 @@ export interface PersistedState {
   sidebarWidth?: number;
   /** Whether the left sidebar is collapsed (toggled via Cmd+B). */
   sidebarCollapsed?: boolean;
+  /** Whether OS notifications for agent transitions are enabled; absent = true. */
+  agentNotifications?: boolean;
 }
 
 export interface WorktreeInfo {
