@@ -2,6 +2,7 @@ import {
   memo,
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -12,12 +13,68 @@ import {
   FileWarning,
   Loader2,
 } from "lucide-react";
-import { parseUnifiedDiff } from "../lib/gitDiff";
+import { parseUnifiedDiff, type DiffLine } from "../lib/gitDiff";
 import { splitFilePath } from "../lib/paths";
 import type { GitDiffResult, GitFileChange, GitFileStatus } from "../types";
 
 const ROW_HEIGHT = 20;
 const OVERSCAN_ROWS = 25;
+const ESTIMATED_CHAR_WIDTH = 6.9;
+const CODE_CHROME_WIDTH = 100; // 36px old + 36px new + 20px sign + 8px right padding
+const META_CHROME_WIDTH = 96; // 72px gutter + 24px horizontal padding
+
+function estimateWrappedHeight(line: DiffLine, viewportWidth: number): number {
+  const chrome =
+    line.kind === "hunk" || line.kind === "meta"
+      ? META_CHROME_WIDTH
+      : CODE_CHROME_WIDTH;
+  const contentWidth = Math.max(120, viewportWidth - chrome);
+  const charsPerLine = Math.max(
+    1,
+    Math.floor(contentWidth / ESTIMATED_CHAR_WIDTH),
+  );
+  const content = line.content;
+  if (content.length === 0) return ROW_HEIGHT;
+
+  let visualLen = 0;
+  for (let i = 0; i < content.length; i++) {
+    visualLen += content.charCodeAt(i) === 9 ? 8 : 1;
+  }
+  return Math.max(1, Math.ceil(visualLen / charsPerLine)) * ROW_HEIGHT;
+}
+
+function buildOffsets(
+  lines: DiffLine[],
+  viewportWidth: number,
+  measured: Map<number, number>,
+): Int32Array {
+  const offsets = new Int32Array(lines.length + 1);
+  let y = 0;
+  for (let i = 0; i < lines.length; i++) {
+    offsets[i] = y;
+    y += measured.get(i) ?? estimateWrappedHeight(lines[i], viewportWidth);
+  }
+  offsets[lines.length] = y;
+  return offsets;
+}
+
+function findRowAtOffset(offsets: Int32Array, targetY: number): number {
+  const count = offsets.length - 1;
+  if (count <= 0 || targetY <= 0) return 0;
+  if (targetY >= offsets[count]) return count - 1;
+
+  let lo = 0;
+  let hi = count - 1;
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >> 1;
+    if (offsets[mid] <= targetY) {
+      lo = mid;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  return lo;
+}
 
 interface FileStatusBadgeProps {
   status: GitFileStatus;
@@ -208,9 +265,17 @@ export const GitDiffView = memo(function GitDiffView({
   );
 
   const scrollRef = useRef<HTMLDivElement | null>(null);
+  const rowsRef = useRef<HTMLDivElement | null>(null);
   const scrollRafRef = useRef<number | null>(null);
+  const measuredHeightsRef = useRef<Map<number, number>>(new Map());
+  const prevLayoutRef = useRef<{ key: string; diff: GitDiffResult | null }>({
+    key: "",
+    diff: null,
+  });
   const [scrollTop, setScrollTop] = useState(0);
   const [viewportHeight, setViewportHeight] = useState(600);
+  const [viewportWidth, setViewportWidth] = useState(640);
+  const [measureVersion, setMeasureVersion] = useState(0);
 
   // Reset scroll position when switching files or receiving a fresh diff
   useEffect(() => {
@@ -221,15 +286,29 @@ export const GitDiffView = memo(function GitDiffView({
     }
   }, [file?.path, diffResult]);
 
-  // Measure visible viewport height for windowed rendering
+  const isScrollable = Boolean(
+    file && !loading && !error && !diffResult?.isBinary && parsedLines.length > 0,
+  );
+
+  // Measure visible viewport dimensions for variable-height windowed rendering
   useEffect(() => {
+    if (!isScrollable) return;
     const el = scrollRef.current;
     if (!el) return;
 
-    setViewportHeight(el.clientHeight || 600);
+    if (el.clientHeight > 0) setViewportHeight(el.clientHeight);
+    if (el.clientWidth > 0) setViewportWidth(el.clientWidth);
     const observer = new ResizeObserver((entries) => {
-      const height = entries[0]?.contentRect.height;
-      if (height) setViewportHeight(height);
+      const rect = entries[0]?.contentRect;
+      if (!rect) return;
+      const height = Math.round(rect.height);
+      const width = Math.round(rect.width);
+      if (height > 0) {
+        setViewportHeight((prev) => (prev === height ? prev : height));
+      }
+      if (width > 0) {
+        setViewportWidth((prev) => (prev === width ? prev : width));
+      }
     });
     observer.observe(el);
 
@@ -240,7 +319,7 @@ export const GitDiffView = memo(function GitDiffView({
         scrollRafRef.current = null;
       }
     };
-  }, [parsedLines.length > 0]);
+  }, [isScrollable]);
 
   const handleScroll = useCallback(() => {
     if (scrollRafRef.current !== null) return;
@@ -252,6 +331,68 @@ export const GitDiffView = memo(function GitDiffView({
     });
   }, []);
 
+  // Invalidate cached DOM row measurements whenever the diff or wrap width changes
+  const layoutKey = `${file?.path ?? ""}\0${viewportWidth}`;
+  if (
+    prevLayoutRef.current.key !== layoutKey ||
+    prevLayoutRef.current.diff !== diffResult
+  ) {
+    prevLayoutRef.current = { key: layoutKey, diff: diffResult };
+    measuredHeightsRef.current.clear();
+  }
+
+  const offsets = useMemo(
+    () => buildOffsets(parsedLines, viewportWidth, measuredHeightsRef.current),
+    // measureVersion forces offset recomputation after DOM row heights are reconciled
+    [parsedLines, viewportWidth, measureVersion],
+  );
+  const totalHeight = offsets[parsedLines.length] ?? 0;
+
+  const firstVisible = findRowAtOffset(offsets, scrollTop);
+  const lastVisible = findRowAtOffset(offsets, scrollTop + viewportHeight);
+  const startIdx = Math.max(0, firstVisible - OVERSCAN_ROWS);
+  const endIdx = Math.min(parsedLines.length, lastVisible + 1 + OVERSCAN_ROWS);
+  const visibleLines = parsedLines.slice(startIdx, endIdx);
+
+  // Reconcile estimated wrapped row heights with actual rendered DOM heights
+  useLayoutEffect(() => {
+    if (!isScrollable) return;
+    const container = rowsRef.current;
+    if (!container || visibleLines.length === 0) return;
+
+    const measured = measuredHeightsRef.current;
+    const children = container.children;
+    const currentScrollTop = scrollRef.current?.scrollTop ?? scrollTop;
+    let changed = false;
+    let scrollDelta = 0;
+
+    for (let i = 0; i < children.length; i++) {
+      const idx = startIdx + i;
+      if (idx >= parsedLines.length) break;
+      const actual = (children[i] as HTMLElement).offsetHeight;
+      if (actual <= 0) continue;
+
+      const prev =
+        measured.get(idx) ??
+        estimateWrappedHeight(parsedLines[idx], viewportWidth);
+      if (actual !== prev) {
+        measured.set(idx, actual);
+        changed = true;
+        if (offsets[idx] < currentScrollTop) {
+          scrollDelta += actual - prev;
+        }
+      }
+    }
+
+    if (changed) {
+      if (scrollDelta !== 0 && scrollRef.current) {
+        scrollRef.current.scrollTop += scrollDelta;
+        setScrollTop(scrollRef.current.scrollTop);
+      }
+      setMeasureVersion((v) => v + 1);
+    }
+  }, [isScrollable, startIdx, endIdx, parsedLines, viewportWidth]);
+
   if (!file) {
     return (
       <div className="flex h-full flex-col items-center justify-center gap-2 p-6 text-center text-xs text-fg-muted">
@@ -262,15 +403,6 @@ export const GitDiffView = memo(function GitDiffView({
   }
 
   const { dir, name } = splitFilePath(file.path);
-  const startIdx = Math.max(
-    0,
-    Math.floor(scrollTop / ROW_HEIGHT) - OVERSCAN_ROWS,
-  );
-  const endIdx = Math.min(
-    parsedLines.length,
-    Math.ceil((scrollTop + viewportHeight) / ROW_HEIGHT) + OVERSCAN_ROWS,
-  );
-  const visibleLines = parsedLines.slice(startIdx, endIdx);
 
   return (
     <div className="flex h-full min-w-0 flex-col bg-app">
@@ -334,13 +466,14 @@ export const GitDiffView = memo(function GitDiffView({
         <div
           ref={scrollRef}
           onScroll={handleScroll}
-          className="min-h-0 flex-1 overflow-auto font-mono text-[11.5px]"
+          className="min-h-0 flex-1 overflow-y-auto overflow-x-hidden font-mono text-[11.5px]"
         >
           <div
-            className="min-w-max"
+            ref={rowsRef}
+            className="w-full"
             style={{
-              paddingTop: startIdx * ROW_HEIGHT,
-              paddingBottom: (parsedLines.length - endIdx) * ROW_HEIGHT,
+              paddingTop: offsets[startIdx] ?? 0,
+              paddingBottom: Math.max(0, totalHeight - (offsets[endIdx] ?? 0)),
             }}
           >
             {visibleLines.map((line, offset) => {
@@ -350,12 +483,12 @@ export const GitDiffView = memo(function GitDiffView({
                 return (
                   <div
                     key={idx}
-                    className="flex h-5 items-center bg-diff-hunk-bg leading-5 text-diff-hunk-text"
+                    className="flex min-h-5 items-stretch bg-diff-hunk-bg leading-5 text-diff-hunk-text"
                   >
                     <span className="w-[72px] shrink-0 select-none border-r border-line-subtle/60 px-2 text-center text-[10px] opacity-70">
                       ···
                     </span>
-                    <span className="flex-1 whitespace-pre px-3">
+                    <span className="min-w-0 flex-1 whitespace-pre-wrap [overflow-wrap:anywhere] px-3">
                       {line.content}
                     </span>
                   </div>
@@ -366,10 +499,10 @@ export const GitDiffView = memo(function GitDiffView({
                 return (
                   <div
                     key={idx}
-                    className="flex h-5 items-center leading-5 text-fg-muted"
+                    className="flex min-h-5 items-stretch leading-5 text-fg-muted"
                   >
                     <span className="w-[72px] shrink-0 select-none border-r border-line-subtle/60 px-2" />
-                    <span className="flex-1 whitespace-pre px-3 italic">
+                    <span className="min-w-0 flex-1 whitespace-pre-wrap [overflow-wrap:anywhere] px-3 italic">
                       {line.content}
                     </span>
                   </div>
@@ -381,7 +514,7 @@ export const GitDiffView = memo(function GitDiffView({
               return (
                 <div
                   key={idx}
-                  className={`flex h-5 items-center leading-5 ${style.rowBg}`}
+                  className={`flex min-h-5 items-stretch leading-5 ${style.rowBg}`}
                 >
                   <span
                     className={`w-9 shrink-0 select-none px-1.5 text-right text-[10.5px] tabular-nums ${style.gutterBg}`}
@@ -393,12 +526,12 @@ export const GitDiffView = memo(function GitDiffView({
                   >
                     {line.newLine ?? ""}
                   </span>
-                  <span className="flex-1 whitespace-pre px-2 text-fg">
-                    <span
-                      className={`mr-1.5 inline-block w-2.5 select-none font-semibold ${style.signColor}`}
-                    >
-                      {style.sign}
-                    </span>
+                  <span
+                    className={`w-5 shrink-0 select-none pl-2 font-semibold ${style.signColor}`}
+                  >
+                    {style.sign}
+                  </span>
+                  <span className="min-w-0 flex-1 whitespace-pre-wrap [overflow-wrap:anywhere] pr-2 text-fg">
                     {line.content}
                   </span>
                 </div>
