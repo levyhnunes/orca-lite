@@ -509,7 +509,7 @@ const GitPanelContent = memo(function GitPanelContent({
           <button
             type="button"
             onClick={onClose}
-            title="Close Source Control view"
+            title="Close Source Control view (⌘⇧G)"
             className="flex h-6 w-6 items-center justify-center rounded-[3px] text-fg-muted transition hover:bg-surface-hover hover:text-fg"
           >
             <X className="h-3.5 w-3.5" />

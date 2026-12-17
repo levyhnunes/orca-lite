@@ -70,6 +70,11 @@ export function App() {
     createWtProject !== null ||
     removeWtTarget !== null;
 
+  const gitToggleRef = useRef<{ isGitRepo: boolean; toggle: () => void }>({
+    isGitRepo: false,
+    toggle: () => {},
+  });
+
   useEffect(() => {
     if (!initialized) {
       useAppStore.getState().hydrate();
@@ -220,6 +225,13 @@ export function App() {
       if (!wsPath) return;
 
       switch (shortcut.type) {
+        case "toggleGitPanel":
+          if (gitToggleRef.current.isGitRepo) {
+            e.preventDefault();
+            e.stopPropagation();
+            gitToggleRef.current.toggle();
+          }
+          break;
         case "newTab":
           e.preventDefault();
           e.stopPropagation();
@@ -316,6 +328,11 @@ export function App() {
       return opening;
     });
   }, [activeProjectId, isGitRepo]);
+
+  gitToggleRef.current = {
+    isGitRepo,
+    toggle: handleToggleGitPanel,
+  };
 
   const showGitPanel = gitPanelOpen && Boolean(activeWorkspacePath) && isGitRepo;
 

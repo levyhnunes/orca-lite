@@ -169,7 +169,7 @@ export const StatusBar = memo(function StatusBar({
           <button
             type="button"
             onClick={onToggleGitPanel}
-            title="Toggle Source Control — Changes & History"
+            title="Toggle Source Control — Changes & History (⌘⇧G)"
             className="flex h-full max-w-[200px] items-center gap-1 px-2 transition-colors hover:bg-surface-hover hover:text-fg"
           >
             <GitBranch className="h-3 w-3 shrink-0" />

@@ -207,10 +207,10 @@ export const TabBar = memo(function TabBar({
             aria-pressed={gitPanelOpen}
             title={
               gitPanelOpen
-                ? "Back to terminal"
-                : "Open Source Control & Diff view"
+                ? "Back to terminal (⌘⇧G)"
+                : "Open Source Control & Diff view (⌘⇧G)"
             }
-            className={`inline-flex h-[24px] max-w-[180px] cursor-pointer items-center gap-1.5 rounded-[3px] px-2 font-mono text-[11px] transition-colors ${
+            className={`inline-flex h-[24px] max-w-[220px] cursor-pointer items-center gap-1.5 rounded-[3px] px-2 font-mono text-[11px] transition-colors ${
               gitPanelOpen
                 ? "bg-accent-soft text-accent-text"
                 : "text-fg-secondary hover:bg-surface-hover hover:text-fg"
@@ -218,6 +218,13 @@ export const TabBar = memo(function TabBar({
           >
             <GitBranch className="h-3 w-3 shrink-0 text-accent-icon" />
             <span className="truncate">{branchName}</span>
+            <span
+              className={`hidden shrink-0 font-mono text-[10px] sm:inline ${
+                gitPanelOpen ? "text-accent-text/70" : "text-fg-muted/80"
+              }`}
+            >
+              ⌘⇧G
+            </span>
           </button>
         </div>
       )}

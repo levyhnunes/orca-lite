@@ -10,6 +10,7 @@ const SHORTCUTS = [
   { label: "Open Project Folder", keys: ["⌘", "O"] },
   { label: "Filter Explorer Projects", keys: ["⌘", "P"] },
   { label: "Toggle Primary Side Bar", keys: ["⌘", "B"] },
+  { label: "Toggle Source Control", keys: ["⌘", "⇧", "G"] },
   { label: "New Terminal Tab", keys: ["⌘", "T"] },
   { label: "Close Active Tab", keys: ["⌘", "W"] },
   { label: "Zoom Terminal In / Out", keys: ["⌘", "+ / −"] },

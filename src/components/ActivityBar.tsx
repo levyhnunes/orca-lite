@@ -87,7 +87,7 @@ export const ActivityBar = memo(function ActivityBar({
           disabled={!isGitRepo}
           title={
             isGitRepo
-              ? "Source Control — Changes & History"
+              ? "Source Control — Changes & History (⌘⇧G)"
               : "Source Control (open a Git repository)"
           }
           aria-pressed={gitPanelOpen}

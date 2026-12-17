@@ -76,8 +76,8 @@ export const TitleBar = memo(function TitleBar({
             !isGitRepo
               ? "Source Control available for Git repositories"
               : gitPanelOpen
-                ? "Hide Source Control Panel"
-                : "Show Source Control Panel"
+                ? "Hide Source Control Panel (⌘⇧G)"
+                : "Show Source Control Panel (⌘⇧G)"
           }
           aria-pressed={gitPanelOpen}
           className={`flex h-6 w-6 items-center justify-center rounded-[4px] transition disabled:cursor-not-allowed disabled:opacity-35 ${

@@ -2,6 +2,7 @@ export type GlobalShortcut =
   | { type: "addProject" }
   | { type: "openProjectFilter" }
   | { type: "toggleSidebar" }
+  | { type: "toggleGitPanel" }
   | { type: "newTab" }
   | { type: "closeTab" }
   | { type: "prevTab" }
@@ -30,6 +31,7 @@ export function matchGlobalShortcut(e: KeyboardEvent): GlobalShortcut | null {
   if (e.shiftKey) {
     if (key === "[" || e.code === "BracketLeft") return { type: "prevTab" };
     if (key === "]" || e.code === "BracketRight") return { type: "nextTab" };
+    if (key === "g") return { type: "toggleGitPanel" };
     return null;
   }
 
