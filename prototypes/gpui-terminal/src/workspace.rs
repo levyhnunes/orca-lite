@@ -7,7 +7,7 @@ use crate::{
     commands::{self, *},
     element,
     git::{self, CreateWorktreeResult, RepoInfo, WorktreeInfo},
-    git_panel::{ClosePanel, GitPanel},
+    git_panel::{self, GitPanel, PanelEvent},
     git_watcher::{git_probe_non_git_projects, git_sync_watchers, WatchedProjectInput},
     host::{async_runtime, new_id, HostEvent, Services, State},
     modals::{AgentHooks, CreateWorktree, EmojiPicker, Modal, RemoveWorktree, Shortcuts, Themes},
@@ -146,6 +146,8 @@ pub struct Workspace {
     pub tabs_scroll: ScrollHandle,
     /// The explorer should scroll to the current workspace.
     pub reveal: bool,
+    /// Width left for the terminal or the Git panel.
+    pub content_width: f32,
     focus: FocusHandle,
     window_active: bool,
     spinning: bool,
@@ -235,6 +237,7 @@ impl Workspace {
             sidebar_scroll: ScrollHandle::new(),
             tabs_scroll: ScrollHandle::new(),
             reveal: true,
+            content_width: 0.,
             focus: cx.focus_handle(),
             window_active: window.is_window_active(),
             spinning: false,
@@ -996,16 +999,25 @@ impl Workspace {
         }
     }
 
+    /// Opens the panel on the current workspace, on the tab it was already showing.
     fn open_git(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.git = None;
+        let before = self.git.take();
         if !self.is_git() {
             return;
         }
-        let (repo, mono) = (self.current.clone(), self.family.clone());
-        let panel = cx.new(|cx| GitPanel::new(repo, mono, cx));
-        cx.subscribe_in(&panel, window, |this, _, _: &ClosePanel, window, cx| {
-            this.git = None;
-            this.sync(window, cx);
+        let tab = before.map_or(git_panel::Tab::Changes, |panel| panel.read(cx).tab);
+        let (this, repo, mono) = (cx.weak_entity(), self.current.clone(), self.family.clone());
+        let panel = cx.new(|cx| GitPanel::new(this, repo, tab, mono, cx));
+        cx.subscribe_in(&panel, window, |this, _, event, window, cx| match event {
+            PanelEvent::Close => {
+                this.git = None;
+                this.sync(window, cx);
+            }
+            PanelEvent::Refresh => {
+                if let Some(id) = this.current_project().map(|p| p.id.clone()) {
+                    this.refresh_project(&id, window, cx);
+                }
+            }
         })
         .detach();
         self.git = Some(panel);
@@ -1344,9 +1356,10 @@ impl Render for Workspace {
             (None, None) => self.render_empty(cx),
         };
         let opened = !self.current.is_empty();
-        let sidebar = self
-            .sidebar_width
-            .min((f32::from(window.viewport_size().width) * 0.48).round());
+        let width = f32::from(window.viewport_size().width);
+        let sidebar = self.sidebar_width.min((width * 0.48).round());
+        let beside = if self.sidebar_open { sidebar } else { 0. };
+        self.content_width = width - ACTIVITY_BAR - beside;
         let panes = &self.panes;
         self.with_commands(div().id("workspace"), cx)
             .size_full()

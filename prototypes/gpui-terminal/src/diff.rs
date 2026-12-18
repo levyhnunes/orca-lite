@@ -1,6 +1,7 @@
 //! Port of `src/lib/gitDiff.ts`: unified diff rows and relative dates.
 
 use gpui::SharedString;
+use jiff::{tz::TimeZone, Timestamp, Zoned};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -87,12 +88,68 @@ fn clean(text: &str) -> SharedString {
     }
 }
 
-/// `now` and `then` in Unix seconds.
-pub fn relative_time(then: i64, now: i64) -> String {
+/// Finds its way back to a line when a diff switches between hunks and the whole file.
+#[derive(Clone, Copy, Debug)]
+pub enum Anchor {
+    FirstChange,
+    /// The line at the top of the view, and how far below the edge it was.
+    Line {
+        old: Option<u32>,
+        new: Option<u32>,
+        below: f32,
+    },
+}
+
+pub const ROW: f32 = 20.;
+
+impl Anchor {
+    /// The row to show and how far below the top, in the other version of the diff.
+    pub fn resolve(self, lines: &[Line]) -> Option<(usize, f32)> {
+        let (old, new, below) = match self {
+            Self::FirstChange => {
+                let change = |line: &Line| matches!(line.kind, Kind::Add | Kind::Del);
+                return Some((lines.iter().position(change)?, 5. * ROW));
+            }
+            Self::Line { old, new, below } => (old, new, below),
+        };
+        let same = |line: &Line| new.is_some() && line.new == new;
+        let same_old = |line: &Line| old.is_some() && line.old == old;
+        let found = lines.iter().position(same);
+        if let Some(ix) = found.or_else(|| lines.iter().position(same_old)) {
+            return Some((ix, below));
+        }
+        // An unchanged region that the hunks leave out: the closest line they have.
+        let target = new.or(old)?;
+        let distance = |line: &Line| {
+            let number = if new.is_some() {
+                line.new.or(line.old)
+            } else {
+                line.old.or(line.new)
+            };
+            number.map(|n| n.abs_diff(target))
+        };
+        let numbered = lines.iter().enumerate();
+        let closest = numbered
+            .filter_map(|(ix, line)| Some((distance(line)?, ix)))
+            .min()?;
+        Some((closest.1, 3. * ROW))
+    }
+}
+
+fn local(secs: i64, zone: &TimeZone) -> Zoned {
+    let time = Timestamp::from_second(secs).unwrap_or_default();
+    time.to_zoned(zone.clone())
+}
+
+/// How long before `now` something happened, in Unix seconds.
+pub fn relative_time(then: i64, now: i64, zone: &TimeZone) -> String {
     let ago = |n: i64, unit: &str| match n {
         1 => format!("1 {unit} ago"),
         n => format!("{n} {unit}s ago"),
     };
+    if then == 0 {
+        return String::new();
+    }
     let secs = (now - then).max(0);
     match secs {
         0..60 => "just now".into(),
@@ -102,30 +159,24 @@ pub fn relative_time(then: i64, now: i64) -> String {
         172_800..604_800 => ago(secs / 86_400, "day"),
         604_800..3_024_000 => ago(secs / 604_800, "week"),
         _ => {
-            let (year, month, day) = civil(then);
-            let name = [
-                "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-            ][month - 1];
-            if year == civil(now).0 {
-                format!("{name} {day:02}")
+            let date = local(then, zone);
+            let format = if date.year() == local(now, zone).year() {
+                "%b %d"
             } else {
-                format!("{name} {day:02}, {year}")
-            }
+                "%b %d, %Y"
+            };
+            date.strftime(format).to_string()
         }
     }
 }
 
-/// Unix seconds to (year, month, day), UTC. Howard Hinnant's `civil_from_days`.
-fn civil(secs: i64) -> (i64, usize, i64) {
-    let z = secs.div_euclid(86_400) + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    (yoe + era * 400 + i64::from(month <= 2), month as usize, day)
+pub fn absolute_time(then: i64, zone: &TimeZone) -> String {
+    match then {
+        0 => String::new(),
+        _ => local(then, zone)
+            .strftime("%b %-d, %Y, %-I:%M %p")
+            .to_string(),
+    }
 }
 
 #[cfg(test)]
@@ -161,11 +212,42 @@ mod tests {
     #[test]
     fn formats_dates_like_the_app() {
         let now = 1_797_552_000; // 2026-12-18
-        assert_eq!(relative_time(now - 30, now), "just now");
-        assert_eq!(relative_time(now - 3600, now), "1 hour ago");
-        assert_eq!(relative_time(now - 90_000, now), "yesterday");
-        assert_eq!(relative_time(now - 14 * 86_400, now), "2 weeks ago");
-        assert_eq!(relative_time(now - 60 * 86_400, now), "Oct 19");
-        assert_eq!(relative_time(0, now), "Jan 01, 1970");
+        let ago = |secs| relative_time(now - secs, now, &TimeZone::UTC);
+        assert_eq!(ago(30), "just now");
+        assert_eq!(ago(3600), "1 hour ago");
+        assert_eq!(ago(90_000), "yesterday");
+        assert_eq!(ago(14 * 86_400), "2 weeks ago");
+        assert_eq!(ago(60 * 86_400), "Oct 19");
+        assert_eq!(ago(now - 1), "Jan 01, 1970");
+        assert_eq!(
+            absolute_time(now + 47_040, &TimeZone::UTC),
+            "Dec 18, 2026, 1:04 PM"
+        );
+    }
+
+    #[test]
+    fn finds_its_place_after_switching_modes() {
+        let line = |old, new, kind| Line {
+            kind,
+            old,
+            new,
+            text: "".into(),
+        };
+        let hunks = [
+            line(None, None, Kind::Hunk),
+            line(Some(40), Some(40), Kind::Context),
+            line(Some(41), None, Kind::Del),
+            line(None, Some(41), Kind::Add),
+        ];
+        let at = |old, new| Anchor::Line {
+            old,
+            new,
+            below: 7.,
+        };
+        assert_eq!(Anchor::FirstChange.resolve(&hunks), Some((2, 100.)));
+        assert_eq!(at(None, Some(41)).resolve(&hunks), Some((3, 7.)));
+        assert_eq!(at(Some(41), None).resolve(&hunks), Some((2, 7.)));
+        assert_eq!(at(Some(9), Some(9)).resolve(&hunks), Some((1, 60.)));
+        assert_eq!(at(Some(9), Some(9)).resolve(&hunks[..1]), None);
     }
 }

@@ -596,7 +596,8 @@ mod mac {
 
         let edited = code.replace("x40 = 40", "x40 = 41") + "\tfim(\"ação\");\n";
         std::fs::write(novo.join("app.rs"), edited).unwrap();
-        std::fs::write(novo.join("novo.txt"), "olá\n").unwrap();
+        let long = format!("olá {}\ncurta\n", "palavra ".repeat(60));
+        std::fs::write(novo.join("novo.txt"), long).unwrap();
         h.cx.simulate_keystrokes(h.window, "cmd-shift-g");
         h.until("the Git panel shows the pending diff", |w, cx| {
             w.git.as_ref().is_some_and(|panel| {
@@ -607,10 +608,17 @@ mod mac {
             })
         });
         h.shot("git-changes");
+        let panel = h.cx.read(|cx| h.workspace.read(cx).git.clone().unwrap());
+        h.cx.update_entity(&panel, |panel, cx| panel.toggle_full_file(cx));
+        h.until("the whole file can be shown", |_, cx| {
+            panel.read(cx).shown_diff().1.len() == 82
+        });
+        h.shot("git-full-file");
         h.cx.simulate_keystrokes(h.window, "down");
         h.until("arrows move between files", |w, cx| {
             w.git.as_ref().unwrap().read(cx).shown_diff().0 == "novo.txt"
         });
+        h.shot("git-long-line");
         h.cx.simulate_keystrokes(h.window, "right");
         h.until("the history tab shows the commit and its diff", |w, cx| {
             let panel = w.git.as_ref().unwrap().read(cx);
@@ -618,6 +626,9 @@ mod mac {
             panel.subjects() == ["First commit"] && path == "app.rs" && lines.len() == 81
         });
         h.shot("git-history");
+        h.cx.update_entity(&h.workspace, |w, cx| w.set_sidebar_width(520., cx));
+        h.shot("git-stacked");
+        h.cx.update_entity(&h.workspace, |w, cx| w.set_sidebar_width(256., cx));
         h.cx.simulate_keystrokes(h.window, "escape");
         h.until("escape returns to the terminal", |w, _| w.git.is_none());
 
