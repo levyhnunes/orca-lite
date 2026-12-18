@@ -511,6 +511,30 @@ mod mac {
         );
         println!("ok   OSC 777 marks the tab as waiting");
 
+        h.run_line("clear; seq 1 200");
+        h.wait("more output", |s| s.contains("200"));
+        h.cx.simulate_input(h.window, "echo meio");
+        h.wait("half a command", |s| s.contains("echo meio"));
+        h.cx.simulate_keystrokes(h.window, "cmd-k");
+        h.wait("cmd-k keeps only the line being typed", |s| {
+            s.trim_end() == "$ echo meio"
+        });
+        h.cx.simulate_event(h.window, wheel(2000.));
+        h.wait("and drops the scrollback", |s| {
+            s.trim_end() == "$ echo meio"
+        });
+        h.cx.simulate_keystrokes(h.window, "enter");
+        h.wait("which still runs", |s| s.lines().any(|l| l == "meio"));
+
+        h.run_line("exit 3");
+        h.wait("leaving the shell says so", |s| {
+            s.contains("[Process exited with code 3]")
+        });
+        assert_eq!(h.screen().matches("[Process exited").count(), 1);
+        h.shot("exited");
+        h.click(1200. - 70., 720. - 30. - 18.);
+        h.wait("the button starts another one", |s| s.trim() == "$");
+
         h.run_line(
             "clear; printf '\\e[1mbold\\e[0m \\e[3mitalic\\e[0m \\e[4munder\\e[0m \\e[9mstrike\\e[0m \\e[7minverse\\e[0m \\e[38;2;255;120;0mtruecolor\\e[0m\\n╭──────┬──────╮\\n│ caixa│ ▐▛█▜▌│\\n├──────┼──────┤\\n╰──────┴──────╯\\n░▒▓█ ▁▂▃▄▅▆▇█ ⏺ ✻ ⎿ ➜\\n'",
         );

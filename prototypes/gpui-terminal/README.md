@@ -1,58 +1,75 @@
-# Spike: Orca Lite em GPUI
+# Orca Lite em GPUI
 
-Protótipo go/no-go em GPUI 0.3.0 e `alacritty_terminal` 0.26: projetos, worktrees, abas,
-terminal, status dos agentes e painel Git. É um crate isolado; o app Tauri não depende dele.
-O `git.rs` do app é compilado aqui sem alteração (ver `build.rs`) e os temas vêm do
-`index.css` e do `themes.ts` dele. O `state.json` é só lido, nunca gravado.
+O Orca Lite reescrito em GPUI 0.3.0 e `alacritty_terminal` 0.26, com as mesmas funções do app
+Tauri. É um crate isolado; o app Tauri não depende dele.
 
 ```bash
 cargo run --release                      # abre os projetos do Orca Lite
-./copy-tabs.py                           # idem, com as mesmas abas do Orca Lite em uso
-cargo test                               # unitários + teste visual fora da tela (macOS)
+./bundle.sh                              # gera o .app e o .dmg em target/bundle (macOS)
+./copy-tabs.py                           # abre com as mesmas abas do Orca Lite em uso
+cargo test                               # unitários + testes na janela (macOS)
 ```
 
-Atalhos iguais aos do app: Cmd+T/W/1-9, Cmd+Shift+[ ], Cmd+Alt+↑↓ (worktree),
-Cmd+Shift+↑↓ (projeto), Cmd+Shift+G (Git), Cmd+B, Cmd+O, Cmd +/-/0.
+## O que vem do app Tauri
 
-## Resultado com a interface (18/12/2026, Apple M5, 16 GB, tela de 60 Hz)
+- `agent_hooks.rs`, `git.rs`, `git_watcher.rs` e `store.rs` são os mesmos arquivos, compilados
+  aqui sem cópia: o `build.rs` só troca o Tauri por `src/host.rs`.
+- Os temas vêm do `index.css` e do `themes.ts`; os emojis, do `emoji.ts`. Um teste confere os
+  ids e as teclas padrão dos atalhos contra o `shortcuts.ts`.
+- A primeira execução parte do `state.json` do app, que nunca é gravado. Daí em diante o
+  protótipo usa o próprio `state.gpui.json`, na mesma pasta.
+- Os hooks dos agentes são os mesmos: instalar ou remover em um app vale para o outro.
 
-5 abas com 10 mil linhas de scrollback. Memória é `phys_footprint` do app mais os processos do
-WebKit. GPUI: mediana de 3 rodadas (2 no TUI, a terceira foi coberta). Tauri: 1 rodada de
-controle, próxima das medianas da manhã (548 MB, 1009 MB, 1,06, 1,16 e 6,42).
+## Desempenho (18/12/2026, Apple M5, 16 GB, tela de 60 Hz)
+
+5 abas com 10 mil linhas de scrollback, um projeto e o painel Git fechado. Mediana de 3 rodadas
+de cada app, alternadas. Memória é `phys_footprint` do app mais os processos do WebKit.
 
 | | Tauri | GPUI | Diferença |
 |---|---|---|---|
-| Memória, 5 abas | 556 MB | 261 MB | -53% |
-| Memória ao final do roteiro | 1046 MB | 287 MB | -73% |
-| Scroll a 60 Hz (ciclos de CPU) | 1,25 G/s | 0,25 G/s | -80% |
-| TUI repintando a 60 fps (ciclos) | 1,23 G/s | 0,53 e 0,78 G/s | -37% a -57% |
-| `cat` de 106 MB (ciclos, total) | 6,5 G | 2,7 G | -59% |
+| Memória, 5 abas | 560 MB | 225 MB | -60% |
+| Memória ao final do roteiro | 1033 MB | 253 MB | -75% |
+| Pico de memória | 1243 MB | 293 MB | -76% |
+| Scroll a 60 Hz (ciclos de CPU) | 1,13 G/s | 0,24 G/s | -79% |
+| TUI repintando a 60 fps (ciclos) | 1,09 G/s | 0,64 G/s | -41% |
+| `cat` de 106 MB (ciclos, total) | 6,4 G | 2,7 G | -58% |
 
 Ressalvas:
 
-- As grades não são iguais: 129x34 no GPUI e 130x39 no Tauri, que desenha ~15% mais células.
-- O Tauri ainda faz mais: watcher de Git, servidor de hooks, notificações.
+- As grades não são iguais: 128x34 no GPUI e 130x39 no Tauri, que desenha ~17% mais células.
+- O TUI varia entre rodadas (0,47 a 0,66 no GPUI; 1,00 a 1,18 no Tauri), e em uma de cada app
+  a janela desenhou só 45 a 47 quadros por segundo.
 - O app Tauri foi instrumentado (`bench/tauri.patch`), o que soma um pouco de CPU; por isso o
   consumo ocioso não entra na tabela.
-- A medição usa um projeto só e o painel Git fechado.
 
-## Ainda não portado
+## Diferenças em relação ao app
 
-Hooks dos agentes (o status vem só dos sinais do terminal), notificações, watcher de Git
-(atualiza ao focar a janela), gravação de preferências e projetos, renomear aba, filtro de
-projetos, escolha de emoji, atalhos configuráveis, fetch/pull e busca de branch no diálogo.
-No diff, linhas longas rolam na horizontal em vez de quebrar.
+- Remover um worktree só fecha as abas depois que o Git aceita; no app elas fecham antes.
+- Clicar em uma notificação abre a aba que a gerou.
+- Com as notificações bloqueadas no macOS, não há aviso: o GPUI não informa a permissão.
+- O ponto de "esperando resposta" não pulsa, e o indicador de "trabalhando" gira a 8 passos por
+  segundo: animar a 60 Hz redesenharia a janela enquanto o agente trabalha.
+- Linhas do diff com mais de 2000 caracteres são cortadas.
 
-## O que o teste visual cobre
+## O que os testes cobrem
 
-Shell e vim reais, renderizados com Metal fora da tela, com entrada simulada: acentos, CJK,
-emoji, composição de tecla morta, seleção, detecção de links, scrollback, mouse no vim,
-OSC 777 e múltiplas abas. Na interface: navegar, criar e remover worktree, diff e histórico, em um
-repositório descartável. `ORCA_VISUAL_CLAUDE=<binário>` inclui a tela inicial do Claude Code.
+`tests/visual.rs` usa shell e vim reais, renderizados com Metal fora da tela, com entrada
+simulada, em três processos paralelos:
+
+- terminal: acentos, CJK, emoji, tecla morta, seleção, links, scrollback, mouse no vim, OSC 777,
+  Cmd+K, fim e reinício do shell;
+- worktrees: navegar, criar, remover, diff (inclusive arquivo inteiro) e histórico;
+- diálogos: temas, atalhos (gravar, conflito), renomear aba, instalar hooks e receber um evento
+  pelo script deles, filtro de projetos, emoji e o estado salvo em disco.
+
+`tests/window.rs` abre uma janela de verdade: duplo clique na barra de título, menus e Cmd+M.
+As imagens ficam em `target/visual`. `ORCA_VISUAL_CLAUDE=<binário>` inclui a tela inicial do
+Claude Code.
 
 ## Não validado
 
 - Teclado e IME físicos, trackpad real e uma sessão longa do Claude Code.
+- A notificação aparecer na tela: só o conteúdo e as regras de envio têm teste.
 - Windows e Linux; acessibilidade.
 - Atualização sincronizada (modo 2026) que o programa nunca fecha: sem timeout, a tela fica
   parada até chegar mais saída.

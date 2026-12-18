@@ -5,9 +5,10 @@ use crate::{
     commands::{ClearTerminal, Copy, Paste, SelectAll, MAC},
     element::TerminalElement,
     host::{new_id, Services},
+    icons::icon,
     keys, links,
     session::{GridSize, Session, SessionEvent},
-    theme,
+    theme, ui,
     wheel::Wheel,
 };
 use alacritty_terminal::{
@@ -19,9 +20,9 @@ use alacritty_terminal::{
 use futures::StreamExt;
 use gpui::{
     div, point, prelude::*, px, size, App, Bounds, ClipboardItem, Context, CursorStyle,
-    DispatchPhase, Entity, EventEmitter, ExternalPaths, FocusHandle, InputHandler, KeyDownEvent,
-    Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point,
-    ScrollEvent, SharedString, Size, Task, UTF16Selection, Window,
+    DispatchPhase, Div, Entity, EventEmitter, ExternalPaths, FocusHandle, InputHandler,
+    KeyDownEvent, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
+    Point, ScrollEvent, SharedString, Size, Task, UTF16Selection, Window,
 };
 use std::{ops::Range, path::PathBuf, sync::Arc, time::Duration};
 
@@ -89,6 +90,7 @@ impl Link {
 /// Something the rest of the window shows about a tab has changed.
 pub enum TabEvent {
     Exited,
+    Restarted,
     /// Carries the agent's previous state.
     Agent(Option<AgentState>),
 }
@@ -223,6 +225,39 @@ impl TerminalView {
         }
     }
 
+    fn exit_bar(&self, code: Option<u32>, cx: &mut Context<Self>) -> Div {
+        let ui = theme::ui();
+        let code = code.map_or(String::new(), |code| format!(" with code {code}"));
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_between()
+            .px_3()
+            .py(px(6.))
+            .border_t_1()
+            .border_color(ui.line_subtle)
+            .bg(ui.header)
+            .text_size(px(12.))
+            .text_color(ui.fg_muted)
+            .child(format!("Terminal process exited{code}."))
+            .child(
+                ui::icon_text_button(
+                    "restart-terminal",
+                    Some(icon("rotate-cw", 12., ui.accent_fg)),
+                    "Restart Terminal",
+                    ui::Kind::Primary,
+                    true,
+                )
+                .h(px(24.))
+                .text_size(px(11.5))
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.restart(cx);
+                    window.focus(&this.focus, cx);
+                })),
+            )
+    }
+
     /// Starts a new shell in the same tab.
     pub fn restart(&mut self, cx: &mut Context<Self>) {
         self.session = None;
@@ -231,6 +266,7 @@ impl TerminalView {
         self.error = None;
         self.link = None;
         self.track(cx, AgentTracker::reset);
+        cx.emit(TabEvent::Restarted);
         cx.notify();
     }
 
@@ -272,6 +308,7 @@ impl TerminalView {
             SessionEvent::Copy(text) => cx.write_to_clipboard(ClipboardItem::new_string(text)),
             SessionEvent::Exit(code) => {
                 self.exit = Some(code);
+                cx.notify();
                 self.track(cx, AgentTracker::reset);
                 cx.emit(TabEvent::Exited);
             }
@@ -675,10 +712,12 @@ impl Render for TerminalView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let buttons = [MouseButton::Left, MouseButton::Middle, MouseButton::Right];
         let mut root = div()
-            .size_full()
-            .px_2()
-            .pt_1()
-            .bg(gpui::rgb(theme::term().background))
+            .flex_1()
+            .min_h_0()
+            .pt_2()
+            .pr(px(10.))
+            .pb(px(6.))
+            .pl_3()
             .track_focus(&self.focus)
             .cursor(if self.link.is_some() {
                 CursorStyle::PointingHand
@@ -699,14 +738,21 @@ impl Render for TerminalView {
                 .on_mouse_up(button, cx.listener(Self::on_mouse_up))
                 .on_mouse_up_out(button, cx.listener(Self::on_mouse_up));
         }
-        match &self.error {
-            Some(error) => root.text_color(gpui::rgb(0xf14c4c)).child(error.clone()),
+        let root = match &self.error {
+            Some(error) => root.text_color(gpui::rgb(theme::RED)).child(error.clone()),
             None => root.child(TerminalElement {
                 view: cx.entity(),
                 family: self.family.clone(),
                 font_size: self.font_size,
             }),
-        }
+        };
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(gpui::rgb(theme::term().background))
+            .child(root)
+            .children(self.exit.map(|code| self.exit_bar(code, cx)))
     }
 }
 
