@@ -11,7 +11,9 @@ import {
   AlertTriangle,
   FileCode2,
   FileWarning,
+  FoldVertical,
   Loader2,
+  UnfoldVertical,
 } from "lucide-react";
 import { parseUnifiedDiff, type DiffLine } from "../lib/gitDiff";
 import { splitFilePath } from "../lib/paths";
@@ -22,40 +24,132 @@ const OVERSCAN_ROWS = 25;
 const ESTIMATED_CHAR_WIDTH = 6.9;
 const CODE_CHROME_WIDTH = 100; // 36px old + 36px new + 20px sign + 8px right padding
 const META_CHROME_WIDTH = 96; // 72px gutter + 24px horizontal padding
+const FIRST_CHANGE_HEADROOM_ROWS = 5;
+const FALLBACK_HEADROOM_ROWS = 3;
 
-function estimateWrappedHeight(line: DiffLine, viewportWidth: number): number {
-  const chrome =
-    line.kind === "hunk" || line.kind === "meta"
-      ? META_CHROME_WIDTH
-      : CODE_CHROME_WIDTH;
-  const contentWidth = Math.max(120, viewportWidth - chrome);
-  const charsPerLine = Math.max(
-    1,
-    Math.floor(contentWidth / ESTIMATED_CHAR_WIDTH),
-  );
-  const content = line.content;
-  if (content.length === 0) return ROW_HEIGHT;
-
-  let visualLen = 0;
-  for (let i = 0; i < content.length; i++) {
-    visualLen += content.charCodeAt(i) === 9 ? 8 : 1;
+function computeVisualLengths(lines: DiffLine[]): Int32Array {
+  const lengths = new Int32Array(lines.length);
+  for (let i = 0; i < lines.length; i++) {
+    const content = lines[i].content;
+    let visualLen = 0;
+    for (let j = 0; j < content.length; j++) {
+      visualLen += content.charCodeAt(j) === 9 ? 8 : 1;
+    }
+    lengths[i] = visualLen;
   }
-  return Math.max(1, Math.ceil(visualLen / charsPerLine)) * ROW_HEIGHT;
+  return lengths;
 }
 
-function buildOffsets(
+function buildInitialLayout(
   lines: DiffLine[],
+  visualLengths: Int32Array,
   viewportWidth: number,
-  measured: Map<number, number>,
-): Int32Array {
-  const offsets = new Int32Array(lines.length + 1);
+): { heights: Int32Array; offsets: Int32Array } {
+  const count = lines.length;
+  const heights = new Int32Array(count);
+  const offsets = new Int32Array(count + 1);
+  const codeCharsPerLine = Math.max(
+    1,
+    Math.floor(
+      Math.max(120, viewportWidth - CODE_CHROME_WIDTH) / ESTIMATED_CHAR_WIDTH,
+    ),
+  );
+  const metaCharsPerLine = Math.max(
+    1,
+    Math.floor(
+      Math.max(120, viewportWidth - META_CHROME_WIDTH) / ESTIMATED_CHAR_WIDTH,
+    ),
+  );
+
   let y = 0;
-  for (let i = 0; i < lines.length; i++) {
+  for (let i = 0; i < count; i++) {
     offsets[i] = y;
-    y += measured.get(i) ?? estimateWrappedHeight(lines[i], viewportWidth);
+    const visualLen = visualLengths[i];
+    let h = ROW_HEIGHT;
+    if (visualLen > 0) {
+      const kind = lines[i].kind;
+      const charsPerLine =
+        kind === "hunk" || kind === "meta"
+          ? metaCharsPerLine
+          : codeCharsPerLine;
+      h = Math.max(1, Math.ceil(visualLen / charsPerLine)) * ROW_HEIGHT;
+    }
+    heights[i] = h;
+    y += h;
   }
-  offsets[lines.length] = y;
-  return offsets;
+  offsets[count] = y;
+  return { heights, offsets };
+}
+
+interface ScrollAnchor {
+  filePath: string;
+  targetFullFile: boolean;
+  newLine: number | null;
+  oldLine: number | null;
+  offsetFromTopPx: number;
+  preferFirstChange: boolean;
+}
+
+function resolveAnchorRowIndex(
+  lines: DiffLine[],
+  anchor: ScrollAnchor,
+): { index: number; offsetFromTopPx: number } | null {
+  if (lines.length === 0) return null;
+
+  if (anchor.preferFirstChange) {
+    for (let i = 0; i < lines.length; i++) {
+      const kind = lines[i].kind;
+      if (kind === "add" || kind === "del") {
+        return { index: i, offsetFromTopPx: anchor.offsetFromTopPx };
+      }
+    }
+  }
+
+  if (anchor.newLine !== null) {
+    for (let i = 0; i < lines.length; i++) {
+      if (lines[i].newLine === anchor.newLine) {
+        return { index: i, offsetFromTopPx: anchor.offsetFromTopPx };
+      }
+    }
+  }
+
+  if (anchor.oldLine !== null) {
+    for (let i = 0; i < lines.length; i++) {
+      if (lines[i].oldLine === anchor.oldLine) {
+        return { index: i, offsetFromTopPx: anchor.offsetFromTopPx };
+      }
+    }
+  }
+
+  // Fallback when returning from an unchanged region in full-file mode to compact hunks:
+  // jump to the closest available code line by line number.
+  const targetLineNum = anchor.newLine ?? anchor.oldLine;
+  if (targetLineNum !== null) {
+    let bestIdx = -1;
+    let bestDist = Number.POSITIVE_INFINITY;
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
+      if (line.kind === "hunk" || line.kind === "meta") continue;
+      const candidate =
+        anchor.newLine !== null
+          ? (line.newLine ?? line.oldLine)
+          : (line.oldLine ?? line.newLine);
+      if (candidate === null) continue;
+      const dist = Math.abs(candidate - targetLineNum);
+      if (dist < bestDist) {
+        bestDist = dist;
+        bestIdx = i;
+      }
+    }
+    if (bestIdx !== -1) {
+      return {
+        index: bestIdx,
+        offsetFromTopPx: FALLBACK_HEADROOM_ROWS * ROW_HEIGHT,
+      };
+    }
+  }
+
+  return null;
 }
 
 function findRowAtOffset(offsets: Int32Array, targetY: number): number {
@@ -262,45 +356,128 @@ export const GitFileList = memo(function GitFileList({
 interface GitDiffViewProps {
   file: GitFileChange | null;
   diffResult: GitDiffResult | null;
+  fullFile: boolean;
+  renderedFullFile: boolean;
   loading: boolean;
+  reloadingMode: boolean;
   error: string | null;
+  onToggleFullFile: (nextFullFile: boolean) => void;
 }
+
+const EMPTY_INT32 = new Int32Array(0);
+const EMPTY_OFFSETS = new Int32Array(1);
 
 export const GitDiffView = memo(function GitDiffView({
   file,
   diffResult,
+  fullFile,
+  renderedFullFile,
   loading,
+  reloadingMode,
   error,
+  onToggleFullFile,
 }: GitDiffViewProps) {
   const parsedLines = useMemo(
     () =>
       diffResult && !diffResult.isBinary
-        ? parseUnifiedDiff(diffResult.diff)
+        ? parseUnifiedDiff(diffResult.diff, {
+            omitSingleFullHunkHeader: renderedFullFile,
+          })
         : [],
-    [diffResult],
+    [diffResult, renderedFullFile],
+  );
+
+  const visualLengths = useMemo(
+    () => computeVisualLengths(parsedLines),
+    [parsedLines],
   );
 
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const rowsRef = useRef<HTMLDivElement | null>(null);
   const scrollRafRef = useRef<number | null>(null);
-  const measuredHeightsRef = useRef<Map<number, number>>(new Map());
-  const prevLayoutRef = useRef<{ key: string; diff: GitDiffResult | null }>({
-    key: "",
-    diff: null,
+  const pendingAnchorRef = useRef<ScrollAnchor | null>(null);
+  const layoutRef = useRef<{
+    lines: DiffLine[];
+    viewportWidth: number;
+    heights: Int32Array;
+    offsets: Int32Array;
+  }>({
+    lines: [],
+    viewportWidth: 0,
+    heights: EMPTY_INT32,
+    offsets: EMPTY_OFFSETS,
   });
   const [scrollTop, setScrollTop] = useState(0);
   const [viewportHeight, setViewportHeight] = useState(600);
   const [viewportWidth, setViewportWidth] = useState(640);
-  const [measureVersion, setMeasureVersion] = useState(0);
+  const [, setMeasureVersion] = useState(0);
 
-  // Reset scroll position when switching files or receiving a fresh diff
-  useEffect(() => {
-    setScrollTop(0);
-    if (scrollRef.current) {
-      scrollRef.current.scrollTop = 0;
-      scrollRef.current.scrollLeft = 0;
+  // Rebuild initial row heights & prefix offsets only when lines or wrap width change
+  if (
+    layoutRef.current.lines !== parsedLines ||
+    layoutRef.current.viewportWidth !== viewportWidth
+  ) {
+    const { heights, offsets } = buildInitialLayout(
+      parsedLines,
+      visualLengths,
+      viewportWidth,
+    );
+    layoutRef.current = {
+      lines: parsedLines,
+      viewportWidth,
+      heights,
+      offsets,
+    };
+  }
+
+  const { heights, offsets } = layoutRef.current;
+  const totalHeight = offsets[parsedLines.length] ?? 0;
+
+  // Apply scroll anchor on same-file mode switch, or reset to top on file switch / fresh diff
+  useLayoutEffect(() => {
+    const el = scrollRef.current;
+    const anchor = pendingAnchorRef.current;
+
+    if (
+      anchor &&
+      file &&
+      anchor.filePath === file.path &&
+      anchor.targetFullFile === renderedFullFile
+    ) {
+      pendingAnchorRef.current = null;
+      const resolved = resolveAnchorRowIndex(parsedLines, anchor);
+      if (resolved) {
+        const curOffsets = layoutRef.current.offsets;
+        const curTotal = curOffsets[parsedLines.length] ?? 0;
+        const viewH = el?.clientHeight || viewportHeight;
+        const maxScrollTop = Math.max(0, curTotal - viewH);
+        const targetY = Math.max(
+          0,
+          Math.min(
+            maxScrollTop,
+            (curOffsets[resolved.index] ?? 0) - resolved.offsetFromTopPx,
+          ),
+        );
+        if (el) {
+          el.scrollTop = targetY;
+          el.scrollLeft = 0;
+        }
+        setScrollTop(targetY);
+        return;
+      }
+    } else if (
+      anchor &&
+      (!file || anchor.filePath !== file.path)
+    ) {
+      pendingAnchorRef.current = null;
     }
-  }, [file?.path, diffResult]);
+
+    setScrollTop(0);
+    if (el) {
+      el.scrollTop = 0;
+      el.scrollLeft = 0;
+    }
+  }, [file?.path, diffResult, renderedFullFile, parsedLines]);
 
   const isScrollable = Boolean(
     file && !loading && !error && !diffResult?.isBinary && parsedLines.length > 0,
@@ -347,22 +524,56 @@ export const GitDiffView = memo(function GitDiffView({
     });
   }, []);
 
-  // Invalidate cached DOM row measurements whenever the diff or wrap width changes
-  const layoutKey = `${file?.path ?? ""}\0${viewportWidth}`;
-  if (
-    prevLayoutRef.current.key !== layoutKey ||
-    prevLayoutRef.current.diff !== diffResult
-  ) {
-    prevLayoutRef.current = { key: layoutKey, diff: diffResult };
-    measuredHeightsRef.current.clear();
-  }
+  const handleToggleFullFile = useCallback(
+    (nextFullFile: boolean) => {
+      if (!file || reloadingMode) return;
+      const curScrollTop = scrollRef.current?.scrollTop ?? scrollTop;
+      const curOffsets = layoutRef.current.offsets;
 
-  const offsets = useMemo(
-    () => buildOffsets(parsedLines, viewportWidth, measuredHeightsRef.current),
-    // measureVersion forces offset recomputation after DOM row heights are reconciled
-    [parsedLines, viewportWidth, measureVersion],
+      if (nextFullFile && curScrollTop < ROW_HEIGHT * 2) {
+        pendingAnchorRef.current = {
+          filePath: file.path,
+          targetFullFile: true,
+          newLine: null,
+          oldLine: null,
+          offsetFromTopPx: FIRST_CHANGE_HEADROOM_ROWS * ROW_HEIGHT,
+          preferFirstChange: true,
+        };
+      } else if (parsedLines.length > 0) {
+        const topIdx = findRowAtOffset(curOffsets, curScrollTop);
+        let anchorIdx = -1;
+        for (
+          let i = topIdx;
+          i < Math.min(parsedLines.length, topIdx + 30);
+          i++
+        ) {
+          const kind = parsedLines[i].kind;
+          if (kind !== "hunk" && kind !== "meta") {
+            anchorIdx = i;
+            break;
+          }
+        }
+        if (anchorIdx !== -1) {
+          const line = parsedLines[anchorIdx];
+          pendingAnchorRef.current = {
+            filePath: file.path,
+            targetFullFile: nextFullFile,
+            newLine: line.newLine,
+            oldLine: line.oldLine,
+            offsetFromTopPx: Math.max(0, curOffsets[anchorIdx] - curScrollTop),
+            preferFirstChange: false,
+          };
+        } else {
+          pendingAnchorRef.current = null;
+        }
+      } else {
+        pendingAnchorRef.current = null;
+      }
+
+      onToggleFullFile(nextFullFile);
+    },
+    [file, onToggleFullFile, parsedLines, reloadingMode, scrollTop],
   );
-  const totalHeight = offsets[parsedLines.length] ?? 0;
 
   const firstVisible = findRowAtOffset(offsets, scrollTop);
   const lastVisible = findRowAtOffset(offsets, scrollTop + viewportHeight);
@@ -370,16 +581,15 @@ export const GitDiffView = memo(function GitDiffView({
   const endIdx = Math.min(parsedLines.length, lastVisible + 1 + OVERSCAN_ROWS);
   const visibleLines = parsedLines.slice(startIdx, endIdx);
 
-  // Reconcile estimated wrapped row heights with actual rendered DOM heights
+  // Reconcile estimated wrapped row heights with actual rendered DOM heights incrementally
   useLayoutEffect(() => {
     if (!isScrollable) return;
     const container = rowsRef.current;
     if (!container || visibleLines.length === 0) return;
 
-    const measured = measuredHeightsRef.current;
     const children = container.children;
     const currentScrollTop = scrollRef.current?.scrollTop ?? scrollTop;
-    let changed = false;
+    let minChangedIdx = parsedLines.length;
     let scrollDelta = 0;
 
     for (let i = 0; i < children.length; i++) {
@@ -388,26 +598,33 @@ export const GitDiffView = memo(function GitDiffView({
       const actual = (children[i] as HTMLElement).offsetHeight;
       if (actual <= 0) continue;
 
-      const prev =
-        measured.get(idx) ??
-        estimateWrappedHeight(parsedLines[idx], viewportWidth);
+      const prev = heights[idx];
       if (actual !== prev) {
-        measured.set(idx, actual);
-        changed = true;
         if (offsets[idx] < currentScrollTop) {
           scrollDelta += actual - prev;
+        }
+        heights[idx] = actual;
+        if (idx < minChangedIdx) {
+          minChangedIdx = idx;
         }
       }
     }
 
-    if (changed) {
+    if (minChangedIdx < parsedLines.length) {
+      let y = offsets[minChangedIdx];
+      for (let i = minChangedIdx; i < parsedLines.length; i++) {
+        offsets[i] = y;
+        y += heights[i];
+      }
+      offsets[parsedLines.length] = y;
+
       if (scrollDelta !== 0 && scrollRef.current) {
         scrollRef.current.scrollTop += scrollDelta;
         setScrollTop(scrollRef.current.scrollTop);
       }
       setMeasureVersion((v) => v + 1);
     }
-  }, [isScrollable, startIdx, endIdx, parsedLines, viewportWidth]);
+  }, [isScrollable, startIdx, endIdx, parsedLines, viewportWidth, heights, offsets]);
 
   if (!file) {
     return (
@@ -419,6 +636,16 @@ export const GitDiffView = memo(function GitDiffView({
   }
 
   const { dir, name } = splitFilePath(file.path);
+  const isWholeFileStatus =
+    file.status === "added" ||
+    file.status === "untracked" ||
+    file.status === "deleted";
+  const showFullFileToggle =
+    !error &&
+    diffResult !== null &&
+    !diffResult.isBinary &&
+    (parsedLines.length > 0 || diffResult.truncated || fullFile || renderedFullFile) &&
+    (fullFile || renderedFullFile || diffResult.truncated || !isWholeFileStatus);
 
   return (
     <div className="flex h-full min-w-0 flex-col bg-app">
@@ -436,26 +663,72 @@ export const GitDiffView = memo(function GitDiffView({
           )}
         </div>
 
-        {diffResult && !diffResult.isBinary && (
-          <div className="flex shrink-0 items-center gap-1.5 font-mono text-[11px] font-medium">
-            {diffResult.additions > 0 && (
-              <span className="text-diff-add-text">
-                +{diffResult.additions}
-              </span>
-            )}
-            {diffResult.deletions > 0 && (
-              <span className="text-diff-del-text">
-                −{diffResult.deletions}
-              </span>
-            )}
-          </div>
-        )}
+        <div className="flex shrink-0 items-center gap-2">
+          {showFullFileToggle && (
+            <button
+              type="button"
+              disabled={reloadingMode}
+              aria-pressed={fullFile}
+              onClick={() => handleToggleFullFile(!fullFile)}
+              title={
+                fullFile
+                  ? "Show changes only (compact hunks)"
+                  : "Show full file diff"
+              }
+              className={`inline-flex h-[18px] items-center gap-1 rounded-[3px] border px-1.5 text-[10.5px] font-medium transition disabled:opacity-60 ${
+                fullFile
+                  ? "border-accent/40 bg-accent/15 text-accent"
+                  : "border-line-subtle bg-surface text-fg-muted hover:border-line hover:bg-surface-hover hover:text-fg"
+              }`}
+            >
+              {reloadingMode ? (
+                <Loader2 className="h-3 w-3 animate-spin" />
+              ) : fullFile ? (
+                <FoldVertical className="h-3 w-3" />
+              ) : (
+                <UnfoldVertical className="h-3 w-3" />
+              )}
+              <span>Full file</span>
+            </button>
+          )}
+
+          {diffResult && !diffResult.isBinary && (
+            <div className="flex shrink-0 items-center gap-1.5 font-mono text-[11px] font-medium">
+              {diffResult.additions > 0 && (
+                <span className="text-diff-add-text">
+                  +{diffResult.additions}
+                </span>
+              )}
+              {diffResult.deletions > 0 && (
+                <span className="text-diff-del-text">
+                  −{diffResult.deletions}
+                </span>
+              )}
+            </div>
+          )}
+        </div>
       </div>
 
       {diffResult?.truncated && (
-        <div className="flex shrink-0 items-center gap-1.5 border-b border-line-subtle bg-amber-500/10 px-3 py-1.5 text-[11px] text-amber-500">
-          <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
-          <span>Large diff — showing only the first hunks.</span>
+        <div className="flex shrink-0 items-center justify-between gap-2 border-b border-line-subtle bg-amber-500/10 px-3 py-1.5 text-[11px] text-amber-500">
+          <div className="flex min-w-0 items-center gap-1.5">
+            <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+            <span className="truncate">
+              {renderedFullFile
+                ? "Large file — showing only the first lines."
+                : "Large diff — showing only the first hunks."}
+            </span>
+          </div>
+          {renderedFullFile && (
+            <button
+              type="button"
+              disabled={reloadingMode}
+              onClick={() => handleToggleFullFile(false)}
+              className="shrink-0 rounded-[3px] border border-amber-500/40 bg-amber-500/10 px-1.5 py-0.5 text-[10.5px] font-medium text-amber-500 transition hover:bg-amber-500/20 disabled:opacity-50"
+            >
+              Show changes only
+            </button>
+          )}
         </div>
       )}
 

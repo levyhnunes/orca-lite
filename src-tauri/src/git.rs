@@ -4,11 +4,33 @@ use std::io::{BufRead, BufReader, Read};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 
-const MAX_DIFF_BYTES: usize = 256 * 1024;
-const MAX_DIFF_LINES: usize = 4000;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DiffLimits {
+    max_bytes: usize,
+    max_lines: usize,
+}
+
+const COMPACT_DIFF_LIMITS: DiffLimits = DiffLimits {
+    max_bytes: 256 * 1024,
+    max_lines: 4_000,
+};
+const FULL_FILE_DIFF_LIMITS: DiffLimits = DiffLimits {
+    max_bytes: 2 * 1024 * 1024,
+    max_lines: 25_000,
+};
+const COMPACT_UNIFIED_CONTEXT: &str = "--unified=3";
+const FULL_FILE_UNIFIED_CONTEXT: &str = "--unified=9999999";
 const BINARY_SNIFF_BYTES: usize = 8192;
 const DEFAULT_COMMIT_LIMIT: u32 = 50;
 const MAX_COMMIT_LIMIT: u32 = 200;
+
+fn diff_mode_config(full_file: bool) -> (&'static str, DiffLimits) {
+    if full_file {
+        (FULL_FILE_UNIFIED_CONTEXT, FULL_FILE_DIFF_LIMITS)
+    } else {
+        (COMPACT_UNIFIED_CONTEXT, COMPACT_DIFF_LIMITS)
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -846,7 +868,10 @@ fn parse_commit_detail_output(hash: &str, output: &str) -> GitCommitDetail {
 /// Streams unified diff lines in a single pass with strict byte/line caps.
 /// Returns `(result, stopped_early)` so the caller can terminate the child process
 /// without buffering multi-MB diffs in RAM.
-fn parse_diff_reader<R: BufRead>(mut reader: R) -> Result<(GitDiffResult, bool), String> {
+fn parse_diff_reader<R: BufRead>(
+    mut reader: R,
+    limits: DiffLimits,
+) -> Result<(GitDiffResult, bool), String> {
     let mut out = String::new();
     let mut buf = Vec::with_capacity(256);
     let mut line_count: usize = 0;
@@ -895,7 +920,7 @@ fn parse_diff_reader<R: BufRead>(mut reader: R) -> Result<(GitDiffResult, bool),
         }
 
         let needed = line.len() + usize::from(!out.is_empty());
-        if line_count >= MAX_DIFF_LINES || out.len().saturating_add(needed) > MAX_DIFF_BYTES {
+        if line_count >= limits.max_lines || out.len().saturating_add(needed) > limits.max_bytes {
             return Ok((
                 GitDiffResult {
                     diff: out,
@@ -927,7 +952,11 @@ fn parse_diff_reader<R: BufRead>(mut reader: R) -> Result<(GitDiffResult, bool),
     ))
 }
 
-fn run_git_diff_bounded(cwd: &str, args: &[&str]) -> Result<GitDiffResult, String> {
+fn run_git_diff_bounded(
+    cwd: &str,
+    args: &[&str],
+    limits: DiffLimits,
+) -> Result<GitDiffResult, String> {
     let mut child = git_command(cwd, args)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -940,7 +969,7 @@ fn run_git_diff_bounded(cwd: &str, args: &[&str]) -> Result<GitDiffResult, Strin
         .ok_or_else(|| "Failed to capture git stdout.".to_string())?;
     let mut stderr = child.stderr.take();
 
-    let (result, stopped_early) = parse_diff_reader(BufReader::new(stdout))?;
+    let (result, stopped_early) = parse_diff_reader(BufReader::new(stdout), limits)?;
 
     if stopped_early {
         let _ = child.kill();
@@ -967,7 +996,11 @@ fn run_git_diff_bounded(cwd: &str, args: &[&str]) -> Result<GitDiffResult, Strin
     }
 }
 
-fn synthesize_untracked_diff(repo_path: &str, file_path: &str) -> Result<GitDiffResult, String> {
+fn synthesize_untracked_diff(
+    repo_path: &str,
+    file_path: &str,
+    limits: DiffLimits,
+) -> Result<GitDiffResult, String> {
     let rel = Path::new(file_path);
     if rel.is_absolute()
         || rel
@@ -988,7 +1021,7 @@ fn synthesize_untracked_diff(repo_path: &str, file_path: &str) -> Result<GitDiff
     let mut file = std::fs::File::open(&full_path)
         .map_err(|e| format!("Could not open file '{file_path}': {e}"))?;
 
-    let read_cap = MAX_DIFF_BYTES + 1;
+    let read_cap = limits.max_bytes + 1;
     let mut buf = Vec::with_capacity((metadata.len() as usize).min(read_cap));
     file.by_ref()
         .take(read_cap as u64)
@@ -1003,15 +1036,15 @@ fn synthesize_untracked_diff(repo_path: &str, file_path: &str) -> Result<GitDiff
         });
     }
 
-    let mut truncated = buf.len() > MAX_DIFF_BYTES;
+    let mut truncated = buf.len() > limits.max_bytes;
     if truncated {
-        buf.truncate(MAX_DIFF_BYTES);
+        buf.truncate(limits.max_bytes);
     }
 
     let content = String::from_utf8_lossy(&buf);
     let mut shown_count: usize = 0;
     for _ in content.lines() {
-        if shown_count >= MAX_DIFF_LINES {
+        if shown_count >= limits.max_lines {
             truncated = true;
             break;
         }
@@ -1126,46 +1159,90 @@ pub async fn git_commit_files(
     .await
 }
 
+fn working_diff_sync(
+    repo_path: &str,
+    file_path: &str,
+    status: &str,
+    old_path: Option<&str>,
+    full_file: bool,
+) -> Result<GitDiffResult, String> {
+    let (unified_arg, limits) = diff_mode_config(full_file);
+    if status == "untracked" {
+        return synthesize_untracked_diff(repo_path, file_path, limits);
+    }
+
+    let build_args = |target: Option<&'static str>| -> Vec<&str> {
+        let mut args = vec!["diff"];
+        if let Some(t) = target {
+            args.push(t);
+        }
+        args.extend(["-M", "--no-color", unified_arg, "--"]);
+        if let Some(old) = old_path {
+            args.push(old);
+        }
+        args.push(file_path);
+        args
+    };
+
+    match run_git_diff_bounded(repo_path, &build_args(Some("HEAD")), limits) {
+        Ok(result) => Ok(result),
+        Err(err)
+            if err.contains("ambiguous argument 'HEAD'")
+                || err.contains("unknown revision") =>
+        {
+            let cached = run_git_diff_bounded(repo_path, &build_args(Some("--cached")), limits)?;
+            if cached.diff.is_empty() && !cached.is_binary {
+                Ok(run_git_diff_bounded(repo_path, &build_args(None), limits).unwrap_or(cached))
+            } else {
+                Ok(cached)
+            }
+        }
+        Err(err) => Err(err),
+    }
+}
+
+fn commit_diff_sync(
+    repo_path: &str,
+    commit_hash: &str,
+    file_path: &str,
+    old_path: Option<&str>,
+    full_file: bool,
+) -> Result<GitDiffResult, String> {
+    let hash = validate_commit_hash(commit_hash)?;
+    let (unified_arg, limits) = diff_mode_config(full_file);
+
+    let mut args: Vec<&str> = vec![
+        "diff-tree",
+        "-p",
+        "--no-commit-id",
+        "-m",
+        "--first-parent",
+        "--root",
+        "-M",
+        "--no-color",
+        unified_arg,
+        hash,
+        "--",
+    ];
+    if let Some(old) = old_path {
+        args.push(old);
+    }
+    args.push(file_path);
+
+    run_git_diff_bounded(repo_path, &args, limits)
+}
+
 #[tauri::command]
 pub async fn git_working_diff(
     repo_path: String,
     file_path: String,
     status: String,
     old_path: Option<String>,
+    full_file: Option<bool>,
 ) -> Result<GitDiffResult, String> {
+    let full = full_file.unwrap_or(false);
     spawn_git_task("working diff", move || {
-        if status == "untracked" {
-            return synthesize_untracked_diff(&repo_path, &file_path);
-        }
-
-        let build_args = |target: Option<&'static str>| -> Vec<&str> {
-            let mut args = vec!["diff"];
-            if let Some(t) = target {
-                args.push(t);
-            }
-            args.extend(["-M", "--no-color", "--unified=3", "--"]);
-            if let Some(ref old) = old_path {
-                args.push(old.as_str());
-            }
-            args.push(file_path.as_str());
-            args
-        };
-
-        match run_git_diff_bounded(&repo_path, &build_args(Some("HEAD"))) {
-            Ok(result) => Ok(result),
-            Err(err)
-                if err.contains("ambiguous argument 'HEAD'")
-                    || err.contains("unknown revision") =>
-            {
-                let cached = run_git_diff_bounded(&repo_path, &build_args(Some("--cached")))?;
-                if cached.diff.is_empty() && !cached.is_binary {
-                    Ok(run_git_diff_bounded(&repo_path, &build_args(None)).unwrap_or(cached))
-                } else {
-                    Ok(cached)
-                }
-            }
-            Err(err) => Err(err),
-        }
+        working_diff_sync(&repo_path, &file_path, &status, old_path.as_deref(), full)
     })
     .await
 }
@@ -1176,29 +1253,11 @@ pub async fn git_commit_diff(
     commit_hash: String,
     file_path: String,
     old_path: Option<String>,
+    full_file: Option<bool>,
 ) -> Result<GitDiffResult, String> {
+    let full = full_file.unwrap_or(false);
     spawn_git_task("commit diff", move || {
-        let hash = validate_commit_hash(&commit_hash)?;
-
-        let mut args: Vec<&str> = vec![
-            "diff-tree",
-            "-p",
-            "--no-commit-id",
-            "-m",
-            "--first-parent",
-            "--root",
-            "-M",
-            "--no-color",
-            "--unified=3",
-            hash,
-            "--",
-        ];
-        if let Some(ref old) = old_path {
-            args.push(old.as_str());
-        }
-        args.push(file_path.as_str());
-
-        run_git_diff_bounded(&repo_path, &args)
+        commit_diff_sync(&repo_path, &commit_hash, &file_path, old_path.as_deref(), full)
     })
     .await
 }
@@ -1322,19 +1381,149 @@ index 111..222 100644
 +new line
 +added line
  line 3";
-        let (res, stopped) = parse_diff_reader(Cursor::new(sample)).expect("should parse");
+        let (res, stopped) =
+            parse_diff_reader(Cursor::new(sample), COMPACT_DIFF_LIMITS).expect("should parse");
         assert!(!stopped);
         assert!(!res.is_binary);
         assert!(!res.truncated);
         assert_eq!(res.additions, 2);
         assert_eq!(res.deletions, 1);
 
-        let (bin, bin_stopped) =
-            parse_diff_reader(Cursor::new("Binary files a/img.png and b/img.png differ\n"))
-                .expect("should parse binary");
+        let (bin, bin_stopped) = parse_diff_reader(
+            Cursor::new("Binary files a/img.png and b/img.png differ\n"),
+            COMPACT_DIFF_LIMITS,
+        )
+        .expect("should parse binary");
         assert!(bin_stopped);
         assert!(bin.is_binary);
         assert!(bin.diff.is_empty());
+    }
+
+    #[test]
+    fn enforces_diff_limits_and_early_truncation() {
+        let mut big = String::from("@@ -1,10 +1,10 @@\n");
+        for i in 1..=10 {
+            let _ = writeln!(big, " line {i:02}");
+        }
+
+        let tight_lines = DiffLimits {
+            max_bytes: 1024,
+            max_lines: 5,
+        };
+        let (res_lines, stopped_lines) =
+            parse_diff_reader(Cursor::new(&big), tight_lines).expect("parse tight lines");
+        assert!(stopped_lines);
+        assert!(res_lines.truncated);
+        assert_eq!(res_lines.diff.lines().count(), 5);
+
+        let tight_bytes = DiffLimits {
+            max_bytes: 32,
+            max_lines: 100,
+        };
+        let (res_bytes, stopped_bytes) =
+            parse_diff_reader(Cursor::new(&big), tight_bytes).expect("parse tight bytes");
+        assert!(stopped_bytes);
+        assert!(res_bytes.truncated);
+        assert!(res_bytes.diff.len() <= 32);
+
+        let (res_full, stopped_full) =
+            parse_diff_reader(Cursor::new(&big), FULL_FILE_DIFF_LIMITS).expect("parse full");
+        assert!(!stopped_full);
+        assert!(!res_full.truncated);
+        assert_eq!(res_full.diff.lines().count(), 11);
+
+        assert_eq!(
+            diff_mode_config(false),
+            (COMPACT_UNIFIED_CONTEXT, COMPACT_DIFF_LIMITS)
+        );
+        assert_eq!(
+            diff_mode_config(true),
+            (FULL_FILE_UNIFIED_CONTEXT, FULL_FILE_DIFF_LIMITS)
+        );
+    }
+
+    #[test]
+    fn streams_compact_and_full_file_working_and_commit_diffs() {
+        let unique = format!(
+            "orca-lite-fulldiff-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        );
+        let root = std::env::temp_dir().join(unique);
+        std::fs::create_dir_all(&root).expect("create temp repo dir");
+        let repo_str = root.to_string_lossy().to_string();
+
+        run_git(&repo_str, &["init", "-b", "main"]).expect("init");
+        run_git(&repo_str, &["config", "user.email", "test@example.com"]).expect("email");
+        run_git(&repo_str, &["config", "user.name", "Test"]).expect("name");
+
+        let file_path = root.join("sample.txt");
+        let base_content: String = (1..=30).map(|i| format!("line {i}\n")).collect();
+        std::fs::write(&file_path, &base_content).expect("write base");
+        run_git(&repo_str, &["add", "sample.txt"]).expect("add base");
+        run_git(&repo_str, &["commit", "-m", "initial"]).expect("commit 1");
+
+        // Modify line 15 and commit (tests commit diff)
+        let commit_content: String = (1..=30)
+            .map(|i| {
+                if i == 15 {
+                    "line 15 committed\n".to_string()
+                } else {
+                    format!("line {i}\n")
+                }
+            })
+            .collect();
+        std::fs::write(&file_path, &commit_content).expect("write commit");
+        run_git(&repo_str, &["add", "sample.txt"]).expect("add commit");
+        run_git(&repo_str, &["commit", "-m", "update line 15"]).expect("commit 2");
+        let head_hash = run_git(&repo_str, &["rev-parse", "HEAD"])
+            .expect("rev-parse")
+            .trim()
+            .to_string();
+
+        let commit_compact =
+            commit_diff_sync(&repo_str, &head_hash, "sample.txt", None, false).expect("commit compact");
+        let commit_full =
+            commit_diff_sync(&repo_str, &head_hash, "sample.txt", None, true).expect("commit full");
+
+        assert!(!commit_compact.diff.contains(" line 1\n"));
+        assert!(!commit_compact.diff.contains(" line 30"));
+        assert!(commit_full.diff.contains(" line 1\n"));
+        assert!(commit_full.diff.contains(" line 30"));
+        assert_eq!(commit_compact.additions, 1);
+        assert_eq!(commit_compact.deletions, 1);
+        assert_eq!(commit_full.additions, 1);
+        assert_eq!(commit_full.deletions, 1);
+
+        // Modify line 25 in working tree (tests working diff)
+        let working_content: String = (1..=30)
+            .map(|i| {
+                if i == 15 {
+                    "line 15 committed\n".to_string()
+                } else if i == 25 {
+                    "line 25 working\n".to_string()
+                } else {
+                    format!("line {i}\n")
+                }
+            })
+            .collect();
+        std::fs::write(&file_path, &working_content).expect("write working");
+
+        let work_compact = working_diff_sync(&repo_str, "sample.txt", "modified", None, false)
+            .expect("working compact");
+        let work_full = working_diff_sync(&repo_str, "sample.txt", "modified", None, true)
+            .expect("working full");
+
+        assert!(!work_compact.diff.contains(" line 1\n"));
+        assert!(work_full.diff.contains(" line 1\n"));
+        assert!(work_full.diff.contains(" line 30"));
+        assert_eq!(work_compact.additions, 1);
+        assert_eq!(work_full.additions, 1);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

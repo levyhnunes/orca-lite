@@ -7,9 +7,17 @@ export interface DiffLine {
   content: string;
 }
 
+export interface ParseUnifiedDiffOptions {
+  /** Omit the leading hunk header when a single hunk covers the file from line 1. */
+  omitSingleFullHunkHeader?: boolean;
+}
+
 const HUNK_HEADER_RE = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@(.*)$/;
 
-export function parseUnifiedDiff(raw: string): DiffLine[] {
+export function parseUnifiedDiff(
+  raw: string,
+  options?: ParseUnifiedDiffOptions,
+): DiffLine[] {
   if (!raw) return [];
 
   const lines = raw.split("\n");
@@ -17,6 +25,10 @@ export function parseUnifiedDiff(raw: string): DiffLine[] {
   let inHunk = false;
   let oldNum = 0;
   let newNum = 0;
+  let hunkCount = 0;
+  let firstHunkIdx = -1;
+  let firstHunkOldStart = 0;
+  let firstHunkNewStart = 0;
 
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
@@ -27,6 +39,12 @@ export function parseUnifiedDiff(raw: string): DiffLine[] {
         oldNum = Number.parseInt(match[1], 10);
         newNum = Number.parseInt(match[2], 10);
         inHunk = true;
+        if (hunkCount === 0) {
+          firstHunkIdx = result.length;
+          firstHunkOldStart = oldNum;
+          firstHunkNewStart = newNum;
+        }
+        hunkCount++;
         result.push({
           kind: "hunk",
           oldLine: null,
@@ -72,6 +90,16 @@ export function parseUnifiedDiff(raw: string): DiffLine[] {
     } else if (line.startsWith("diff --git ")) {
       inHunk = false;
     }
+  }
+
+  if (
+    options?.omitSingleFullHunkHeader &&
+    hunkCount === 1 &&
+    firstHunkIdx === 0 &&
+    firstHunkOldStart <= 1 &&
+    firstHunkNewStart <= 1
+  ) {
+    result.shift();
   }
 
   return result;

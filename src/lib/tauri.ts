@@ -228,6 +228,7 @@ export function gitWorkingDiff(params: {
   filePath: string;
   status: GitFileStatus;
   oldPath?: string | null;
+  fullFile?: boolean;
 }): Promise<GitDiffResult> {
   return invoke<GitDiffResult>("git_working_diff", params);
 }
@@ -237,6 +238,7 @@ export function gitCommitDiff(params: {
   commitHash: string;
   filePath: string;
   oldPath?: string | null;
+  fullFile?: boolean;
 }): Promise<GitDiffResult> {
   return invoke<GitDiffResult>("git_commit_diff", params);
 }

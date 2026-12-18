@@ -39,32 +39,67 @@ type GitPanelTab = "changes" | "history";
 const COMMITS_PAGE_SIZE = 50;
 
 class LruCache<K, V> {
-  private map = new Map<K, V>();
-  constructor(private readonly maxEntries: number) {}
+  private map = new Map<K, { value: V; bytes: number }>();
+  private totalBytes = 0;
+
+  constructor(
+    private readonly maxEntries: number,
+    private readonly maxBytes = Number.POSITIVE_INFINITY,
+    private readonly sizeOf?: (value: V) => number,
+  ) {}
 
   get(key: K): V | undefined {
-    const value = this.map.get(key);
-    if (value === undefined) return undefined;
+    const entry = this.map.get(key);
+    if (entry === undefined) return undefined;
     this.map.delete(key);
-    this.map.set(key, value);
-    return value;
+    this.map.set(key, entry);
+    return entry.value;
   }
 
   set(key: K, value: V): void {
-    if (this.map.has(key)) {
+    const bytes = this.sizeOf ? Math.max(0, this.sizeOf(value)) : 0;
+    const existing = this.map.get(key);
+    if (existing !== undefined) {
+      this.totalBytes -= existing.bytes;
       this.map.delete(key);
-    } else if (this.map.size >= this.maxEntries) {
-      const oldest = this.map.keys().next().value;
-      if (oldest !== undefined) this.map.delete(oldest);
     }
-    this.map.set(key, value);
+
+    if (bytes > this.maxBytes) {
+      return;
+    }
+
+    while (
+      this.map.size >= this.maxEntries ||
+      this.totalBytes + bytes > this.maxBytes
+    ) {
+      const oldest = this.map.entries().next().value;
+      if (oldest === undefined) break;
+      const [oldestKey, oldestEntry] = oldest;
+      this.map.delete(oldestKey);
+      this.totalBytes -= oldestEntry.bytes;
+    }
+
+    this.map.set(key, { value, bytes });
+    this.totalBytes += bytes;
   }
 }
 
+const COMMIT_DIFF_CACHE_MAX_BYTES = 4 * 1024 * 1024;
+
 // Immutable commit data survives workspace switches, refreshes, and panel toggles
-// while staying strictly bounded in memory.
+// while staying strictly bounded in entry count and RAM.
 const commitDetailCache = new LruCache<string, GitCommitDetail>(40);
-const commitDiffCache = new LruCache<string, GitDiffResult>(40);
+const commitDiffCache = new LruCache<string, GitDiffResult>(
+  40,
+  COMMIT_DIFF_CACHE_MAX_BYTES,
+  (result) => result.diff.length * 2,
+);
+
+interface LoadedDiff {
+  identity: string;
+  fullFile: boolean;
+  result: GitDiffResult;
+}
 
 function pluralizeFiles(count: number): string {
   return count === 1 ? "1 changed file" : `${count} changed files`;
@@ -169,9 +204,13 @@ const GitPanelContent = memo(function GitPanelContent({
   >(null);
 
   // Shared diff state for whichever tab is active
-  const [diffResult, setDiffResult] = useState<GitDiffResult | null>(null);
+  const [loadedDiff, setLoadedDiff] = useState<LoadedDiff | null>(null);
   const [diffLoading, setDiffLoading] = useState(false);
   const [diffError, setDiffError] = useState<string | null>(null);
+  const [trackedDiffIdentity, setTrackedDiffIdentity] = useState<string | null>(
+    null,
+  );
+  const [fullFile, setFullFile] = useState(false);
 
   const [copiedHash, setCopiedHash] = useState<string | null>(null);
   const [refreshTick, setRefreshTick] = useState(0);
@@ -337,21 +376,44 @@ const GitPanelContent = memo(function GitPanelContent({
   const activeFile =
     activeTab === "changes" ? selectedPendingFile : selectedCommitFile;
 
+  const activeFileIdentity = activeFile
+    ? activeTab === "history"
+      ? selectedCommitHash
+        ? `history:${selectedCommitHash}:${activeFile.path}`
+        : null
+      : `changes:${activeFile.path}`
+    : null;
+
+  // Synchronously reset to compact mode whenever navigating to a different file, commit, or tab
+  if (trackedDiffIdentity !== activeFileIdentity) {
+    setTrackedDiffIdentity(activeFileIdentity);
+    if (fullFile) {
+      setFullFile(false);
+    }
+  }
+
   // Single unified diff loader for whichever tab/file is currently active.
   // Pending diffs re-run automatically when refresh updates `pendingFiles` (fresh file objects).
   useEffect(() => {
-    if (!activeFile || (activeTab === "history" && !selectedCommitHash)) {
-      setDiffResult(null);
+    if (
+      !activeFile ||
+      !activeFileIdentity ||
+      (activeTab === "history" && !selectedCommitHash)
+    ) {
+      setLoadedDiff(null);
       setDiffError(null);
       setDiffLoading(false);
       return;
     }
 
+    const identity = activeFileIdentity;
+    const mode = fullFile;
+
     if (activeTab === "history" && selectedCommitHash) {
-      const cacheKey = `${workspacePath}:${selectedCommitHash}:${activeFile.path}`;
+      const cacheKey = `${workspacePath}:${selectedCommitHash}:${activeFile.path}:${mode ? "full" : "compact"}`;
       const cached = commitDiffCache.get(cacheKey);
       if (cached) {
-        setDiffResult(cached);
+        setLoadedDiff({ identity, fullFile: mode, result: cached });
         setDiffError(null);
         setDiffLoading(false);
         return;
@@ -366,15 +428,16 @@ const GitPanelContent = memo(function GitPanelContent({
         commitHash: selectedCommitHash,
         filePath: activeFile.path,
         oldPath: activeFile.oldPath,
+        fullFile: mode,
       })
         .then((result) => {
           if (cancelled) return;
           commitDiffCache.set(cacheKey, result);
-          setDiffResult(result);
+          setLoadedDiff({ identity, fullFile: mode, result });
         })
         .catch((err) => {
           if (cancelled) return;
-          setDiffResult(null);
+          setLoadedDiff(null);
           setDiffError(String(err));
         })
         .finally(() => {
@@ -395,14 +458,15 @@ const GitPanelContent = memo(function GitPanelContent({
       filePath: activeFile.path,
       status: activeFile.status,
       oldPath: activeFile.oldPath,
+      fullFile: mode,
     })
       .then((result) => {
         if (cancelled) return;
-        setDiffResult(result);
+        setLoadedDiff({ identity, fullFile: mode, result });
       })
       .catch((err) => {
         if (cancelled) return;
-        setDiffResult(null);
+        setLoadedDiff(null);
         setDiffError(String(err));
       })
       .finally(() => {
@@ -412,7 +476,25 @@ const GitPanelContent = memo(function GitPanelContent({
     return () => {
       cancelled = true;
     };
-  }, [activeTab, workspacePath, activeFile, selectedCommitHash]);
+  }, [
+    activeTab,
+    workspacePath,
+    activeFile,
+    activeFileIdentity,
+    selectedCommitHash,
+    fullFile,
+  ]);
+
+  const handleToggleFullFile = useCallback((nextFullFile: boolean) => {
+    setFullFile(nextFullFile);
+  }, []);
+
+  const displayedDiff =
+    loadedDiff && loadedDiff.identity === activeFileIdentity
+      ? loadedDiff
+      : null;
+  const isInitialDiffLoading = diffLoading && displayedDiff === null;
+  const isReloadingDiffMode = diffLoading && displayedDiff !== null;
 
   const handleRefresh = useCallback(() => {
     setCommitsLoaded(false);
@@ -824,9 +906,13 @@ const GitPanelContent = memo(function GitPanelContent({
         <div className="min-w-0 flex-1">
           <GitDiffView
             file={activeFile}
-            diffResult={diffResult}
-            loading={diffLoading}
+            diffResult={displayedDiff?.result ?? null}
+            fullFile={fullFile}
+            renderedFullFile={displayedDiff?.fullFile ?? false}
+            loading={isInitialDiffLoading}
+            reloadingMode={isReloadingDiffMode}
             error={diffError}
+            onToggleFullFile={handleToggleFullFile}
           />
         </div>
       </div>
