@@ -1,5 +1,6 @@
 import { memo } from "react";
 import { FolderPlus, PanelLeft, PanelRight } from "lucide-react";
+import { formatTooltip } from "../lib/shortcuts";
 import { useAppStore } from "../store/useAppStore";
 import { ProjectFilterMenu } from "./ProjectFilterMenu";
 
@@ -24,6 +25,8 @@ export const TitleBar = memo(function TitleBar({
   onToggleGitPanel,
   onAddProject,
 }: TitleBarProps) {
+  const keybindings = useAppStore((s) => s.keybindings);
+
   return (
     <header
       data-tauri-drag-region
@@ -52,12 +55,18 @@ export const TitleBar = memo(function TitleBar({
       <div className="flex shrink-0 items-center gap-0.5">
         <button
           type="button"
-          onClick={() => useAppStore.getState().toggleSidebar()}
-          title={
+          onClick={() => {
+            const store = useAppStore.getState();
+            store.showShortcutHint("toggleSidebar");
+            store.toggleSidebar();
+          }}
+          title={formatTooltip(
             sidebarCollapsed
-              ? "Show Primary Side Bar (⌘B)"
-              : "Hide Primary Side Bar (⌘B)"
-          }
+              ? "Show Primary Side Bar"
+              : "Hide Primary Side Bar",
+            "toggleSidebar",
+            keybindings,
+          )}
           aria-pressed={!sidebarCollapsed}
           className={`flex h-6 w-6 items-center justify-center rounded-[4px] transition ${
             !sidebarCollapsed
@@ -70,14 +79,21 @@ export const TitleBar = memo(function TitleBar({
 
         <button
           type="button"
-          onClick={onToggleGitPanel}
+          onClick={() => {
+            useAppStore.getState().showShortcutHint("toggleGitPanel");
+            onToggleGitPanel();
+          }}
           disabled={!isGitRepo}
           title={
             !isGitRepo
               ? "Source Control available for Git repositories"
-              : gitPanelOpen
-                ? "Hide Source Control Panel (⌘⇧G)"
-                : "Show Source Control Panel (⌘⇧G)"
+              : formatTooltip(
+                  gitPanelOpen
+                    ? "Hide Source Control Panel"
+                    : "Show Source Control Panel",
+                  "toggleGitPanel",
+                  keybindings,
+                )
           }
           aria-pressed={gitPanelOpen}
           className={`flex h-6 w-6 items-center justify-center rounded-[4px] transition disabled:cursor-not-allowed disabled:opacity-35 ${
@@ -91,8 +107,11 @@ export const TitleBar = memo(function TitleBar({
 
         <button
           type="button"
-          onClick={onAddProject}
-          title="Open Project Folder (⌘O)"
+          onClick={() => {
+            useAppStore.getState().showShortcutHint("addProject");
+            onAddProject();
+          }}
+          title={formatTooltip("Open Project Folder", "addProject", keybindings)}
           className="flex h-6 w-6 items-center justify-center rounded-[4px] text-fg-muted transition hover:bg-surface-hover hover:text-fg"
         >
           <FolderPlus className="h-3.5 w-3.5" />

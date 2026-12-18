@@ -10,6 +10,18 @@ import {
 import { extractFirstGrapheme } from "../lib/emoji";
 import { baseName } from "../lib/paths";
 import {
+  findConflictingAction,
+  getDefaultChord,
+  hasPrimaryModifier,
+  parseChord,
+  resolveShortcutHint,
+  sanitizeKeybindings,
+  serializeChord,
+  type KeybindingsMap,
+  type ShortcutActionId,
+  type ShortcutHintTarget,
+} from "../lib/shortcuts";
+import {
   canonicalizeDirectory,
   gitCreateWorktree,
   gitInspectRepo,
@@ -34,6 +46,7 @@ import {
 import type {
   Project,
   RepoInfo,
+  SidebarDensity,
   TabAgentState,
   TerminalTab,
   ThemeId,
@@ -44,10 +57,58 @@ import type {
 export const DEFAULT_SIDEBAR_WIDTH = 256;
 export const MIN_SIDEBAR_WIDTH = 210;
 export const MAX_SIDEBAR_WIDTH = 520;
+export const DEFAULT_SIDEBAR_DENSITY: SidebarDensity = "compact";
+
+function resolveSidebarDensity(value: unknown): SidebarDensity {
+  return value === "comfortable" ? "comfortable" : "compact";
+}
 
 export function clampSidebarWidth(width: number): number {
   if (!Number.isFinite(width)) return DEFAULT_SIDEBAR_WIDTH;
   return Math.max(MIN_SIDEBAR_WIDTH, Math.min(MAX_SIDEBAR_WIDTH, Math.round(width)));
+}
+
+export interface ShortcutHintState {
+  id: number;
+  label: string;
+  keys: string;
+}
+
+export function getVisibleProjects(
+  projects: Project[],
+  projectFilterIds: string[],
+): Project[] {
+  if (projectFilterIds.length === 0) return projects;
+  const selected = new Set(projectFilterIds);
+  const filtered = projects.filter((p) => selected.has(p.id));
+  return filtered.length > 0 ? filtered : projects;
+}
+
+function getProjectOrderedWorkspaces(
+  project: Project,
+  repoInfo: RepoInfo | undefined,
+): string[] {
+  if (!repoInfo?.isGitRepo) return [project.path];
+  const extras = repoInfo.worktrees
+    .filter((wt) => !wt.isMain && wt.path !== project.path)
+    .map((wt) => wt.path);
+  return [project.path, ...extras];
+}
+
+function findProjectForWorkspace(
+  projects: Project[],
+  repoInfoByProjectId: Record<string, RepoInfo>,
+  workspacePath: string | null,
+): Project | null {
+  if (!workspacePath) return null;
+  for (const project of projects) {
+    if (project.path === workspacePath) return project;
+    const repoInfo = repoInfoByProjectId[project.id];
+    if (repoInfo?.worktrees.some((wt) => wt.path === workspacePath)) {
+      return project;
+    }
+  }
+  return null;
 }
 
 interface AppStore {
@@ -62,8 +123,18 @@ interface AppStore {
   sidebarWidth: number;
   /** Whether the left sidebar is collapsed (Cmd+B). */
   sidebarCollapsed: boolean;
+  /** Explorer sidebar row spacing mode ("compact" | "comfortable"). */
+  sidebarDensity: SidebarDensity;
   /** Whether OS notifications are sent for background agent waiting/done events. */
   agentNotifications: boolean;
+  /** Custom global shortcut overrides (string = chord, null = disabled). */
+  keybindings: KeybindingsMap;
+  /** Whether clicking shortcut-backed UI controls shows a temporary Status Bar hint. */
+  shortcutHints: boolean;
+  /** Ephemeral click-triggered shortcut hint displayed in the Status Bar. */
+  shortcutHint: ShortcutHintState | null;
+  /** Session-scoped memory of the last active workspace per project id. */
+  lastWorkspaceByProjectId: Record<string, string>;
   projects: Project[];
   repoInfoByProjectId: Record<string, RepoInfo>;
   collapsedProjects: Record<string, boolean>;
@@ -81,7 +152,18 @@ interface AppStore {
   zoomTerminal: (step: -1 | 0 | 1) => void;
   setSidebarWidth: (width: number) => void;
   toggleSidebar: () => void;
+  setSidebarDensity: (density: SidebarDensity) => void;
+  toggleSidebarDensity: () => void;
   setAgentNotifications: (enabled: boolean) => void;
+  setKeybinding: (
+    actionId: ShortcutActionId,
+    chord: string | null,
+    replaceConflict?: boolean,
+  ) => void;
+  resetKeybinding: (actionId: ShortcutActionId) => void;
+  resetAllKeybindings: () => void;
+  setShortcutHints: (enabled: boolean) => void;
+  showShortcutHint: (target: ShortcutHintTarget) => void;
   toggleProjectFilter: (projectId: string) => void;
   clearProjectFilter: () => void;
   showToast: (message: string) => void;
@@ -107,6 +189,8 @@ interface AppStore {
   }) => Promise<void>;
 
   selectWorkspace: (workspacePath: string) => void;
+  cycleProjectWorktree: (delta: -1 | 1) => void;
+  cycleVisibleProject: (delta: -1 | 1) => void;
   createTab: (workspacePath: string) => void;
   closeTab: (workspacePath: string, tabId: string) => void;
   renameTab: (workspacePath: string, tabId: string, title: string) => void;
@@ -256,6 +340,8 @@ function syncProjectWatchers(projects: Project[]): void {
 }
 
 let toastTimer: number | null = null;
+let shortcutHintTimer: number | null = null;
+let shortcutHintSeq = 0;
 let persistQueue: Promise<void> = Promise.resolve();
 let hydrating = false;
 const removingWorktreePaths = new Set<string>();
@@ -268,7 +354,12 @@ export const useAppStore = create<AppStore>((set, get) => ({
   terminalFontSize: DEFAULT_TERMINAL_FONT_SIZE,
   sidebarWidth: DEFAULT_SIDEBAR_WIDTH,
   sidebarCollapsed: false,
+  sidebarDensity: DEFAULT_SIDEBAR_DENSITY,
   agentNotifications: true,
+  keybindings: {},
+  shortcutHints: true,
+  shortcutHint: null,
+  lastWorkspaceByProjectId: {},
   projects: [],
   repoInfoByProjectId: {},
   collapsedProjects: {},
@@ -314,12 +405,111 @@ export const useAppStore = create<AppStore>((set, get) => ({
     set((state) => ({ sidebarCollapsed: !state.sidebarCollapsed }));
   },
 
+  setSidebarDensity: (density: SidebarDensity) => {
+    set((state) =>
+      state.sidebarDensity === density ? state : { sidebarDensity: density },
+    );
+  },
+
+  toggleSidebarDensity: () => {
+    set((state) => ({
+      sidebarDensity:
+        state.sidebarDensity === "compact" ? "comfortable" : "compact",
+    }));
+  },
+
   setAgentNotifications: (enabled: boolean) => {
     set((state) =>
       state.agentNotifications === enabled
         ? state
         : { agentNotifications: enabled },
     );
+  },
+
+  setKeybinding: (
+    actionId: ShortcutActionId,
+    chord: string | null,
+    replaceConflict = false,
+  ) => {
+    set((state) => {
+      const next: KeybindingsMap = { ...state.keybindings };
+
+      if (chord === null) {
+        next[actionId] = null;
+      } else {
+        const parsed = parseChord(chord);
+        if (!parsed || !hasPrimaryModifier(parsed)) return state;
+        const canonical = serializeChord(parsed);
+
+        if (replaceConflict) {
+          const conflicting = findConflictingAction(
+            actionId,
+            canonical,
+            state.keybindings,
+          );
+          if (conflicting) {
+            next[conflicting.id] = null;
+          }
+        }
+
+        if (canonical === getDefaultChord(actionId)) {
+          delete next[actionId];
+        } else {
+          next[actionId] = canonical;
+        }
+      }
+
+      return { keybindings: next };
+    });
+  },
+
+  resetKeybinding: (actionId: ShortcutActionId) => {
+    set((state) => {
+      if (!(actionId in state.keybindings)) return state;
+      const next = { ...state.keybindings };
+      delete next[actionId];
+      return { keybindings: next };
+    });
+  },
+
+  resetAllKeybindings: () => {
+    set((state) =>
+      Object.keys(state.keybindings).length === 0 ? state : { keybindings: {} },
+    );
+  },
+
+  setShortcutHints: (enabled: boolean) => {
+    if (!enabled && shortcutHintTimer) {
+      window.clearTimeout(shortcutHintTimer);
+      shortcutHintTimer = null;
+    }
+    set((state) =>
+      state.shortcutHints === enabled
+        ? state
+        : {
+            shortcutHints: enabled,
+            shortcutHint: enabled ? state.shortcutHint : null,
+          },
+    );
+  },
+
+  showShortcutHint: (target: ShortcutHintTarget) => {
+    const state = get();
+    if (!state.shortcutHints) return;
+    const resolved = resolveShortcutHint(target, state.keybindings);
+    if (!resolved) return;
+
+    if (shortcutHintTimer) {
+      window.clearTimeout(shortcutHintTimer);
+    }
+    const id = ++shortcutHintSeq;
+    set({ shortcutHint: { id, ...resolved } });
+    shortcutHintTimer = window.setTimeout(() => {
+      set((current) =>
+        current.shortcutHint?.id === id ? { shortcutHint: null } : current,
+      );
+      shortcutHintTimer = null;
+    }, 2200);
   },
 
   toggleProjectFilter: (projectId: string) => {
@@ -383,7 +573,10 @@ export const useAppStore = create<AppStore>((set, get) => ({
           saved.sidebarWidth ?? DEFAULT_SIDEBAR_WIDTH,
         ),
         sidebarCollapsed: Boolean(saved.sidebarCollapsed),
+        sidebarDensity: resolveSidebarDensity(saved.sidebarDensity),
         agentNotifications: saved.agentNotifications ?? true,
+        keybindings: sanitizeKeybindings(saved.keybindings),
+        shortcutHints: saved.shortcutHints ?? true,
         projectFilterIds: (saved.projectFilterIds ?? []).filter((id) =>
           canonicalProjects.some((p) => p.id === id),
         ),
@@ -485,6 +678,9 @@ export const useAppStore = create<AppStore>((set, get) => ({
       );
       const nextRepoInfo = omitKeys(current.repoInfoByProjectId, [projectId]);
       const nextCollapsed = omitKeys(current.collapsedProjects, [projectId]);
+      const nextLastWorkspace = omitKeys(current.lastWorkspaceByProjectId, [
+        projectId,
+      ]);
 
       const nextFilterIds = current.projectFilterIds.includes(projectId)
         ? current.projectFilterIds.filter((id) => id !== projectId)
@@ -506,6 +702,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
         projectFilterIds: nextFilterIds,
         repoInfoByProjectId: nextRepoInfo,
         collapsedProjects: nextCollapsed,
+        lastWorkspaceByProjectId: nextLastWorkspace,
         tabsByWorkspace: nextTabsByWorkspace,
         activeTabByWorkspace: nextActiveTabByWorkspace,
       };
@@ -630,11 +827,18 @@ export const useAppStore = create<AppStore>((set, get) => ({
         removedPaths,
       );
 
+      const nextLastWorkspace =
+        current.lastWorkspaceByProjectId[projectId] &&
+        removedPathsSet.has(current.lastWorkspaceByProjectId[projectId])
+          ? { ...current.lastWorkspaceByProjectId, [projectId]: project.path }
+          : current.lastWorkspaceByProjectId;
+
       const base = {
         repoInfoByProjectId: {
           ...current.repoInfoByProjectId,
           [projectId]: repoInfo,
         },
+        lastWorkspaceByProjectId: nextLastWorkspace,
         tabsByWorkspace: nextTabsByWorkspace,
         activeTabByWorkspace: nextActiveTabByWorkspace,
         agentStateByTabId: nextAgentStateByTabId,
@@ -683,6 +887,10 @@ export const useAppStore = create<AppStore>((set, get) => ({
 
       return {
         collapsedProjects: nextCollapsed,
+        lastWorkspaceByProjectId: {
+          ...state.lastWorkspaceByProjectId,
+          [projectId]: worktree.path,
+        },
         repoInfoByProjectId: existingInfo
           ? {
               ...state.repoInfoByProjectId,
@@ -757,8 +965,14 @@ export const useAppStore = create<AppStore>((set, get) => ({
             }
           : current.repoInfoByProjectId;
 
+        const nextLastWorkspace =
+          current.lastWorkspaceByProjectId[projectId] === worktreePath
+            ? { ...current.lastWorkspaceByProjectId, [projectId]: project.path }
+            : current.lastWorkspaceByProjectId;
+
         const base = {
           repoInfoByProjectId: nextRepoInfo,
+          lastWorkspaceByProjectId: nextLastWorkspace,
           tabsByWorkspace: nextTabsByWorkspace,
           activeTabByWorkspace: nextActiveTabByWorkspace,
           agentStateByTabId: nextAgentStateByTabId,
@@ -783,13 +997,113 @@ export const useAppStore = create<AppStore>((set, get) => ({
 
   selectWorkspace: (workspacePath: string) => {
     set((state) => {
+      const owner = findProjectForWorkspace(
+        state.projects,
+        state.repoInfoByProjectId,
+        workspacePath,
+      );
+      const nextLastWorkspace =
+        owner && state.lastWorkspaceByProjectId[owner.id] !== workspacePath
+          ? { ...state.lastWorkspaceByProjectId, [owner.id]: workspacePath }
+          : state.lastWorkspaceByProjectId;
+
       if (
         state.activeWorkspacePath === workspacePath &&
         (state.tabsByWorkspace[workspacePath]?.length ?? 0) > 0
       ) {
-        return state;
+        return nextLastWorkspace === state.lastWorkspaceByProjectId
+          ? state
+          : { lastWorkspaceByProjectId: nextLastWorkspace };
       }
-      return activateWorkspacePatch(state, workspacePath);
+
+      return {
+        lastWorkspaceByProjectId: nextLastWorkspace,
+        ...activateWorkspacePatch(state, workspacePath),
+      };
+    });
+  },
+
+  cycleProjectWorktree: (delta: -1 | 1) => {
+    set((state) => {
+      if (!state.activeWorkspacePath) return state;
+      const project = findProjectForWorkspace(
+        state.projects,
+        state.repoInfoByProjectId,
+        state.activeWorkspacePath,
+      );
+      if (!project) return state;
+
+      const workspaces = getProjectOrderedWorkspaces(
+        project,
+        state.repoInfoByProjectId[project.id],
+      );
+      if (workspaces.length < 2) return state;
+
+      const currentIdx = workspaces.indexOf(state.activeWorkspacePath);
+      const baseIdx = currentIdx === -1 ? 0 : currentIdx;
+      const nextIdx = (baseIdx + delta + workspaces.length) % workspaces.length;
+      const nextPath = workspaces[nextIdx];
+
+      const nextCollapsed = state.collapsedProjects[project.id]
+        ? omitKeys(state.collapsedProjects, [project.id])
+        : state.collapsedProjects;
+
+      return {
+        collapsedProjects: nextCollapsed,
+        lastWorkspaceByProjectId: {
+          ...state.lastWorkspaceByProjectId,
+          [project.id]: nextPath,
+        },
+        ...activateWorkspacePatch(state, nextPath),
+      };
+    });
+  },
+
+  cycleVisibleProject: (delta: -1 | 1) => {
+    set((state) => {
+      const visible = getVisibleProjects(
+        state.projects,
+        state.projectFilterIds,
+      );
+      if (visible.length < 2) return state;
+
+      const currentProject = findProjectForWorkspace(
+        state.projects,
+        state.repoInfoByProjectId,
+        state.activeWorkspacePath,
+      );
+      const currentIdx = currentProject
+        ? visible.findIndex((p) => p.id === currentProject.id)
+        : -1;
+
+      const nextIdx =
+        currentIdx === -1
+          ? delta > 0
+            ? 0
+            : visible.length - 1
+          : (currentIdx + delta + visible.length) % visible.length;
+      const targetProject = visible[nextIdx];
+
+      const validWorkspaces = getProjectOrderedWorkspaces(
+        targetProject,
+        state.repoInfoByProjectId[targetProject.id],
+      );
+      const remembered = state.lastWorkspaceByProjectId[targetProject.id];
+      const nextPath =
+        remembered && validWorkspaces.includes(remembered)
+          ? remembered
+          : targetProject.path;
+
+      const nextLastWorkspace = { ...state.lastWorkspaceByProjectId };
+      if (currentProject && state.activeWorkspacePath) {
+        nextLastWorkspace[currentProject.id] = state.activeWorkspacePath;
+      }
+      nextLastWorkspace[targetProject.id] = nextPath;
+
+      return {
+        lastWorkspaceByProjectId: nextLastWorkspace,
+        ...activateWorkspacePatch(state, nextPath),
+      };
     });
   },
 
@@ -1052,11 +1366,15 @@ useAppStore.subscribe((state, prev) => {
     state.terminalFontSize === prev.terminalFontSize &&
     state.sidebarWidth === prev.sidebarWidth &&
     state.sidebarCollapsed === prev.sidebarCollapsed &&
-    state.agentNotifications === prev.agentNotifications
+    state.sidebarDensity === prev.sidebarDensity &&
+    state.agentNotifications === prev.agentNotifications &&
+    state.keybindings === prev.keybindings &&
+    state.shortcutHints === prev.shortcutHints
   ) {
     return;
   }
 
+  const hasKeybindingOverrides = Object.keys(state.keybindings).length > 0;
   const snapshot = {
     projects: state.projects,
     lastWorkspacePath: state.activeWorkspacePath,
@@ -1072,7 +1390,15 @@ useAppStore.subscribe((state, prev) => {
         ? undefined
         : state.sidebarWidth,
     sidebarCollapsed: state.sidebarCollapsed || undefined,
+    sidebarDensity:
+      state.sidebarDensity === DEFAULT_SIDEBAR_DENSITY
+        ? undefined
+        : state.sidebarDensity,
     agentNotifications: state.agentNotifications ? undefined : false,
+    keybindings: hasKeybindingOverrides
+      ? (state.keybindings as Record<string, string | null>)
+      : undefined,
+    shortcutHints: state.shortcutHints ? undefined : false,
   };
   persistQueue = persistQueue
     .then(() => savePersistedState(snapshot))

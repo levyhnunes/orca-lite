@@ -3,6 +3,7 @@ import { FitAddon } from "@xterm/addon-fit";
 import { WebLinksAddon } from "@xterm/addon-web-links";
 import { WebglAddon } from "@xterm/addon-webgl";
 import { AgentSessionTracker } from "./agentSignals";
+import { IS_MAC } from "./shortcuts";
 import {
   openExternalUrl,
   ptyKill,
@@ -14,9 +15,6 @@ import type { AgentHookEvent, TabAgentState } from "../types";
 
 const BACKGROUND_FLUSH_MS = 120;
 const WHEEL_GESTURE_GAP_MS = 200;
-const IS_MAC =
-  typeof navigator !== "undefined" &&
-  /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent);
 // xterm CoreMouseButton.WHEEL / CoreMouseAction.UP|DOWN (const enums, not exported).
 const MOUSE_BUTTON_WHEEL = 4;
 const MOUSE_ACTION_UP = 0;

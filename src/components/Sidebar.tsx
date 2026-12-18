@@ -12,15 +12,19 @@ import {
   ListFilter,
   MoreHorizontal,
   RefreshCw,
+  Rows2,
+  Rows3,
   SmilePlus,
   Trash2,
 } from "lucide-react";
 import { useShallow } from "zustand/react/shallow";
 import { aggregateWorkspaceSummaries } from "../lib/agentSignals";
+import { formatTooltip } from "../lib/shortcuts";
 import { useHorizontalResize } from "../lib/useHorizontalResize";
 import {
   clampSidebarWidth,
   DEFAULT_SIDEBAR_WIDTH,
+  getVisibleProjects,
   useAppStore,
 } from "../store/useAppStore";
 import { AgentStatusBadge } from "./AgentStatusBadge";
@@ -28,11 +32,38 @@ import { PROJECT_FILTER_BUTTON_ID } from "./ProjectFilterMenu";
 import type {
   Project,
   RepoInfo,
+  SidebarDensity,
   TerminalTab,
   WorktreeInfo,
 } from "../types";
 
 export { PROJECT_FILTER_BUTTON_ID };
+
+const DENSITY_CLASSES: Record<
+  SidebarDensity,
+  {
+    listContainer: string;
+    projectRow: string;
+    worktreeRow: string;
+    worktreeLabel: string;
+    newWorktreeRow: string;
+  }
+> = {
+  compact: {
+    listContainer: "py-0.5",
+    projectRow: "h-[24px] gap-1.5 text-[12px]",
+    worktreeRow: "h-[24px] gap-1.5 text-[12px]",
+    worktreeLabel: "text-[11.5px]",
+    newWorktreeRow: "h-[22px] gap-1.5 text-[11px]",
+  },
+  comfortable: {
+    listContainer: "space-y-1.5 py-1.5",
+    projectRow: "h-[30px] gap-2 text-[12.5px]",
+    worktreeRow: "h-[28px] gap-2 text-[12px]",
+    worktreeLabel: "text-[12px]",
+    newWorktreeRow: "h-[26px] gap-2 text-[11.5px]",
+  },
+};
 
 interface SidebarProps {
   onAddProject: () => void;
@@ -268,6 +299,8 @@ interface ProjectItemProps {
   project: Project;
   repoInfo: RepoInfo | undefined;
   isExpanded: boolean;
+  density: SidebarDensity;
+  visibleProjectCount: number;
   activeWorkspacePath: string | null;
   tabsByWorkspace: Record<string, TerminalTab[]>;
   onOpenEmojiPicker: (project: Project) => void;
@@ -279,12 +312,15 @@ const ProjectItem = memo(function ProjectItem({
   project,
   repoInfo,
   isExpanded,
+  density,
+  visibleProjectCount,
   activeWorkspacePath,
   tabsByWorkspace,
   onOpenEmojiPicker,
   onOpenCreateWorktree,
   onOpenRemoveWorktree,
 }: ProjectItemProps) {
+  const densityClasses = DENSITY_CLASSES[density];
   const isGit = repoInfo?.isGitRepo ?? false;
   const mainWorktree = useMemo(
     () =>
@@ -334,7 +370,33 @@ const ProjectItem = memo(function ProjectItem({
     toggleProjectCollapsed,
     refreshProjectGit,
     removeProject,
+    showShortcutHint,
   } = useAppStore.getState();
+
+  const handleSelectWorkspace = useCallback(
+    (targetPath: string) => {
+      if (targetPath !== activeWorkspacePath) {
+        if (
+          activeWorkspacePath !== null &&
+          allWorkspacePaths.includes(activeWorkspacePath)
+        ) {
+          if (allWorkspacePaths.length > 1) {
+            showShortcutHint("worktreeNav");
+          }
+        } else if (visibleProjectCount > 1) {
+          showShortcutHint("projectNav");
+        }
+      }
+      selectWorkspace(targetPath);
+    },
+    [
+      activeWorkspacePath,
+      allWorkspacePaths,
+      selectWorkspace,
+      showShortcutHint,
+      visibleProjectCount,
+    ],
+  );
 
   const handleRefresh = useCallback(() => {
     void refreshProjectGit(project.id);
@@ -351,13 +413,14 @@ const ProjectItem = memo(function ProjectItem({
   return (
     <div>
       <div
+        data-active-workspace={isHeaderActive ? "true" : undefined}
         onClick={() =>
           isGit
             ? toggleProjectCollapsed(project.id)
-            : selectWorkspace(project.path)
+            : handleSelectWorkspace(project.path)
         }
         title={project.path}
-        className={`group flex h-[24px] cursor-pointer items-center gap-1.5 pr-2 pl-2 text-[12px] transition-colors ${
+        className={`group flex cursor-pointer items-center pr-2 pl-2 transition-colors ${densityClasses.projectRow} ${
           isHeaderActive
             ? "bg-list-active text-list-active-fg"
             : menuOpen
@@ -451,9 +514,10 @@ const ProjectItem = memo(function ProjectItem({
           />
 
           <div
-            onClick={() => selectWorkspace(project.path)}
+            data-active-workspace={isMainActive ? "true" : undefined}
+            onClick={() => handleSelectWorkspace(project.path)}
             title={`Root worktree — ${project.path}`}
-            className={`group flex h-[24px] cursor-pointer items-center gap-1.5 pr-2 pl-7 text-[12px] transition-colors ${
+            className={`group flex cursor-pointer items-center pr-2 pl-7 transition-colors ${densityClasses.worktreeRow} ${
               isMainActive
                 ? "bg-list-active text-list-active-fg"
                 : "text-fg-secondary hover:bg-surface-hover hover:text-fg"
@@ -464,7 +528,9 @@ const ProjectItem = memo(function ProjectItem({
                 isMainActive ? "text-list-active-fg" : "text-accent-icon"
               }`}
             />
-            <span className="min-w-0 flex-1 truncate font-mono text-[11.5px]">
+            <span
+              className={`min-w-0 flex-1 truncate font-mono ${densityClasses.worktreeLabel}`}
+            >
               {baseWorktreeLabel}
             </span>
             <span
@@ -493,9 +559,10 @@ const ProjectItem = memo(function ProjectItem({
             return (
               <div
                 key={wt.path}
-                onClick={() => selectWorkspace(wt.path)}
+                data-active-workspace={isActive ? "true" : undefined}
+                onClick={() => handleSelectWorkspace(wt.path)}
                 title={wt.path}
-                className={`group flex h-[24px] cursor-pointer items-center gap-1.5 pr-2 pl-7 text-[12px] transition-colors ${
+                className={`group flex cursor-pointer items-center pr-2 pl-7 transition-colors ${densityClasses.worktreeRow} ${
                   isActive
                     ? "bg-list-active text-list-active-fg"
                     : "text-fg-secondary hover:bg-surface-hover hover:text-fg"
@@ -506,7 +573,9 @@ const ProjectItem = memo(function ProjectItem({
                     isActive ? "text-list-active-fg" : "text-worktree-icon"
                   }`}
                 />
-                <span className="min-w-0 flex-1 truncate font-mono text-[11.5px]">
+                <span
+                  className={`min-w-0 flex-1 truncate font-mono ${densityClasses.worktreeLabel}`}
+                >
                   {label}
                 </span>
                 <WorkspaceStatusSlot
@@ -532,7 +601,7 @@ const ProjectItem = memo(function ProjectItem({
           <button
             type="button"
             onClick={() => onOpenCreateWorktree(project)}
-            className="flex h-[22px] w-full items-center gap-1.5 pr-2 pl-7 text-[11px] text-fg-muted transition-colors hover:bg-surface-hover hover:text-fg"
+            className={`flex w-full items-center pr-2 pl-7 text-fg-muted transition-colors hover:bg-surface-hover hover:text-fg ${densityClasses.newWorktreeRow}`}
           >
             <GitBranchPlus className="h-3 w-3" />
             <span>New worktree...</span>
@@ -557,6 +626,8 @@ export const Sidebar = memo(function Sidebar({
     tabsByWorkspace,
     projectFilterIds,
     sidebarWidth,
+    sidebarDensity,
+    keybindings,
   } = useAppStore(
     useShallow((s) => ({
       projects: s.projects,
@@ -566,11 +637,22 @@ export const Sidebar = memo(function Sidebar({
       tabsByWorkspace: s.tabsByWorkspace,
       projectFilterIds: s.projectFilterIds,
       sidebarWidth: s.sidebarWidth,
+      sidebarDensity: s.sidebarDensity,
+      keybindings: s.keybindings,
     })),
   );
 
   const [sectionOpen, setSectionOpen] = useState(true);
   const sidebarRef = useRef<HTMLElement | null>(null);
+  const listRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!sectionOpen || !activeWorkspacePath) return;
+    const activeEl = listRef.current?.querySelector<HTMLElement>(
+      '[data-active-workspace="true"]',
+    );
+    activeEl?.scrollIntoView({ block: "nearest" });
+  }, [activeWorkspacePath, sectionOpen]);
 
   const clampDragWidth = useCallback((rawWidth: number) => {
     const dynamicMax = Math.max(
@@ -596,16 +678,27 @@ export const Sidebar = memo(function Sidebar({
   }, []);
 
   const handleOpenFilter = useCallback(() => {
+    useAppStore.getState().showShortcutHint("openProjectFilter");
     document.getElementById(PROJECT_FILTER_BUTTON_ID)?.click();
   }, []);
 
+  const handleAddProjectClick = useCallback(() => {
+    useAppStore.getState().showShortcutHint("addProject");
+    onAddProject();
+  }, [onAddProject]);
+
+  const handleToggleDensity = useCallback(() => {
+    useAppStore.getState().toggleSidebarDensity();
+  }, []);
+
+  const isComfortable = sidebarDensity === "comfortable";
+  const densityClasses = DENSITY_CLASSES[sidebarDensity];
+
   // No project checked in the filter = show every project.
-  const visibleProjects = useMemo(() => {
-    if (projectFilterIds.length === 0) return projects;
-    const selected = new Set(projectFilterIds);
-    const filtered = projects.filter((p) => selected.has(p.id));
-    return filtered.length > 0 ? filtered : projects;
-  }, [projects, projectFilterIds]);
+  const visibleProjects = useMemo(
+    () => getVisibleProjects(projects, projectFilterIds),
+    [projects, projectFilterIds],
+  );
 
   const filterCount = projectFilterIds.length;
 
@@ -624,33 +717,54 @@ export const Sidebar = memo(function Sidebar({
       />
 
       {/* Side Bar View Title ("EXPLORER") */}
-      <div className="flex h-[35px] shrink-0 items-center justify-between pr-2 pl-4">
+      <div className="flex h-[38px] shrink-0 items-center justify-between pr-2 pl-4">
         <span className="text-[11px] font-normal uppercase tracking-[0.06em] text-fg-secondary">
           Explorer
         </span>
-        <div className="flex items-center gap-0.5">
+        <div className="flex items-center gap-1">
+          <button
+            type="button"
+            onClick={handleToggleDensity}
+            aria-pressed={isComfortable}
+            title={
+              isComfortable
+                ? "Explorer spacing: Comfortable (switch to Compact)"
+                : "Explorer spacing: Compact (switch to Comfortable)"
+            }
+            className={`flex h-7 w-7 items-center justify-center rounded-[4px] transition hover:bg-surface-hover ${
+              isComfortable
+                ? "bg-surface-hover text-fg"
+                : "text-fg-muted hover:text-fg"
+            }`}
+          >
+            {isComfortable ? (
+              <Rows2 className="h-[17px] w-[17px]" />
+            ) : (
+              <Rows3 className="h-[17px] w-[17px]" />
+            )}
+          </button>
           <button
             type="button"
             onClick={handleOpenFilter}
-            title="Filter projects (⌘P)"
-            className={`flex h-5 items-center gap-1 rounded-[3px] px-1 transition hover:bg-surface-hover ${
+            title={formatTooltip("Filter projects", "openProjectFilter", keybindings)}
+            className={`flex h-7 items-center justify-center gap-1 rounded-[4px] px-1.5 transition hover:bg-surface-hover ${
               filterCount > 0 ? "text-accent-text" : "text-fg-muted hover:text-fg"
             }`}
           >
-            <ListFilter className="h-3.5 w-3.5" />
+            <ListFilter className="h-[17px] w-[17px]" />
             {filterCount > 0 && (
-              <span className="font-mono text-[10px] leading-none">
+              <span className="font-mono text-[11.5px] leading-none">
                 {filterCount}
               </span>
             )}
           </button>
           <button
             type="button"
-            onClick={onAddProject}
-            title="Open Project Folder (⌘O)"
-            className="flex h-5 w-5 items-center justify-center rounded-[3px] text-fg-muted transition hover:bg-surface-hover hover:text-fg"
+            onClick={handleAddProjectClick}
+            title={formatTooltip("Open Project Folder", "addProject", keybindings)}
+            className="flex h-7 w-7 items-center justify-center rounded-[4px] text-fg-muted transition hover:bg-surface-hover hover:text-fg"
           >
-            <FolderPlus className="h-3.5 w-3.5" />
+            <FolderPlus className="h-[17px] w-[17px]" />
           </button>
         </div>
       </div>
@@ -679,7 +793,10 @@ export const Sidebar = memo(function Sidebar({
       </div>
 
       {sectionOpen && (
-        <div className="flex-1 overflow-y-auto py-0.5">
+        <div
+          ref={listRef}
+          className={`flex-1 overflow-y-auto ${densityClasses.listContainer}`}
+        >
           {projects.length === 0 ? (
             <div className="space-y-3 px-4 py-4 text-[12px] text-fg-muted">
               <p className="leading-relaxed">
@@ -687,7 +804,7 @@ export const Sidebar = memo(function Sidebar({
               </p>
               <button
                 type="button"
-                onClick={onAddProject}
+                onClick={handleAddProjectClick}
                 className="flex w-full items-center justify-center gap-1.5 rounded-[2px] bg-accent px-3 py-1.5 text-[12px] font-medium text-accent-fg transition hover:bg-accent-hover"
               >
                 Open Folder
@@ -700,6 +817,8 @@ export const Sidebar = memo(function Sidebar({
                 project={project}
                 repoInfo={repoInfoByProjectId[project.id]}
                 isExpanded={!collapsedProjects[project.id]}
+                density={sidebarDensity}
+                visibleProjectCount={visibleProjects.length}
                 activeWorkspacePath={activeWorkspacePath}
                 tabsByWorkspace={tabsByWorkspace}
                 onOpenEmojiPicker={onOpenEmojiPicker}

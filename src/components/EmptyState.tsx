@@ -1,26 +1,68 @@
-import { Bot, FolderPlus, Palette, Terminal } from "lucide-react";
+import { Bot, FolderPlus, Keyboard, Palette, Terminal } from "lucide-react";
+import {
+  formatShortcutPair,
+  formatShortcutTokens,
+  type ShortcutActionId,
+} from "../lib/shortcuts";
+import { useAppStore } from "../store/useAppStore";
 
 interface EmptyStateProps {
   onAddProject: () => void;
   onOpenThemeModal: () => void;
   onOpenAgentHooksModal: () => void;
+  onOpenShortcutsModal: () => void;
 }
 
-const SHORTCUTS = [
-  { label: "Open Project Folder", keys: ["⌘", "O"] },
-  { label: "Filter Explorer Projects", keys: ["⌘", "P"] },
-  { label: "Toggle Primary Side Bar", keys: ["⌘", "B"] },
-  { label: "Toggle Source Control", keys: ["⌘", "⇧", "G"] },
-  { label: "New Terminal Tab", keys: ["⌘", "T"] },
-  { label: "Close Active Tab", keys: ["⌘", "W"] },
-  { label: "Zoom Terminal In / Out", keys: ["⌘", "+ / −"] },
-] as const;
+const SINGLE_SHORTCUTS: ReadonlyArray<{
+  label: string;
+  actionId: ShortcutActionId;
+}> = [
+  { label: "Open Project Folder", actionId: "addProject" },
+  { label: "Filter Explorer Projects", actionId: "openProjectFilter" },
+  { label: "Toggle Primary Side Bar", actionId: "toggleSidebar" },
+  { label: "Toggle Source Control", actionId: "toggleGitPanel" },
+  { label: "New Terminal Tab", actionId: "newTab" },
+  { label: "Close Active Tab", actionId: "closeTab" },
+];
 
 export function EmptyState({
   onAddProject,
   onOpenThemeModal,
   onOpenAgentHooksModal,
+  onOpenShortcutsModal,
 }: EmptyStateProps) {
+  const keybindings = useAppStore((s) => s.keybindings);
+  const worktreePair = formatShortcutPair(
+    "prevWorktree",
+    "nextWorktree",
+    keybindings,
+  );
+  const projectPair = formatShortcutPair(
+    "prevProject",
+    "nextProject",
+    keybindings,
+  );
+  const zoomPair = formatShortcutPair("zoomIn", "zoomOut", keybindings);
+
+  const shortcutItems: Array<{ label: string; tokens: string[] }> = [
+    ...SINGLE_SHORTCUTS.map((item) => ({
+      label: item.label,
+      tokens: formatShortcutTokens(item.actionId, keybindings),
+    })),
+    {
+      label: "Switch Worktree",
+      tokens: worktreePair ? [worktreePair] : [],
+    },
+    {
+      label: "Switch Project",
+      tokens: projectPair ? [projectPair] : [],
+    },
+    {
+      label: "Zoom Terminal In / Out",
+      tokens: zoomPair ? [zoomPair] : [],
+    },
+  ];
+
   return (
     <div className="flex h-full w-full flex-col items-center justify-center bg-app px-8 select-none">
       <div className="w-full max-w-[600px]">
@@ -45,7 +87,10 @@ export function EmptyState({
             <div className="space-y-1.5">
               <button
                 type="button"
-                onClick={onAddProject}
+                onClick={() => {
+                  useAppStore.getState().showShortcutHint("addProject");
+                  onAddProject();
+                }}
                 className="flex w-full items-center gap-2 rounded-[3px] px-1.5 py-1 text-left text-[12px] text-accent-text transition-colors hover:bg-surface-hover"
               >
                 <FolderPlus className="h-4 w-4 shrink-0" strokeWidth={1.6} />
@@ -69,6 +114,18 @@ export function EmptyState({
                 <Bot className="h-4 w-4 shrink-0" strokeWidth={1.6} />
                 <span>Configure Agent Hooks...</span>
               </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  useAppStore.getState().showShortcutHint("openShortcuts");
+                  onOpenShortcutsModal();
+                }}
+                className="flex w-full items-center gap-2 rounded-[3px] px-1.5 py-1 text-left text-[12px] text-accent-text transition-colors hover:bg-surface-hover"
+              >
+                <Keyboard className="h-4 w-4 shrink-0" strokeWidth={1.6} />
+                <span>Keyboard Shortcuts...</span>
+              </button>
             </div>
           </div>
 
@@ -77,23 +134,25 @@ export function EmptyState({
             <h2 className="mb-3 text-[13px] font-medium text-fg">
               Keyboard Shortcuts
             </h2>
-            <div className="space-y-2 text-[11.5px] text-fg-muted">
-              {SHORTCUTS.map((item) => (
+            <div className="space-y-2.5 text-[12px] text-fg-muted">
+              {shortcutItems.map((item) => (
                 <div
                   key={item.label}
                   className="flex items-center justify-between gap-4"
                 >
                   <span>{item.label}</span>
-                  <span className="flex shrink-0 items-center gap-1">
-                    {item.keys.map((key) => (
-                      <kbd
-                        key={key}
-                        className="rounded-[3px] border border-line bg-surface px-1.5 py-0.5 font-mono text-[10px] leading-none text-fg-secondary"
-                      >
-                        {key}
-                      </kbd>
-                    ))}
-                  </span>
+                  {item.tokens.length > 0 && (
+                    <span className="flex shrink-0 items-center gap-1">
+                      {item.tokens.map((token, idx) => (
+                        <kbd
+                          key={`${item.label}-${idx}`}
+                          className="rounded-[4px] border border-line-strong bg-surface px-2 py-0.5 font-mono text-[12px] font-medium leading-none tracking-[0.03em] text-fg"
+                        >
+                          {token}
+                        </kbd>
+                      ))}
+                    </span>
+                  )}
                 </div>
               ))}
             </div>

@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -35,9 +36,18 @@ pub struct PersistedState {
     /// Whether the left sidebar is collapsed (toggled via Cmd+B).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub sidebar_collapsed: bool,
+    /// Explorer sidebar row density ("compact" | "comfortable"); absent = "compact".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sidebar_density: Option<String>,
     /// Whether desktop notifications for agent events are enabled; absent = true.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_notifications: Option<bool>,
+    /// Custom global keybinding overrides (Some(chord) = custom, None = disabled).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub keybindings: BTreeMap<String, Option<String>>,
+    /// Whether click-triggered Status Bar shortcut hints are enabled; absent = true.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shortcut_hints: Option<bool>,
 }
 
 fn state_file_path(app: &AppHandle) -> Result<PathBuf, String> {
@@ -195,7 +205,10 @@ mod tests {
         assert_eq!(state.terminal_font_size, None);
         assert_eq!(state.sidebar_width, None);
         assert!(!state.sidebar_collapsed);
+        assert_eq!(state.sidebar_density, None);
         assert_eq!(state.agent_notifications, None);
+        assert!(state.keybindings.is_empty());
+        assert_eq!(state.shortcut_hints, None);
     }
 
     #[test]
@@ -222,7 +235,13 @@ mod tests {
             terminal_font_size: Some(15),
             sidebar_width: Some(320),
             sidebar_collapsed: true,
+            sidebar_density: Some("comfortable".into()),
             agent_notifications: Some(false),
+            keybindings: BTreeMap::from([
+                ("newTab".into(), Some("Meta+Shift+T".into())),
+                ("toggleGitPanel".into(), None),
+            ]),
+            shortcut_hints: Some(false),
         };
 
         let json = serde_json::to_string(&state).expect("should serialize");
@@ -234,7 +253,10 @@ mod tests {
         assert!(json.contains("\"terminalFontSize\":15"));
         assert!(json.contains("\"sidebarWidth\":320"));
         assert!(json.contains("\"sidebarCollapsed\":true"));
+        assert!(json.contains("\"sidebarDensity\":\"comfortable\""));
         assert!(json.contains("\"agentNotifications\":false"));
+        assert!(json.contains("\"keybindings\":{\"newTab\":\"Meta+Shift+T\",\"toggleGitPanel\":null}"));
+        assert!(json.contains("\"shortcutHints\":false"));
 
         let parsed: PersistedState = serde_json::from_str(&json).expect("should deserialize");
         assert_eq!(parsed.projects, state.projects);
@@ -244,7 +266,11 @@ mod tests {
         assert_eq!(parsed.terminal_font_size, Some(15));
         assert_eq!(parsed.sidebar_width, Some(320));
         assert!(parsed.sidebar_collapsed);
+        assert_eq!(parsed.sidebar_density.as_deref(), Some("comfortable"));
         assert_eq!(parsed.agent_notifications, Some(false));
+        assert_eq!(parsed.keybindings.get("newTab"), Some(&Some("Meta+Shift+T".to_string())));
+        assert_eq!(parsed.keybindings.get("toggleGitPanel"), Some(&None));
+        assert_eq!(parsed.shortcut_hints, Some(false));
     }
 
     #[test]

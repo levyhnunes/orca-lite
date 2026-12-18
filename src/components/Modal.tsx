@@ -5,11 +5,19 @@ interface ModalProps {
   title: string;
   icon: ReactNode;
   error?: string | null;
+  maxWidthClass?: string;
   onClose: () => void;
   children: ReactNode;
 }
 
-export function Modal({ title, icon, error, onClose, children }: ModalProps) {
+export function Modal({
+  title,
+  icon,
+  error,
+  maxWidthClass = "max-w-md",
+  onClose,
+  children,
+}: ModalProps) {
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
 
@@ -30,7 +38,7 @@ export function Modal({ title, icon, error, onClose, children }: ModalProps) {
       onClick={onClose}
     >
       <div
-        className="w-full max-w-md rounded-[6px] border border-line bg-surface shadow-2xl"
+        className={`w-full ${maxWidthClass} rounded-[6px] border border-line bg-surface shadow-2xl`}
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex items-center justify-between rounded-t-[5px] border-b border-line-subtle bg-header px-4 py-2.5">

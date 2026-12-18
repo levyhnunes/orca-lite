@@ -1,5 +1,13 @@
 import { memo, useMemo } from "react";
-import { Bot, Files, FolderPlus, GitBranch, Palette } from "lucide-react";
+import {
+  Bot,
+  Files,
+  FolderPlus,
+  GitBranch,
+  Keyboard,
+  Palette,
+} from "lucide-react";
+import { formatTooltip } from "../lib/shortcuts";
 import { useAppStore } from "../store/useAppStore";
 
 interface ActivityBarProps {
@@ -9,6 +17,7 @@ interface ActivityBarProps {
   onToggleGitPanel: () => void;
   onAddProject: () => void;
   onOpenAgentHooksModal: () => void;
+  onOpenShortcutsModal: () => void;
   onOpenThemeModal: () => void;
 }
 
@@ -56,8 +65,10 @@ export const ActivityBar = memo(function ActivityBar({
   onToggleGitPanel,
   onAddProject,
   onOpenAgentHooksModal,
+  onOpenShortcutsModal,
   onOpenThemeModal,
 }: ActivityBarProps) {
+  const keybindings = useAppStore((s) => s.keybindings);
   const explorerActive = !sidebarCollapsed;
 
   return (
@@ -68,8 +79,12 @@ export const ActivityBar = memo(function ActivityBar({
       <div className="flex w-full flex-col items-center">
         <button
           type="button"
-          onClick={() => useAppStore.getState().toggleSidebar()}
-          title="Workspaces Explorer (⌘B)"
+          onClick={() => {
+            const store = useAppStore.getState();
+            store.showShortcutHint("toggleSidebar");
+            store.toggleSidebar();
+          }}
+          title={formatTooltip("Workspaces Explorer", "toggleSidebar", keybindings)}
           aria-pressed={explorerActive}
           className={`relative flex h-12 w-full items-center justify-center transition-colors ${
             explorerActive ? "text-fg" : "text-fg-muted hover:text-fg"
@@ -83,11 +98,18 @@ export const ActivityBar = memo(function ActivityBar({
 
         <button
           type="button"
-          onClick={onToggleGitPanel}
+          onClick={() => {
+            useAppStore.getState().showShortcutHint("toggleGitPanel");
+            onToggleGitPanel();
+          }}
           disabled={!isGitRepo}
           title={
             isGitRepo
-              ? "Source Control — Changes & History (⌘⇧G)"
+              ? formatTooltip(
+                  "Source Control — Changes & History",
+                  "toggleGitPanel",
+                  keybindings,
+                )
               : "Source Control (open a Git repository)"
           }
           aria-pressed={gitPanelOpen}
@@ -103,8 +125,11 @@ export const ActivityBar = memo(function ActivityBar({
 
         <button
           type="button"
-          onClick={onAddProject}
-          title="Open Project Folder (⌘O)"
+          onClick={() => {
+            useAppStore.getState().showShortcutHint("addProject");
+            onAddProject();
+          }}
+          title={formatTooltip("Open Project Folder", "addProject", keybindings)}
           className="relative flex h-12 w-full items-center justify-center text-fg-muted transition-colors hover:text-fg"
         >
           <FolderPlus className="h-[20px] w-[20px]" strokeWidth={1.6} />
@@ -120,6 +145,22 @@ export const ActivityBar = memo(function ActivityBar({
         >
           <Bot className="h-[20px] w-[20px]" strokeWidth={1.6} />
           <ActivityAgentDot />
+        </button>
+
+        <button
+          type="button"
+          onClick={() => {
+            useAppStore.getState().showShortcutHint("openShortcuts");
+            onOpenShortcutsModal();
+          }}
+          title={formatTooltip(
+            "Keyboard Shortcuts",
+            "openShortcuts",
+            keybindings,
+          )}
+          className="relative flex h-12 w-full items-center justify-center text-fg-muted transition-colors hover:text-fg"
+        >
+          <Keyboard className="h-[20px] w-[20px]" strokeWidth={1.6} />
         </button>
 
         <button

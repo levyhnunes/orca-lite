@@ -1,6 +1,7 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Check, FolderOpen, FolderPlus, Search, X } from "lucide-react";
 import { useShallow } from "zustand/react/shallow";
+import { formatShortcut, formatTooltip } from "../lib/shortcuts";
 import { useAppStore } from "../store/useAppStore";
 
 export const PROJECT_FILTER_BUTTON_ID = "project-filter-button";
@@ -14,7 +15,7 @@ interface ProjectFilterMenuProps {
 
 /**
  * VS Code Command Center pill in the Title Bar.
- * Opens a Quick Pick checklist to filter which projects appear in the Explorer sidebar (⌘P).
+ * Opens a Quick Pick checklist to filter which projects appear in the Explorer sidebar.
  */
 export const ProjectFilterMenu = memo(function ProjectFilterMenu({
   workspaceName,
@@ -22,12 +23,14 @@ export const ProjectFilterMenu = memo(function ProjectFilterMenu({
   branchName,
   onAddProject,
 }: ProjectFilterMenuProps) {
-  const { projects, selectedIds } = useAppStore(
+  const { projects, selectedIds, keybindings } = useAppStore(
     useShallow((s) => ({
       projects: s.projects,
       selectedIds: s.projectFilterIds,
+      keybindings: s.keybindings,
     })),
   );
+  const filterShortcutLabel = formatShortcut("openProjectFilter", keybindings);
   const { toggleProjectFilter, clearProjectFilter } = useAppStore.getState();
 
   const [open, setOpen] = useState(false);
@@ -83,10 +86,13 @@ export const ProjectFilterMenu = memo(function ProjectFilterMenu({
       <button
         id={PROJECT_FILTER_BUTTON_ID}
         type="button"
-        onClick={() => {
+        onClick={(e) => {
           if (open) {
             close();
             return;
+          }
+          if (e.nativeEvent.isTrusted) {
+            useAppStore.getState().showShortcutHint("openProjectFilter");
           }
           returnFocusRef.current =
             document.activeElement instanceof HTMLElement
@@ -94,7 +100,11 @@ export const ProjectFilterMenu = memo(function ProjectFilterMenu({
               : null;
           setOpen(true);
         }}
-        title="Filter projects in Explorer (⌘P)"
+        title={formatTooltip(
+          "Filter projects in Explorer",
+          "openProjectFilter",
+          keybindings,
+        )}
         aria-haspopup="menu"
         aria-expanded={open}
         className={`flex h-[24px] w-full items-center justify-center gap-1.5 rounded-[5px] border px-2.5 text-[12px] transition ${
@@ -127,13 +137,15 @@ export const ProjectFilterMenu = memo(function ProjectFilterMenu({
         </span>
 
         {selectedCount > 0 ? (
-          <span className="ml-1 shrink-0 rounded-[3px] bg-accent px-1.5 py-px font-mono text-[10px] font-medium leading-none text-accent-fg">
+          <span className="ml-1 shrink-0 rounded-[3px] bg-accent px-1.5 py-px font-mono text-[10.5px] font-medium leading-none text-accent-fg">
             {selectedCount}
           </span>
         ) : (
-          <span className="ml-1 hidden shrink-0 font-mono text-[10px] text-fg-muted/80 sm:inline">
-            ⌘P
-          </span>
+          filterShortcutLabel && (
+            <kbd className="ml-1 hidden shrink-0 rounded-[3px] border border-line bg-surface px-1.5 py-0.5 font-mono text-[11.5px] font-medium leading-none tracking-[0.03em] text-fg-secondary sm:inline">
+              {filterShortcutLabel}
+            </kbd>
+          )
         )}
       </button>
 
@@ -227,6 +239,7 @@ export const ProjectFilterMenu = memo(function ProjectFilterMenu({
               type="button"
               onClick={() => {
                 close();
+                useAppStore.getState().showShortcutHint("addProject");
                 onAddProject();
               }}
               className="inline-flex items-center gap-1 text-fg-secondary hover:text-fg"

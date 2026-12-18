@@ -1,5 +1,6 @@
 import { memo, useCallback, useEffect, useState } from "react";
 import { GitBranch, Plus, Terminal, X } from "lucide-react";
+import { formatShortcut, formatTooltip } from "../lib/shortcuts";
 import { useAppStore } from "../store/useAppStore";
 import type { AgentStatus, TerminalTab } from "../types";
 import { AgentStatusBadge } from "./AgentStatusBadge";
@@ -39,6 +40,7 @@ interface TabItemProps {
   workspacePath: string;
   isActive: boolean;
   isEditing: boolean;
+  closeTabTitle: string;
   onFocusTerminal: () => void;
   onStartEditing: (tabId: string) => void;
   onCommitEditing: (tabId: string, title: string) => void;
@@ -50,6 +52,7 @@ const TabItem = memo(function TabItem({
   workspacePath,
   isActive,
   isEditing,
+  closeTabTitle,
   onFocusTerminal,
   onStartEditing,
   onCommitEditing,
@@ -119,9 +122,10 @@ const TabItem = memo(function TabItem({
         type="button"
         onClick={(e) => {
           e.stopPropagation();
+          useAppStore.getState().showShortcutHint("closeTab");
           closeTab(workspacePath, tab.id);
         }}
-        title="Close tab (⌘W)"
+        title={closeTabTitle}
         className={`ml-auto rounded-[3px] p-0.5 text-fg-muted transition hover:bg-surface-hover hover:text-fg ${
           isActive
             ? "opacity-80 hover:opacity-100"
@@ -145,7 +149,11 @@ export const TabBar = memo(function TabBar({
   activeTabId,
 }: TabBarProps) {
   const [editingTabId, setEditingTabId] = useState<string | null>(null);
+  const keybindings = useAppStore((s) => s.keybindings);
   const { createTab, renameTab } = useAppStore.getState();
+  const closeTabTitle = formatTooltip("Close tab", "closeTab", keybindings);
+  const newTabTitle = formatTooltip("New terminal tab", "newTab", keybindings);
+  const gitShortcutLabel = formatShortcut("toggleGitPanel", keybindings);
 
   const startEditing = useCallback((tabId: string) => {
     setEditingTabId(tabId);
@@ -176,6 +184,7 @@ export const TabBar = memo(function TabBar({
             workspacePath={workspacePath}
             isActive={!gitPanelOpen && tab.id === activeTabId}
             isEditing={editingTabId === tab.id}
+            closeTabTitle={closeTabTitle}
             onFocusTerminal={onFocusTerminal}
             onStartEditing={startEditing}
             onCommitEditing={commitEditing}
@@ -186,10 +195,11 @@ export const TabBar = memo(function TabBar({
         <button
           type="button"
           onClick={() => {
+            useAppStore.getState().showShortcutHint("newTab");
             onFocusTerminal();
             createTab(workspacePath);
           }}
-          title="New terminal tab (⌘T)"
+          title={newTabTitle}
           className="flex w-[32px] shrink-0 items-center justify-center border-b border-b-line-subtle text-fg-muted transition-colors hover:bg-surface-hover hover:text-fg"
         >
           <Plus className="h-3.5 w-3.5" />
@@ -203,28 +213,37 @@ export const TabBar = memo(function TabBar({
         <div className="flex shrink-0 items-center border-b border-b-line-subtle px-2">
           <button
             type="button"
-            onClick={onToggleGitPanel}
+            onClick={() => {
+              useAppStore.getState().showShortcutHint("toggleGitPanel");
+              onToggleGitPanel();
+            }}
             aria-pressed={gitPanelOpen}
-            title={
+            title={formatTooltip(
               gitPanelOpen
-                ? "Back to terminal (⌘⇧G)"
-                : "Open Source Control & Diff view (⌘⇧G)"
-            }
-            className={`inline-flex h-[24px] max-w-[220px] cursor-pointer items-center gap-1.5 rounded-[3px] px-2 font-mono text-[11px] transition-colors ${
+                ? "Back to terminal"
+                : "Open Source Control & Diff view",
+              "toggleGitPanel",
+              keybindings,
+            )}
+            className={`inline-flex h-[26px] max-w-[260px] cursor-pointer items-center gap-1.5 rounded-[3px] px-2 font-mono text-[11.5px] transition-colors ${
               gitPanelOpen
                 ? "bg-accent-soft text-accent-text"
                 : "text-fg-secondary hover:bg-surface-hover hover:text-fg"
             }`}
           >
-            <GitBranch className="h-3 w-3 shrink-0 text-accent-icon" />
+            <GitBranch className="h-3.5 w-3.5 shrink-0 text-accent-icon" />
             <span className="truncate">{branchName}</span>
-            <span
-              className={`hidden shrink-0 font-mono text-[10px] sm:inline ${
-                gitPanelOpen ? "text-accent-text/70" : "text-fg-muted/80"
-              }`}
-            >
-              ⌘⇧G
-            </span>
+            {gitShortcutLabel && (
+              <kbd
+                className={`hidden shrink-0 rounded-[3px] border px-1.5 py-0.5 font-mono text-[11.5px] font-medium leading-none tracking-[0.03em] sm:inline ${
+                  gitPanelOpen
+                    ? "border-accent/40 bg-accent/15 text-accent-text"
+                    : "border-line bg-surface text-fg-secondary"
+                }`}
+              >
+                {gitShortcutLabel}
+              </kbd>
+            )}
           </button>
         </div>
       )}

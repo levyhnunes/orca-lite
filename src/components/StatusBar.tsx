@@ -3,11 +3,17 @@ import {
   Bot,
   Check,
   GitBranch,
+  Keyboard,
   Loader2,
   Palette,
   RotateCw,
   Terminal,
 } from "lucide-react";
+import {
+  formatShortcut,
+  formatShortcutPair,
+  formatTooltip,
+} from "../lib/shortcuts";
 import { getThemeById } from "../lib/themes";
 import { useAppStore } from "../store/useAppStore";
 import type { TerminalTab } from "../types";
@@ -98,15 +104,46 @@ const StatusBarAgentIndicator = memo(function StatusBarAgentIndicator({
   );
 });
 
+const StatusBarShortcutHint = memo(function StatusBarShortcutHint() {
+  const hint = useAppStore((s) => s.shortcutHint);
+  if (!hint) return null;
+
+  return (
+    <div
+      key={hint.id}
+      role="status"
+      aria-live="polite"
+      className="flex min-w-0 items-center gap-2 overflow-hidden px-2.5 text-[12px] text-fg-secondary"
+    >
+      <Keyboard className="h-3.5 w-3.5 shrink-0 text-accent-icon" />
+      <span className="truncate">{hint.label}</span>
+      <kbd className="shrink-0 rounded-[4px] border border-line-strong bg-surface px-2 py-0.5 font-mono text-[12px] font-medium leading-none tracking-[0.04em] text-fg">
+        {hint.keys}
+      </kbd>
+    </div>
+  );
+});
+
 const StatusBarZoomItem = memo(function StatusBarZoomItem() {
   const fontSize = useAppStore((s) => s.terminalFontSize);
+  const keybindings = useAppStore((s) => s.keybindings);
+  const zoomPair = formatShortcutPair("zoomIn", "zoomOut", keybindings);
+  const resetLabel = formatShortcut("zoomReset", keybindings);
+  const titleParts = [
+    zoomPair ? `${zoomPair} to zoom` : null,
+    resetLabel ? `click or ${resetLabel} to reset` : "click to reset",
+  ].filter(Boolean);
 
   return (
     <button
       type="button"
-      onClick={() => useAppStore.getState().zoomTerminal(0)}
-      title="Terminal font size (⌘+ / ⌘- to zoom, click or ⌘0 to reset)"
-      className="flex h-full items-center px-2 font-mono text-[10.5px] transition-colors hover:bg-surface-hover hover:text-fg"
+      onClick={() => {
+        const store = useAppStore.getState();
+        store.showShortcutHint("zoomReset");
+        store.zoomTerminal(0);
+      }}
+      title={`Terminal font size (${titleParts.join(", ")})`}
+      className="flex h-full items-center px-2.5 font-mono text-[11px] transition-colors hover:bg-surface-hover hover:text-fg"
     >
       {fontSize}px
     </button>
@@ -126,9 +163,9 @@ const StatusBarThemeItem = memo(function StatusBarThemeItem({
       type="button"
       onClick={onClick}
       title="Change Color Theme"
-      className="flex h-full items-center gap-1 px-2 transition-colors hover:bg-surface-hover hover:text-fg"
+      className="flex h-full items-center gap-1.5 px-2.5 transition-colors hover:bg-surface-hover hover:text-fg"
     >
-      <Palette className="h-3 w-3 opacity-80" />
+      <Palette className="h-3.5 w-3.5 opacity-80" />
       <span>{themeName}</span>
     </button>
   );
@@ -145,21 +182,28 @@ export const StatusBar = memo(function StatusBar({
   onOpenThemeModal,
   onAddProject,
 }: StatusBarProps) {
+  const keybindings = useAppStore((s) => s.keybindings);
+
   return (
-    <footer className="flex h-[22px] shrink-0 select-none items-center justify-between border-t border-line-subtle bg-statusbar text-[11px] text-statusbar-fg">
+    <footer className="flex h-[30px] shrink-0 select-none items-center justify-between border-t border-line-subtle bg-statusbar text-[12px] text-statusbar-fg">
       {/* Left status items */}
       <div className="flex h-full min-w-0 items-center">
         <button
           type="button"
-          onClick={onAddProject}
-          title={
+          onClick={() => {
+            useAppStore.getState().showShortcutHint("addProject");
+            onAddProject();
+          }}
+          title={formatTooltip(
             workspaceName
-              ? `Active workspace: ${workspaceName} — click to open another folder (⌘O)`
-              : "Open Project Folder (⌘O)"
-          }
-          className="flex h-full shrink-0 items-center gap-1.5 bg-statusbar-badge px-2.5 font-medium text-statusbar-badge-fg transition-colors hover:bg-statusbar-badge-hover"
+              ? `Active workspace: ${workspaceName} — click to open another folder`
+              : "Open Project Folder",
+            "addProject",
+            keybindings,
+          )}
+          className="flex h-full shrink-0 items-center gap-1.5 bg-statusbar-badge px-3 font-medium text-statusbar-badge-fg transition-colors hover:bg-statusbar-badge-hover"
         >
-          <Terminal className="h-3 w-3 shrink-0" />
+          <Terminal className="h-3.5 w-3.5 shrink-0" />
           <span className="max-w-[140px] truncate">
             {workspaceName ?? "Orca Lite"}
           </span>
@@ -168,12 +212,19 @@ export const StatusBar = memo(function StatusBar({
         {isGitRepo && branchName && (
           <button
             type="button"
-            onClick={onToggleGitPanel}
-            title="Toggle Source Control — Changes & History (⌘⇧G)"
-            className="flex h-full max-w-[200px] items-center gap-1 px-2 transition-colors hover:bg-surface-hover hover:text-fg"
+            onClick={() => {
+              useAppStore.getState().showShortcutHint("toggleGitPanel");
+              onToggleGitPanel();
+            }}
+            title={formatTooltip(
+              "Toggle Source Control — Changes & History",
+              "toggleGitPanel",
+              keybindings,
+            )}
+            className="flex h-full max-w-[200px] items-center gap-1.5 px-2.5 transition-colors hover:bg-surface-hover hover:text-fg"
           >
-            <GitBranch className="h-3 w-3 shrink-0" />
-            <span className="truncate font-mono text-[10.5px]">
+            <GitBranch className="h-3.5 w-3.5 shrink-0" />
+            <span className="truncate font-mono text-[11px]">
               {branchName}
             </span>
           </button>
@@ -181,6 +232,9 @@ export const StatusBar = memo(function StatusBar({
 
         <StatusBarAgentIndicator onClick={onOpenAgentHooksModal} />
       </div>
+
+      {/* Discreet click-triggered shortcut hint */}
+      <StatusBarShortcutHint />
 
       {/* Right status items */}
       <div className="flex h-full shrink-0 items-center">

@@ -10,6 +10,7 @@ import { GitPanel } from "./components/GitPanel";
 import { ProjectEmojiModal } from "./components/ProjectEmojiModal";
 import { PROJECT_FILTER_BUTTON_ID } from "./components/ProjectFilterMenu";
 import { RemoveWorktreeModal } from "./components/RemoveWorktreeModal";
+import { ShortcutsModal } from "./components/ShortcutsModal";
 import { Sidebar } from "./components/Sidebar";
 import { StatusBar } from "./components/StatusBar";
 import { TabBar } from "./components/TabBar";
@@ -18,7 +19,7 @@ import { ThemeModal } from "./components/ThemeModal";
 import { TitleBar } from "./components/TitleBar";
 import { Toast } from "./components/Toast";
 import { baseName, shellEscapePath } from "./lib/paths";
-import { matchGlobalShortcut } from "./lib/shortcuts";
+import { formatTooltip, matchGlobalShortcut } from "./lib/shortcuts";
 import {
   gitProbeNonGitProjects,
   pickFolder,
@@ -35,6 +36,28 @@ import type {
 } from "./types";
 
 const EMPTY_TABS: TerminalTab[] = [];
+
+function NewTerminalFallbackButton({
+  workspacePath,
+}: {
+  workspacePath: string;
+}) {
+  const keybindings = useAppStore((s) => s.keybindings);
+  return (
+    <button
+      type="button"
+      onClick={() => {
+        const store = useAppStore.getState();
+        store.showShortcutHint("newTab");
+        store.createTab(workspacePath);
+      }}
+      className="inline-flex items-center gap-1.5 rounded-[2px] bg-accent px-3 py-1.5 text-xs font-medium text-accent-fg transition hover:bg-accent-hover"
+    >
+      <Plus className="h-3.5 w-3.5" />
+      {formatTooltip("New Terminal", "newTab", keybindings)}
+    </button>
+  );
+}
 
 export function App() {
   const {
@@ -59,6 +82,7 @@ export function App() {
 
   const [themeModalOpen, setThemeModalOpen] = useState(false);
   const [agentHooksModalOpen, setAgentHooksModalOpen] = useState(false);
+  const [shortcutsModalOpen, setShortcutsModalOpen] = useState(false);
   const [gitPanelOpen, setGitPanelOpen] = useState(false);
   const [emojiProject, setEmojiProject] = useState<Project | null>(null);
   const [createWtProject, setCreateWtProject] = useState<Project | null>(null);
@@ -71,6 +95,7 @@ export function App() {
   modalOpenRef.current =
     themeModalOpen ||
     agentHooksModalOpen ||
+    shortcutsModalOpen ||
     emojiProject !== null ||
     createWtProject !== null ||
     removeWtTarget !== null;
@@ -107,6 +132,14 @@ export function App() {
 
   const handleCloseAgentHooksModal = useCallback(() => {
     setAgentHooksModalOpen(false);
+  }, []);
+
+  const handleOpenShortcutsModal = useCallback(() => {
+    setShortcutsModalOpen(true);
+  }, []);
+
+  const handleCloseShortcutsModal = useCallback(() => {
+    setShortcutsModalOpen(false);
   }, []);
 
   const handleOpenEmojiPicker = useCallback((project: Project) => {
@@ -214,7 +247,8 @@ export function App() {
     const onKeyDown = (e: KeyboardEvent) => {
       if (modalOpenRef.current) return;
 
-      const shortcut = matchGlobalShortcut(e);
+      const store = useAppStore.getState();
+      const shortcut = matchGlobalShortcut(e, store.keybindings);
       if (!shortcut) return;
 
       const target = e.target as HTMLElement | null;
@@ -226,7 +260,12 @@ export function App() {
         !target.closest(".xterm");
       if (inFormControl) return;
 
-      const store = useAppStore.getState();
+      if (shortcut.type === "openShortcuts") {
+        e.preventDefault();
+        e.stopPropagation();
+        setShortcutsModalOpen(true);
+        return;
+      }
 
       if (shortcut.type === "addProject") {
         e.preventDefault();
@@ -252,6 +291,13 @@ export function App() {
         return;
       }
 
+      if (shortcut.type === "prevProject" || shortcut.type === "nextProject") {
+        e.preventDefault();
+        e.stopPropagation();
+        store.cycleVisibleProject(shortcut.type === "prevProject" ? -1 : 1);
+        return;
+      }
+
       if (
         shortcut.type === "zoomIn" ||
         shortcut.type === "zoomOut" ||
@@ -269,6 +315,16 @@ export function App() {
       if (!wsPath) return;
 
       switch (shortcut.type) {
+        case "prevWorktree":
+          e.preventDefault();
+          e.stopPropagation();
+          store.cycleProjectWorktree(-1);
+          break;
+        case "nextWorktree":
+          e.preventDefault();
+          e.stopPropagation();
+          store.cycleProjectWorktree(1);
+          break;
         case "toggleGitPanel":
           if (gitToggleRef.current.isGitRepo) {
             e.preventDefault();
@@ -356,6 +412,13 @@ export function App() {
   const activeProjectId = activeWorkspaceMeta?.projectId ?? null;
   const isGitRepo = Boolean(activeWorkspaceMeta?.isGitRepo);
 
+  // Close the Source Control panel automatically if navigation lands on a non-Git workspace.
+  useEffect(() => {
+    if (gitPanelOpen && !isGitRepo) {
+      setGitPanelOpen(false);
+    }
+  }, [gitPanelOpen, isGitRepo]);
+
   const handleRefreshActiveRepo = useCallback(() => {
     if (activeProjectId) {
       void useAppStore.getState().refreshProjectGit(activeProjectId);
@@ -418,6 +481,7 @@ export function App() {
           onToggleGitPanel={handleToggleGitPanel}
           onAddProject={handleAddProject}
           onOpenAgentHooksModal={handleOpenAgentHooksModal}
+          onOpenShortcutsModal={handleOpenShortcutsModal}
           onOpenThemeModal={handleOpenThemeModal}
         />
 
@@ -436,6 +500,7 @@ export function App() {
               onAddProject={handleAddProject}
               onOpenThemeModal={handleOpenThemeModal}
               onOpenAgentHooksModal={handleOpenAgentHooksModal}
+              onOpenShortcutsModal={handleOpenShortcutsModal}
             />
           ) : (
             <>
@@ -469,18 +534,9 @@ export function App() {
                           strokeWidth={1.4}
                         />
                         <p>No terminal tabs open in this workspace.</p>
-                        <button
-                          type="button"
-                          onClick={() =>
-                            useAppStore
-                              .getState()
-                              .createTab(activeWorkspacePath)
-                          }
-                          className="inline-flex items-center gap-1.5 rounded-[2px] bg-accent px-3 py-1.5 text-xs font-medium text-accent-fg transition hover:bg-accent-hover"
-                        >
-                          <Plus className="h-3.5 w-3.5" />
-                          New Terminal (⌘T)
-                        </button>
+                        <NewTerminalFallbackButton
+                          workspacePath={activeWorkspacePath}
+                        />
                       </div>
                     )}
                   </div>
@@ -509,6 +565,10 @@ export function App() {
 
       {agentHooksModalOpen && (
         <AgentHooksModal onClose={handleCloseAgentHooksModal} />
+      )}
+
+      {shortcutsModalOpen && (
+        <ShortcutsModal onClose={handleCloseShortcutsModal} />
       )}
 
       {emojiProject && (

@@ -6,6 +6,8 @@ export type ThemeId =
   | "nordic"
   | "paper";
 
+export type SidebarDensity = "compact" | "comfortable";
+
 export interface Project {
   id: string;
   name: string;
@@ -26,8 +28,14 @@ export interface PersistedState {
   sidebarWidth?: number;
   /** Whether the left sidebar is collapsed (toggled via Cmd+B). */
   sidebarCollapsed?: boolean;
+  /** Explorer sidebar row density; absent = "compact". */
+  sidebarDensity?: SidebarDensity;
   /** Whether OS notifications for agent transitions are enabled; absent = true. */
   agentNotifications?: boolean;
+  /** Custom global shortcut overrides (string = chord, null = disabled). */
+  keybindings?: Record<string, string | null>;
+  /** Whether clicking shortcut-backed UI controls shows a temporary Status Bar hint; absent = true. */
+  shortcutHints?: boolean;
 }
 
 export interface WorktreeInfo {

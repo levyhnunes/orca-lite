@@ -1,21 +1,32 @@
-import { Check, Palette } from "lucide-react";
+import { Check, Palette, Rows2, Rows3 } from "lucide-react";
 import { useShallow } from "zustand/react/shallow";
 import { THEMES } from "../lib/themes";
 import { useAppStore } from "../store/useAppStore";
+import type { SidebarDensity } from "../types";
 import { Modal } from "./Modal";
 
 interface ThemeModalProps {
   onClose: () => void;
 }
 
+const DENSITY_OPTIONS: ReadonlyArray<{
+  id: SidebarDensity;
+  label: string;
+}> = [
+  { id: "compact", label: "Compact" },
+  { id: "comfortable", label: "Comfortable" },
+];
+
 export function ThemeModal({ onClose }: ThemeModalProps) {
-  const { currentTheme, terminalDefaultTheme } = useAppStore(
+  const { currentTheme, terminalDefaultTheme, sidebarDensity } = useAppStore(
     useShallow((s) => ({
       currentTheme: s.theme,
       terminalDefaultTheme: s.terminalDefaultTheme,
+      sidebarDensity: s.sidebarDensity,
     })),
   );
-  const { setTheme, setTerminalDefaultTheme } = useAppStore.getState();
+  const { setTheme, setTerminalDefaultTheme, setSidebarDensity } =
+    useAppStore.getState();
 
   return (
     <Modal
@@ -123,6 +134,47 @@ export function ThemeModal({ onClose }: ThemeModalProps) {
               </button>
             );
           })}
+        </div>
+
+        <div className="flex items-center justify-between gap-3 rounded-[4px] border border-line-subtle bg-input/60 px-3 py-2.5">
+          <div className="min-w-0">
+            <div className="text-[12px] font-medium text-fg">
+              Explorer spacing
+            </div>
+            <div className="mt-0.5 text-[11px] leading-snug text-fg-muted">
+              Choose tighter rows or extra breathing room in the sidebar.
+            </div>
+          </div>
+          <div
+            role="radiogroup"
+            aria-label="Explorer spacing"
+            className="flex shrink-0 items-center rounded-[4px] border border-line bg-surface p-0.5"
+          >
+            {DENSITY_OPTIONS.map((option) => {
+              const selected = sidebarDensity === option.id;
+              return (
+                <button
+                  key={option.id}
+                  type="button"
+                  role="radio"
+                  aria-checked={selected}
+                  onClick={() => setSidebarDensity(option.id)}
+                  className={`flex items-center gap-1 rounded-[3px] px-2 py-1 text-[11px] font-medium transition ${
+                    selected
+                      ? "bg-accent text-accent-fg"
+                      : "text-fg-muted hover:text-fg"
+                  }`}
+                >
+                  {option.id === "compact" ? (
+                    <Rows3 className="h-3 w-3" />
+                  ) : (
+                    <Rows2 className="h-3 w-3" />
+                  )}
+                  <span>{option.label}</span>
+                </button>
+              );
+            })}
+          </div>
         </div>
 
         <label className="flex cursor-pointer items-start gap-2.5 rounded-[4px] border border-line-subtle bg-input/60 px-3 py-2.5 transition hover:border-line">

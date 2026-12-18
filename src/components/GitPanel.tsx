@@ -19,6 +19,7 @@ import {
   X,
 } from "lucide-react";
 import { formatAbsoluteTime, formatRelativeTime } from "../lib/gitDiff";
+import { formatTooltip } from "../lib/shortcuts";
 import {
   gitCommitDiff,
   gitCommitFiles,
@@ -26,6 +27,7 @@ import {
   gitPendingChanges,
   gitWorkingDiff,
 } from "../lib/tauri";
+import { useAppStore } from "../store/useAppStore";
 import type {
   GitCommitDetail,
   GitCommitSummary,
@@ -173,6 +175,7 @@ const GitPanelContent = memo(function GitPanelContent({
   onRefreshRepo,
   onClose,
 }: GitPanelContentProps) {
+  const keybindings = useAppStore((s) => s.keybindings);
   // Pending changes state
   const [pendingFiles, setPendingFiles] = useState<GitFileChange[]>([]);
   const [pendingLoading, setPendingLoading] = useState(true);
@@ -221,7 +224,7 @@ const GitPanelContent = memo(function GitPanelContent({
   const asideRef = useRef<HTMLElement | null>(null);
   const commitsListRef = useRef<HTMLDivElement | null>(null);
 
-  // Focus the panel on mount so arrow keys and Escape work immediately after ⌘⇧G
+  // Focus the panel on mount so arrow keys and Escape work immediately after toggling Source Control.
   useEffect(() => {
     asideRef.current?.focus({ preventScroll: true });
   }, []);
@@ -735,8 +738,15 @@ const GitPanelContent = memo(function GitPanelContent({
           </button>
           <button
             type="button"
-            onClick={onClose}
-            title="Close Source Control view (⌘⇧G)"
+            onClick={() => {
+              useAppStore.getState().showShortcutHint("toggleGitPanel");
+              onClose();
+            }}
+            title={formatTooltip(
+              "Close Source Control view",
+              "toggleGitPanel",
+              keybindings,
+            )}
             className="flex h-6 w-6 items-center justify-center rounded-[3px] text-fg-muted transition hover:bg-surface-hover hover:text-fg"
           >
             <X className="h-3.5 w-3.5" />
