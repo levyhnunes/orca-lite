@@ -1589,7 +1589,8 @@ index 111..222 100644
         let linked_common = resolve_git_common_dir(&linked_str);
         let plain_common = resolve_git_common_dir(&non_git_str);
 
-        let expected = std::fs::canonicalize(repo_dir.join(".git")).expect("canonical .git");
+        let expected =
+            crate::store::canonicalize_path_clean(&repo_dir.join(".git")).expect("canonical .git");
         assert_eq!(main_common.as_ref(), Some(&expected));
         assert_eq!(linked_common.as_ref(), Some(&expected));
         assert_eq!(plain_common, None);
