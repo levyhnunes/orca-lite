@@ -1,0 +1,45 @@
+[package]
+name = "orca-lite-gpui-proto"
+version = "0.0.0"
+description = "Go/no-go spike: Orca Lite UI and terminal on GPUI + alacritty_terminal"
+edition = "2021"
+publish = false
+
+[dependencies]
+# GPUI is pre-1.0 and ships breaking changes between releases: keep the pin exact.
+gpui = { version = "=0.3.0", default-features = false, features = ["font-kit"] }
+gpui_platform = { version = "=0.3.0", default-features = false, features = ["font-kit"] }
+alacritty_terminal = { version = "0.26", default-features = false }
+portable-pty = "0.8"
+futures = { version = "0.3", default-features = false, features = ["std"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[dev-dependencies]
+gpui = { version = "=0.3.0", default-features = false, features = ["test-support"] }
+gpui_platform = { version = "=0.3.0", default-features = false, features = ["test-support"] }
+
+# Sends real AppKit key events, which take a different path than GPUI's simulated ones.
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["NSEvent", "NSGraphicsContext", "NSResponder", "NSView"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["NSString", "NSGeometry"] }
+raw-window-handle = "0.6"
+
+# Needs the main thread (AppKit), so it brings its own `main`.
+[[test]]
+name = "visual"
+harness = false
+
+[[test]]
+name = "window"
+harness = false
+
+# Standalone crate: not part of the Tauri app's build.
+[workspace]
+
+# Matches what a shipped build would use.
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "debuginfo"

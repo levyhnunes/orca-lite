@@ -1,0 +1,586 @@
+//! Drives real shells through the real renderer, off screen: types, composes, selects,
+//! scrolls and runs TUIs, asserting on the grid and saving PNGs for inspection.
+//!
+//! `ORCA_VISUAL_OUT=<dir> cargo test --test visual`
+
+#[cfg(not(target_os = "macos"))]
+fn main() {}
+
+#[cfg(target_os = "macos")]
+fn main() {
+    mac::run();
+}
+
+#[cfg(target_os = "macos")]
+mod mac {
+    use gpui::{
+        point, prelude::*, px, size, AnyWindowHandle, Bounds, Entity, InputHandler, Modifiers,
+        MouseButton, Pixels, Point, ScrollDelta, ScrollEvent, VisualTestAppContext,
+    };
+    use objc2::{msg_send, runtime::AnyObject};
+    use objc2_app_kit::{NSEvent, NSEventModifierFlags, NSEventType};
+    use objc2_foundation::{NSPoint, NSString};
+    use orca_lite_gpui_proto::{
+        agent::AgentStatus,
+        commands,
+        diff::Kind,
+        element::FRAMES,
+        store::{Project, State},
+        view::{TerminalInput, TerminalView},
+        workspace::{Modal, TabSpec, Workspace, PANE_RENDERS},
+    };
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use std::{
+        path::{Path, PathBuf},
+        process::Command,
+        sync::atomic::Ordering,
+        time::{Duration, Instant},
+    };
+
+    struct Harness {
+        cx: VisualTestAppContext,
+        window: AnyWindowHandle,
+        workspace: Entity<Workspace>,
+        out: PathBuf,
+    }
+
+    impl Harness {
+        fn view(&self) -> Entity<TerminalView> {
+            self.cx.read(|cx| {
+                let workspace = self.workspace.read(cx);
+                workspace.active_tab().expect("no tab on screen").clone()
+            })
+        }
+
+        fn pump(&mut self) {
+            std::thread::sleep(Duration::from_millis(15));
+            self.cx.run_until_parked();
+            let _ = self
+                .cx
+                .update_window(self.window, |_, window, cx| window.draw(cx).clear(cx));
+        }
+
+        fn screen(&self) -> String {
+            let view = self.view();
+            self.cx.read(|cx| {
+                view.read(cx)
+                    .session
+                    .as_ref()
+                    .map_or(String::new(), |s| s.screen_text())
+            })
+        }
+
+        fn wait(&mut self, what: &str, done: impl Fn(&str) -> bool) -> String {
+            let start = Instant::now();
+            loop {
+                self.pump();
+                let screen = self.screen();
+                if done(&screen) {
+                    println!("ok   {what}");
+                    return screen;
+                }
+                if start.elapsed() > Duration::from_secs(12) {
+                    self.shot("failure");
+                    panic!("timed out: {what}\n{screen}");
+                }
+            }
+        }
+
+        fn until(&mut self, what: &str, done: impl Fn(&Workspace, &gpui::App) -> bool) {
+            let start = Instant::now();
+            loop {
+                self.pump();
+                if self.cx.read(|cx| done(self.workspace.read(cx), cx)) {
+                    println!("ok   {what}");
+                    return;
+                }
+                if start.elapsed() > Duration::from_secs(12) {
+                    self.shot("failure");
+                    panic!("timed out: {what}");
+                }
+            }
+        }
+
+        /// Moves there first: some buttons only exist under the pointer.
+        fn click(&mut self, x: f32, y: f32) {
+            let (at, none) = (point(px(x), px(y)), Modifiers::default());
+            self.cx.simulate_mouse_move(self.window, at, None, none);
+            self.pump();
+            self.cx.simulate_click(self.window, at, none);
+            self.pump();
+        }
+
+        /// Delivers a key to the native view, as macOS does. `native` is AppKit's character.
+        fn native_key(&mut self, code: u16, native: char, flags: NSEventModifierFlags) {
+            let view = self
+                .cx
+                .update_window(
+                    self.window,
+                    |_, window, _| match HasWindowHandle::window_handle(window).unwrap().as_raw() {
+                        RawWindowHandle::AppKit(handle) => handle.ns_view.cast::<AnyObject>(),
+                        other => panic!("not AppKit: {other:?}"),
+                    },
+                )
+                .unwrap();
+            let chars = NSString::from_str(&native.to_string());
+            let event =
+                NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
+                    NSEventType::KeyDown, NSPoint::new(0., 0.), flags, 0., 0, None, &chars, &chars, false, code,
+                )
+                .unwrap();
+            let event: &NSEvent = &event;
+            // SAFETY: the view outlives the call and both selectors take one NSEvent.
+            unsafe {
+                let view = view.as_ref();
+                // As in a window in use: the input method sees the key before the app.
+                let context: *mut AnyObject = msg_send![view, inputContext];
+                let _: () = msg_send![context, activate];
+                let handled: bool = msg_send![view, performKeyEquivalent: event];
+                if !handled {
+                    let _: () = msg_send![view, keyDown: event];
+                }
+            }
+            self.pump();
+        }
+
+        fn run_line(&mut self, line: &str) {
+            self.cx.simulate_input(self.window, line);
+            self.cx.simulate_keystrokes(self.window, "enter");
+        }
+
+        fn shot(&mut self, name: &str) {
+            self.pump();
+            let image = self.cx.capture_screenshot(self.window).unwrap();
+            image.save(self.out.join(format!("{name}.png"))).unwrap();
+        }
+
+        /// Window position of the first occurrence of `needle`, plus a column offset.
+        fn locate(&self, needle: &str, offset: f32) -> Point<Pixels> {
+            let screen = self.screen();
+            let (row, col) = screen
+                .lines()
+                .enumerate()
+                .filter_map(|(row, line)| {
+                    let byte = line.find(needle)?;
+                    Some((row, line[..byte].chars().count()))
+                })
+                .last()
+                .unwrap_or_else(|| panic!("{needle:?} not on screen:\n{screen}"));
+            let geometry = self.cx.read(|cx| self.view().read(cx).geometry);
+            point(
+                geometry.bounds.left() + geometry.cell.width * (col as f32 + offset),
+                geometry.bounds.top() + geometry.cell.height * (row as f32 + 0.5),
+            )
+        }
+
+        fn input(&mut self, f: impl FnOnce(&mut TerminalInput, &mut gpui::Window, &mut gpui::App)) {
+            let mut input = TerminalInput {
+                view: self.view(),
+                cursor: Bounds::default(),
+            };
+            self.cx
+                .update_window(self.window, |_, window, cx| f(&mut input, window, cx))
+                .unwrap();
+        }
+    }
+
+    fn git(cwd: &Path, args: &[&str]) {
+        let identity = ["-c", "user.name=Test", "-c", "user.email=test@example.com"];
+        let run = Command::new("git")
+            .args(identity)
+            .args(args)
+            .current_dir(cwd)
+            .output();
+        let output = run.unwrap();
+        assert!(output.status.success(), "git {args:?}: {output:?}");
+    }
+
+    pub fn run() {
+        let out = PathBuf::from(
+            std::env::var("ORCA_VISUAL_OUT").unwrap_or_else(|_| "target/visual".into()),
+        );
+        let home = out.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let home = home.canonicalize().unwrap();
+        std::fs::write(home.join(".zshrc"), "PS1='$ '\n").unwrap();
+        let numbered: String = (1..=300).map(|n| format!("line {n}\n")).collect();
+        std::fs::write(home.join("lines.txt"), numbered).unwrap();
+        // Single-threaded at this point; every shell below inherits the throwaway home.
+        std::env::set_var("HOME", &home);
+        // The home may sit inside a real repository: Git must never find it.
+        std::env::set_var("GIT_CEILING_DIRECTORIES", home.parent().unwrap());
+        std::env::set_var("ZDOTDIR", &home);
+        std::env::set_var("SHELL", "/bin/zsh");
+
+        // A project with one extra worktree, as the sidebar would find it.
+        let _ = std::fs::remove_dir_all(home.join("demo"));
+        let _ = std::fs::remove_dir_all(home.join("demo.worktrees"));
+        let repo = home.join("demo");
+        std::fs::create_dir(&repo).unwrap();
+        git(&repo, &["init", "-q", "-b", "main"]);
+        let code: String = (1..=80).map(|n| format!("let x{n} = {n};\n")).collect();
+        std::fs::write(repo.join("app.rs"), &code).unwrap();
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-qm", "First commit"]);
+        git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "feat-a",
+                "../demo.worktrees/feat-a",
+            ],
+        );
+        let repo_path = repo.to_str().unwrap().to_string();
+        let feat_a = home.join("demo.worktrees/feat-a");
+        let state = State {
+            projects: vec![Project {
+                id: "demo".into(),
+                name: "demo".into(),
+                path: repo_path.clone(),
+                emoji: Some("🐋".into()),
+            }],
+            theme: Some("vscode-dark".into()),
+            ..Default::default()
+        };
+
+        let mut cx = VisualTestAppContext::new(gpui_platform::current_platform(false));
+        cx.update(commands::init);
+        let mut workspace = None;
+        let window = cx
+            .open_offscreen_window(size(px(1200.), px(720.)), |window, cx| {
+                let tab = TabSpec {
+                    cwd: home.clone(),
+                    prefill: None,
+                };
+                let entity = cx.new(|cx| Workspace::new(state, vec![tab], window, cx));
+                workspace = Some(entity.clone());
+                entity
+            })
+            .unwrap();
+        let mut h = Harness {
+            cx,
+            window: window.into(),
+            workspace: workspace.unwrap(),
+            out,
+        };
+
+        h.wait("shell prompt appears", |s| s.contains("$"));
+
+        // Line editing through real AppKit events. Each case edits the line, then runs it.
+        const ARROW: NSEventModifierFlags =
+            NSEventModifierFlags::NumericPad.union(NSEventModifierFlags::Function);
+        let option = NSEventModifierFlags::Option;
+        let command = NSEventModifierFlags::Command;
+        let (backspace, delete) = ((51, '\u{7f}'), (117, '\u{f728}'));
+        let (left, right) = ((123, '\u{f702}'), (124, '\u{f703}'));
+        let cases = [
+            (
+                "option-backspace",
+                "echo a1 b1 c1",
+                vec![(backspace, option)],
+                "",
+                "a1 b1",
+            ),
+            (
+                "option-left",
+                "echo a2 b2",
+                vec![(left, option | ARROW)],
+                "X",
+                "a2 Xb2",
+            ),
+            (
+                "option-right",
+                "echo a3 b3",
+                vec![
+                    (left, option | ARROW),
+                    (left, option | ARROW),
+                    (right, option | ARROW),
+                ],
+                "X",
+                "a3 Xb3",
+            ),
+            (
+                "option-delete",
+                "echo a4 b4",
+                vec![(left, option | ARROW), (delete, option | ARROW)],
+                "c4",
+                "a4 c4",
+            ),
+            (
+                "command-backspace",
+                "echo a5",
+                vec![(backspace, command)],
+                "echo b5",
+                "b5",
+            ),
+            (
+                "command-left",
+                "a6",
+                vec![(left, command | ARROW)],
+                "echo ",
+                "a6",
+            ),
+            (
+                "command-right",
+                "echo a7",
+                vec![(left, option | ARROW), (right, command | ARROW)],
+                "Z",
+                "a7Z",
+            ),
+        ];
+        let mut broken = Vec::new();
+        for (name, typed, keys, then, expected) in cases {
+            h.run_line("clear");
+            h.wait("clean screen", |s| s.trim() == "$");
+            h.cx.simulate_input(h.window, typed);
+            h.pump();
+            for ((code, native), flags) in keys {
+                h.native_key(code, native, flags);
+            }
+            h.cx.simulate_input(h.window, then);
+            h.cx.simulate_keystrokes(h.window, "enter");
+            for _ in 0..20 {
+                h.pump();
+            }
+            let ok = h.screen().lines().any(|line| line.trim_end() == expected);
+            println!("{} {name}", if ok { "ok  " } else { "FAIL" });
+            if !ok {
+                println!("{}", h.screen().trim_end());
+                broken.push(name);
+            }
+        }
+        assert!(broken.is_empty(), "broken editing keys: {broken:?}");
+
+        h.run_line("echo 'ação ünï 日本語 👩 ok' | tr a-z a-z");
+        h.wait("accents, CJK and emoji round-trip", |s| {
+            s.lines().any(|l| l.starts_with("ação ünï 日本語 👩 ok"))
+        });
+
+        // Dead key: the composition is shown but not sent until it is committed.
+        h.cx.simulate_input(h.window, "echo caf");
+        h.input(|input, window, cx| {
+            input.replace_and_mark_text_in_range(None, "´", None, window, cx)
+        });
+        h.shot("ime-composing");
+        assert!(
+            !h.screen().contains("caf´"),
+            "composition leaked to the PTY"
+        );
+        h.input(|input, window, cx| input.replace_text_in_range(None, "é", window, cx));
+        h.cx.simulate_keystrokes(h.window, "enter");
+        h.wait("dead-key composition commits once", |s| {
+            s.lines().any(|l| l == "café")
+        });
+
+        h.run_line("echo select-this-word; echo 'veja https://example.com/a_(b), fim'");
+        h.wait("output to select", |s| {
+            s.lines().any(|l| l == "select-this-word")
+        });
+        let (from, to) = (
+            h.locate("select-this-word", 0.1),
+            h.locate("select-this-word", 11.9),
+        );
+        let none = Modifiers::default();
+        h.cx.simulate_mouse_down(h.window, from, MouseButton::Left, none);
+        h.cx.simulate_mouse_move(h.window, to, MouseButton::Left, none);
+        h.shot("selection");
+        h.cx.simulate_mouse_up(h.window, to, MouseButton::Left, none);
+        let view = h.view();
+        let selected = h.cx.read(|cx| {
+            let view = view.read(cx);
+            let term = view.session.as_ref().unwrap().term.lock();
+            term.selection_to_string()
+        });
+        assert_eq!(selected.as_deref(), Some("select-this-"));
+        println!("ok   mouse drag selects text");
+
+        let link = h.locate("https://example.com/a_(b), fim", 5.);
+        h.cx.simulate_mouse_move(h.window, link, None, none);
+        let uri =
+            h.cx.read(|cx| view.read(cx).link.as_ref().map(|l| l.uri.clone()));
+        assert_eq!(uri.as_deref(), Some("https://example.com/a_(b)"));
+        println!("ok   hovering finds the URL");
+        h.shot("link");
+
+        h.run_line("cat lines.txt");
+        h.wait("long output", |s| s.contains("line 300"));
+        assert!(h.cx.read(|cx| view.read(cx).link.is_none()), "stale link");
+        println!("ok   new output drops the hovered link");
+        let at = h.locate("line 300", 0.);
+        let wheel = |lines: f32| ScrollEvent {
+            position: at,
+            delta: ScrollDelta::Pixels(point(px(0.), px(lines))),
+            ..Default::default()
+        };
+        h.cx.simulate_event(h.window, wheel(2000.));
+        h.wait("wheel scrolls back", |s| !s.contains("line 300"));
+        h.cx.simulate_input(h.window, " ");
+        h.wait("typing returns to the prompt", |s| s.contains("line 300"));
+
+        h.run_line("clear; vim -u NONE -c 'set mouse=a ttymouse=sgr number' lines.txt");
+        h.wait("vim opens", |s| s.contains("1 line 1\n"));
+        h.shot("vim");
+        h.cx.simulate_event(h.window, wheel(-400.));
+        h.wait("vim receives wheel reports", |s| {
+            !s.contains("  1 line 1\n")
+        });
+        h.cx.simulate_keystrokes(h.window, "escape : q ! enter");
+        h.wait("vim restores the main screen", |s| !s.contains("line 1"));
+
+        h.run_line("printf '\\e]777;notify;Claude;needs your permission\\a'");
+        h.wait("prompt after OSC 777", |s| s.contains("permission"));
+        for _ in 0..10 {
+            h.pump();
+        }
+        assert_eq!(
+            h.cx.read(|cx| view.read(cx).agent.status),
+            AgentStatus::Waiting
+        );
+        println!("ok   OSC 777 marks the tab as waiting");
+
+        h.run_line(
+            "clear; printf '\\e[1mbold\\e[0m \\e[3mitalic\\e[0m \\e[4munder\\e[0m \\e[9mstrike\\e[0m \\e[7minverse\\e[0m \\e[38;2;255;120;0mtruecolor\\e[0m\\n╭──────┬──────╮\\n│ caixa│ ▐▛█▜▌│\\n├──────┼──────┤\\n╰──────┴──────╯\\n░▒▓█ ▁▂▃▄▅▆▇█ ⏺ ✻ ⎿ ➜\\n'",
+        );
+        h.wait("styles and box drawing", |s| s.contains("caixa│"));
+        h.shot("styles");
+
+        if let Ok(claude) = std::env::var("ORCA_VISUAL_CLAUDE") {
+            h.run_line(&format!("clear; {claude}"));
+            h.wait("Claude Code draws its first screen", |s| {
+                s.contains("Claude") && s.lines().filter(|l| !l.trim().is_empty()).count() > 8
+            });
+            for _ in 0..60 {
+                h.pump();
+            }
+            h.shot("claude");
+            h.cx.simulate_keystrokes(h.window, "ctrl-c ctrl-c");
+        }
+
+        h.cx.simulate_keystrokes(h.window, "cmd-t");
+        h.pump();
+        let home_path = home.to_str().unwrap().to_string();
+        h.until("cmd-t opens a second tab", |w, _| {
+            w.spaces[&home_path].tabs.len() == 2
+        });
+        h.wait("second shell starts", |s| s.contains("$"));
+        h.shot("tabs");
+
+        // Sidebar rows, top down: demo, main, feat-a, "New worktree...", then the home folder.
+        const ROW: f32 = 24.;
+        const TOP: f32 = 35. + 38. + 2. + ROW / 2.;
+        h.until("the sidebar lists the worktrees", |w, _| {
+            w.repos
+                .get(&repo_path)
+                .is_some_and(|r| r.worktrees.len() == 2)
+                && w.projects.len() == 2
+        });
+        h.click(150., TOP + 2. * ROW);
+        h.until("clicking a worktree shows it", |w, _| {
+            Path::new(&w.current) == feat_a && w.current_branch().as_deref() == Some("feat-a")
+        });
+        h.wait("its shell starts", |s| s.contains("$"));
+        h.run_line("basename $PWD");
+        h.wait("the shell runs inside the worktree", |s| {
+            s.lines().any(|l| l == "feat-a")
+        });
+        let before = PANE_RENDERS.load(Ordering::Relaxed);
+        let frames = FRAMES.load(Ordering::Relaxed);
+        h.run_line("for n in {1..40}; do echo saida $n; sleep 0.02; done");
+        h.wait("output streams in", |s| s.contains("saida 40"));
+        assert!(FRAMES.load(Ordering::Relaxed) > frames + 20);
+        assert_eq!(PANE_RENDERS.load(Ordering::Relaxed), before);
+        println!("ok   terminal output never repaints the sidebar or the tabs");
+        h.shot("sidebar");
+        h.cx.simulate_keystrokes(h.window, "cmd-alt-up");
+        h.until("cmd-alt-up goes to the root worktree", |w, _| {
+            w.current == repo_path
+        });
+        h.cx.simulate_keystrokes(h.window, "cmd-shift-down");
+        h.until("cmd-shift-down goes to the next project", |w, _| {
+            w.current == home_path
+        });
+
+        h.click(150., TOP + 3. * ROW);
+        h.until(
+            "the new worktree dialog lists the branches",
+            |w, _| matches!(&w.modal, Some(Modal::Create { branches, .. }) if branches.len() == 2),
+        );
+        h.cx.simulate_input(h.window, "feat/novo");
+        h.shot("new-worktree");
+        h.cx.simulate_keystrokes(h.window, "enter");
+        let novo = home.join("demo.worktrees/feat-novo");
+        h.until("enter creates the worktree and opens it", |w, _| {
+            Path::new(&w.current) == novo && w.modal.is_none()
+        });
+        h.wait("a shell starts in it", |s| s.contains("$"));
+
+        let edited = code.replace("x40 = 40", "x40 = 41") + "\tfim(\"ação\");\n";
+        std::fs::write(novo.join("app.rs"), edited).unwrap();
+        std::fs::write(novo.join("novo.txt"), "olá\n").unwrap();
+        h.cx.simulate_keystrokes(h.window, "cmd-shift-g");
+        h.until("the Git panel shows the pending diff", |w, cx| {
+            w.git.as_ref().is_some_and(|panel| {
+                let panel = panel.read(cx);
+                let (path, lines) = panel.shown_diff();
+                let added = lines.iter().filter(|l| l.kind == Kind::Add).count();
+                panel.changed_paths() == ["app.rs", "novo.txt"] && path == "app.rs" && added == 2
+            })
+        });
+        h.shot("git-changes");
+        h.cx.simulate_keystrokes(h.window, "down");
+        h.until("arrows move between files", |w, cx| {
+            w.git.as_ref().unwrap().read(cx).shown_diff().0 == "novo.txt"
+        });
+        h.cx.simulate_keystrokes(h.window, "right");
+        h.until("the history tab shows the commit and its diff", |w, cx| {
+            let panel = w.git.as_ref().unwrap().read(cx);
+            let (path, lines) = panel.shown_diff();
+            panel.subjects() == ["First commit"] && path == "app.rs" && lines.len() == 81
+        });
+        h.shot("git-history");
+        h.cx.simulate_keystrokes(h.window, "escape");
+        h.until("escape returns to the terminal", |w, _| w.git.is_none());
+
+        // Rows are now demo, main, feat-a, feat/novo: its trash icon is at the right edge.
+        let trash = 48. + 244. - 8. - 1. - 8.;
+        h.click(trash, TOP + 3. * ROW);
+        h.until("the trash icon asks before removing", |w, _| {
+            matches!(&w.modal, Some(Modal::Remove { worktree, .. })
+                if worktree.branch.as_deref() == Some("feat/novo"))
+        });
+        h.cx.simulate_keystrokes(h.window, "enter");
+        h.until("Git refuses a dirty worktree", |w, _| {
+            matches!(&w.modal, Some(Modal::Remove { error: Some(_), .. }))
+        });
+        h.shot("remove-worktree");
+        assert!(novo.join("novo.txt").exists());
+        assert_eq!(
+            h.cx.read(|cx| h.workspace.read(cx).spaces[novo.to_str().unwrap()]
+                .tabs
+                .len()),
+            1
+        );
+        h.cx.update_entity(&h.workspace, |w, _| {
+            if let Some(Modal::Remove { force, .. }) = &mut w.modal {
+                *force = true;
+            }
+        });
+        h.cx.simulate_keystrokes(h.window, "enter");
+        h.until("forcing removes it and returns to the project", |w, _| {
+            w.modal.is_none() && w.current == repo_path
+        });
+        assert!(!novo.exists());
+
+        h.click(24., 720. - 30. - 23.);
+        h.until("the theme list opens", |w, _| {
+            matches!(w.modal, Some(Modal::Themes))
+        });
+        h.shot("themes");
+        h.cx.simulate_keystrokes(h.window, "escape cmd-b");
+        h.pump();
+        h.shot("sidebar-hidden");
+    }
+}
