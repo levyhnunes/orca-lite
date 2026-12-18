@@ -1,25 +1,28 @@
-//! Compiles the Tauri app's own `git.rs` into this crate: same commands, same tests.
-//! Only the Tauri attribute and its task spawner are swapped out.
+//! Compiles the Tauri app's own Rust modules into this crate: same commands, same tests.
+//! Only Tauri itself is swapped out, for `src/host.rs`.
 
 use std::{env, fs, path::Path};
 
+const SHARED: [&str; 4] = ["agent_hooks", "git", "git_watcher", "store"];
+
 fn main() {
-    let source = Path::new("../../src-tauri/src/git.rs");
-    println!("cargo::rerun-if-changed={}", source.display());
-    let code = fs::read_to_string(source)
-        .expect("git.rs")
-        .replace("#[tauri::command]", "")
-        .replace(
-            "tauri::async_runtime::spawn_blocking",
-            "crate::store::spawn_blocking",
+    let out = env::var("OUT_DIR").unwrap();
+    for module in SHARED {
+        let source = format!("../../src-tauri/src/{module}.rs");
+        println!("cargo::rerun-if-changed={source}");
+        let mut code = fs::read_to_string(&source)
+            .unwrap_or_else(|e| panic!("{source}: {e}"))
+            .replace("#[tauri::command]", "")
+            .replace("use tauri::", "use crate::host::")
+            .replace("tauri::async_runtime", "crate::host::async_runtime");
+        if module == "store" {
+            // Both apps may run at once, and each one saves its whole state.
+            code = code.replace("\"state.json\"", "crate::persist::STATE_FILE");
+        }
+        assert!(
+            !code.contains("tauri::"),
+            "{source} gained a new Tauri dependency"
         );
-    assert!(
-        !code.contains("tauri::"),
-        "git.rs gained a new Tauri dependency"
-    );
-    fs::write(
-        Path::new(&env::var("OUT_DIR").unwrap()).join("git.rs"),
-        code,
-    )
-    .unwrap();
+        fs::write(Path::new(&out).join(format!("{module}.rs")), code).unwrap();
+    }
 }

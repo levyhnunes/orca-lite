@@ -1,34 +1,49 @@
-//! The window: projects and their tabs, shortcuts, and everything around the terminal.
+//! The window's state and every action on it. What it looks like is in `chrome.rs`,
+//! `sidebar.rs`, `git_panel.rs` and `modals`.
 
 use crate::{
-    agent::AgentStatus,
-    commands::*,
+    agent::{urgency, AgentState, AgentStatus},
+    chrome::ProjectFilter,
+    commands::{self, *},
     element,
-    git::{self, GitBranchInfo, RepoInfo, WorktreeInfo},
+    git::{self, CreateWorktreeResult, RepoInfo, WorktreeInfo},
     git_panel::{ClosePanel, GitPanel},
-    icons::icon,
-    sidebar::{status_badge, status_style, SidebarEdge},
-    store::{self, Project, State},
+    git_watcher::{git_probe_non_git_projects, git_sync_watchers, WatchedProjectInput},
+    host::{async_runtime, new_id, HostEvent, Services, State},
+    modals::{AgentHooks, CreateWorktree, EmojiPicker, Modal, RemoveWorktree, Shortcuts, Themes},
+    notifications::{self, Cooldown},
+    persist::{self, Saver},
+    shortcuts::{self, Keybindings},
+    sidebar::SidebarEdge,
+    store::{PersistedState, Project},
     text_field::{FieldEvent, TextField},
-    theme,
-    view::{TabChanged, TerminalView},
+    theme, ui,
+    view::{TabEvent, TerminalView},
 };
+use futures::{channel::mpsc::UnboundedReceiver, StreamExt};
 use gpui::{
-    deferred, div, prelude::*, px, rgb, uniform_list, AnyElement, App, Context, Div, DragMoveEvent,
-    Entity, FocusHandle, KeyDownEvent, MouseButton, MouseUpEvent, PathPromptOptions, SharedString,
-    Stateful, StyleRefinement, Task, WeakEntity, Window, WindowControlArea,
+    deferred, div, prelude::*, px, AnyElement, App, Context, Div, DragMoveEvent, Entity,
+    FocusHandle, Focusable, KeyDownEvent, PathPromptOptions, Pixels, Point, ScrollHandle,
+    SharedString, Stateful, StyleRefinement, Subscription, SystemNotification, Task, WeakEntity,
+    Window,
 };
 use std::{
     collections::{HashMap, HashSet},
-    path::{Path, PathBuf},
-    sync::atomic::{AtomicUsize, Ordering},
+    path::PathBuf,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    },
     time::Duration,
 };
 
-const DEFAULT_FONT_SIZE: f32 = 13.;
-const DEFAULT_SIDEBAR: f32 = 244.;
+pub const DEFAULT_FONT_SIZE: f32 = 13.;
+pub const DEFAULT_SIDEBAR: f32 = 256.;
+const SIDEBAR_RANGE: (f32, f32) = (210., 520.);
 const ACTIVITY_BAR: f32 = 48.;
-const TOAST: Duration = Duration::from_secs(5);
+const TOAST: Duration = Duration::from_millis(3500);
+const HINT: Duration = Duration::from_millis(2200);
+const SAVE_DELAY: Duration = Duration::from_millis(150);
 const FONTS: &[&str] = &[
     "JetBrains Mono",
     "SF Mono",
@@ -53,37 +68,17 @@ pub struct TabSpec {
     pub prefill: Option<String>,
 }
 
-pub enum Modal {
-    Create {
-        project: String,
-        field: Entity<TextField>,
-        branches: Vec<GitBranchInfo>,
-        base: Option<String>,
-        busy: bool,
-        error: Option<SharedString>,
-    },
-    Remove {
-        project: String,
-        worktree: WorktreeInfo,
-        force: bool,
-        delete_branch: bool,
-        busy: bool,
-        error: Option<SharedString>,
-    },
-    Themes,
+/// The most urgent agent among some tabs, and how many tabs share its status.
+pub struct Summary {
+    pub state: AgentState,
+    pub count: usize,
 }
 
-impl Modal {
-    pub fn remove(project: String, worktree: WorktreeInfo) -> Self {
-        Self::Remove {
-            project,
-            worktree,
-            force: false,
-            delete_branch: false,
-            busy: false,
-            error: None,
-        }
-    }
+/// A tab being renamed in place.
+pub struct Rename {
+    pub tab: usize,
+    pub field: Entity<TextField>,
+    _watch: [Subscription; 2],
 }
 
 /// A part of the window that repaints only when the workspace changes, so terminal output
@@ -115,24 +110,52 @@ struct Panes {
 }
 
 pub struct Workspace {
+    pub services: Arc<Services>,
     pub projects: Vec<Project>,
-    filter: Vec<String>,
+    /// Ids of the projects the explorer shows; empty shows all.
+    pub filter: Vec<String>,
+    /// By project id, like the maps below.
     pub repos: HashMap<String, RepoInfo>,
     pub collapsed: HashSet<String>,
+    /// The workspace each project goes back to.
+    last_space: HashMap<String, String>,
     /// Folder of the workspace on screen; empty before the first one is opened.
     pub current: String,
     pub spaces: HashMap<String, Space>,
+    /// Worktrees the app itself is removing, so the watcher's news of it is not news.
+    removing: HashSet<String>,
     pub git: Option<Entity<GitPanel>>,
     pub modal: Option<Modal>,
-    toast: Option<(SharedString, Task<()>)>,
+    pub project_filter: Option<Entity<ProjectFilter>>,
+    /// The "..." menu of a project, and where it was opened.
+    pub project_menu: Option<(String, Point<Pixels>)>,
+    pub rename: Option<Rename>,
+    pub toast: Option<(SharedString, Task<()>)>,
+    pub shortcut_hint: Option<(&'static str, String, Task<()>)>,
+    pub keybindings: Keybindings,
+    pub shortcut_hints: bool,
+    pub notifications: bool,
+    cooldown: Cooldown,
     pub family: SharedString,
-    font_size: f32,
-    sidebar_open: bool,
+    pub font_size: f32,
+    pub sidebar_open: bool,
     sidebar_width: f32,
+    pub section_open: bool,
     pub comfortable: bool,
+    pub sidebar_scroll: ScrollHandle,
+    pub tabs_scroll: ScrollHandle,
+    /// The explorer should scroll to the current workspace.
+    pub reveal: bool,
     focus: FocusHandle,
+    window_active: bool,
+    spinning: bool,
     /// The title bar is held down, and moving the mouse will drag the window.
-    title_pressed: bool,
+    pub title_pressed: bool,
+    saver: Arc<Saver>,
+    /// What was last handed to `saver`.
+    saved: String,
+    /// A write is due.
+    saving: bool,
     panes: Panes,
 }
 
@@ -140,7 +163,8 @@ impl Workspace {
     /// Opens the projects in `state` and one tab per spec, showing the first. Without specs,
     /// returns to the last workspace. A shell starts when its tab is first shown.
     pub fn new(
-        state: State,
+        (services, events): (Arc<Services>, UnboundedReceiver<HostEvent>),
+        state: PersistedState,
         specs: Vec<TabSpec>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -149,6 +173,8 @@ impl Workspace {
             state.theme.as_deref().unwrap_or_default(),
             state.terminal_default_theme,
         );
+        let keybindings = shortcuts::sanitize(&state.keybindings);
+        commands::bind(&keybindings, cx);
         let installed = cx.text_system().all_font_names();
         let family = FONTS
             .iter()
@@ -172,56 +198,164 @@ impl Workspace {
             tabs: pane(Self::render_tabs),
             status: pane(Self::render_status),
         };
+        let mut filter = state.project_filter_ids;
+        filter.retain(|id| state.projects.iter().any(|project| project.id == *id));
+        let data = services.app.path().app_data_dir().expect("infallible");
         let mut this = Self {
+            services,
             projects: state.projects,
-            filter: state.project_filter_ids,
+            filter,
             repos: HashMap::new(),
             collapsed: HashSet::new(),
+            last_space: HashMap::new(),
             current: String::new(),
             spaces: HashMap::new(),
+            removing: HashSet::new(),
             git: None,
             modal: None,
+            project_filter: None,
+            project_menu: None,
+            rename: None,
             toast: None,
+            shortcut_hint: None,
+            keybindings,
+            shortcut_hints: state.shortcut_hints.unwrap_or(true),
+            notifications: state.agent_notifications.unwrap_or(true),
+            cooldown: Cooldown::default(),
             family: SharedString::from(*family),
-            font_size: state
-                .terminal_font_size
-                .map_or(DEFAULT_FONT_SIZE, f32::from),
+            font_size: clamp_font(
+                state
+                    .terminal_font_size
+                    .map_or(DEFAULT_FONT_SIZE, f32::from),
+            ),
             sidebar_open: !state.sidebar_collapsed,
-            sidebar_width: state.sidebar_width.map_or(DEFAULT_SIDEBAR, f32::from),
+            sidebar_width: clamp_sidebar(state.sidebar_width.map_or(DEFAULT_SIDEBAR, f32::from)),
+            section_open: true,
             comfortable: state.sidebar_density.as_deref() == Some("comfortable"),
+            sidebar_scroll: ScrollHandle::new(),
+            tabs_scroll: ScrollHandle::new(),
+            reveal: true,
             focus: cx.focus_handle(),
+            window_active: window.is_window_active(),
+            spinning: false,
             title_pressed: false,
+            saver: Arc::new(Saver::new(&data)),
+            saved: String::new(),
+            saving: false,
             panes,
         };
 
         let mut first = None;
         for spec in specs {
-            let path = store::normalize_path_clean(&spec.cwd);
-            let path = path.to_string_lossy().into_owned();
-            let tab = this.add_tab(&path, cx);
+            let path = persist::canonical(&spec.cwd)
+                .unwrap_or_else(|| spec.cwd.to_string_lossy().into_owned());
+            let tab = this.add_tab(&path, window, cx);
             tab.update(cx, |tab, _| tab.prefill = spec.prefill);
             this.spaces.get_mut(&path).unwrap().active = 0;
             first.get_or_insert(path);
         }
         let first = first
             .or(state.last_workspace_path)
-            .filter(|path| Path::new(path).is_dir())
             .or(this.projects.first().map(|p| p.path.clone()));
         match first {
             Some(path) => this.select(&path, window, cx),
             None => this.sync(window, cx),
         }
-        this.refresh_repos(cx);
+        this.inspect_all(window, cx);
+        this.sync_watchers();
+        this.listen(events, window, cx);
+
         cx.observe_window_activation(window, |this, window, cx| {
-            if window.is_window_active() {
-                this.refresh_repos(cx);
-                if let Some(panel) = &this.git {
-                    panel.update(cx, |panel, cx| panel.refresh(cx));
+            this.window_active = window.is_window_active();
+            if this.window_active {
+                this.probe_folders();
+                this.spin(cx);
+            }
+        })
+        .detach();
+        this.saved = this.snapshot();
+        cx.observe_self(Self::save).detach();
+        cx.on_release(|this, _| this.saver.write()).detach();
+        cx.on_app_quit(|this, _| {
+            this.saver.write();
+            async {}
+        })
+        .detach();
+        this
+    }
+
+    /// News from the agent hooks and the Git watcher.
+    fn listen(
+        &self,
+        mut events: UnboundedReceiver<HostEvent>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        cx.spawn_in(window, async move |this, cx| {
+            while let Some(event) = events.next().await {
+                let alive = this.update_in(cx, |this, window, cx| match event {
+                    HostEvent::Agent(event) => {
+                        if let Some((_, _, tab)) = this.find_tab(&event.tab_id, cx) {
+                            tab.update(cx, |tab, cx| tab.on_hook(&event, cx));
+                        }
+                    }
+                    HostEvent::Repo(news) => {
+                        this.apply_repo(&news.project_id, news.repo_info, window, cx);
+                    }
+                });
+                if alive.is_err() {
+                    break;
                 }
             }
         })
         .detach();
-        this
+        let this = cx.weak_entity();
+        let window = window.window_handle();
+        cx.on_system_notification_response(move |response, cx| {
+            let this = this.clone();
+            let _ = window.update(cx, |_, window, cx| {
+                window.activate_window();
+                let _ = this.update(cx, |this, cx| this.show_tab(&response.tag, window, cx));
+            });
+        });
+    }
+
+    fn snapshot(&self) -> String {
+        let not_default = |value: f32, default: f32| (value != default).then_some(value);
+        let state = PersistedState {
+            projects: self.projects.clone(),
+            last_workspace_path: (!self.current.is_empty()).then(|| self.current.clone()),
+            theme: Some(theme::active().id.into()),
+            terminal_default_theme: theme::native_terminal(),
+            project_filter_ids: self.filter.clone(),
+            terminal_font_size: not_default(self.font_size, DEFAULT_FONT_SIZE).map(|v| v as u8),
+            sidebar_width: not_default(self.sidebar_width, DEFAULT_SIDEBAR).map(|v| v as u16),
+            sidebar_collapsed: !self.sidebar_open,
+            sidebar_density: self.comfortable.then(|| "comfortable".into()),
+            agent_notifications: (!self.notifications).then_some(false),
+            keybindings: self.keybindings.clone(),
+            shortcut_hints: (!self.shortcut_hints).then_some(false),
+        };
+        serde_json::to_string_pretty(&state).expect("plain data")
+    }
+
+    /// Runs after every change; most do not touch what is saved.
+    fn save(&mut self, cx: &mut Context<Self>) {
+        let state = self.snapshot();
+        if state == self.saved {
+            return;
+        }
+        self.saver.queue(state.clone());
+        self.saved = state;
+        if !std::mem::replace(&mut self.saving, true) {
+            let saver = Arc::clone(&self.saver);
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(SAVE_DELAY).await;
+                let _ = this.update(cx, |this, _| this.saving = false);
+                cx.background_spawn(async move { saver.write() }).await;
+            })
+            .detach();
+        }
     }
 
     pub fn active_tab(&self) -> Option<&Entity<TerminalView>> {
@@ -229,60 +363,119 @@ impl Workspace {
         space.tabs.get(space.active)
     }
 
-    pub fn visible_projects(&self) -> impl Iterator<Item = &Project> {
-        self.projects
+    fn find_tab(&self, id: &str, cx: &App) -> Option<(String, usize, Entity<TerminalView>)> {
+        self.spaces.iter().find_map(|(path, space)| {
+            let index = space.tabs.iter().position(|tab| tab.read(cx).id == id)?;
+            Some((path.clone(), index, space.tabs[index].clone()))
+        })
+    }
+
+    pub fn project(&self, id: &str) -> Option<&Project> {
+        self.projects.iter().find(|project| project.id == id)
+    }
+
+    /// What the filter lets through; a filter that matches nothing hides nothing.
+    pub fn visible_projects(&self) -> Vec<&Project> {
+        let shown: Vec<_> = self
+            .projects
             .iter()
-            .filter(|p| self.filter.is_empty() || self.filter.contains(&p.id))
+            .filter(|p| self.filter.contains(&p.id))
+            .collect();
+        if shown.is_empty() {
+            self.projects.iter().collect()
+        } else {
+            shown
+        }
+    }
+
+    /// The worktrees of a project other than its own folder.
+    pub fn extra_worktrees(&self, project: &Project) -> Vec<&WorktreeInfo> {
+        let worktrees = self.repos.get(&project.id).map(|repo| &repo.worktrees);
+        let worktrees = worktrees.into_iter().flatten();
+        worktrees
+            .filter(|w| !w.is_main && w.path != project.path)
+            .collect()
     }
 
     /// Workspaces of a project: its folder, then its other worktrees.
     fn project_spaces(&self, project: &Project) -> Vec<String> {
-        let worktrees = self.repos.get(&project.path).map(|repo| &repo.worktrees);
-        let extra = worktrees.into_iter().flatten();
-        std::iter::once(project.path.clone())
-            .chain(
-                extra
-                    .filter(|w| !w.is_main && w.path != project.path)
-                    .map(|w| w.path.clone()),
-            )
-            .collect()
+        let extra = self.extra_worktrees(project);
+        let extra = extra.into_iter().map(|w| w.path.clone());
+        std::iter::once(project.path.clone()).chain(extra).collect()
     }
 
-    fn current_project(&self) -> Option<&Project> {
-        self.projects
-            .iter()
-            .find(|p| self.project_spaces(p).contains(&self.current))
+    fn owner(&self, path: &str) -> Option<&Project> {
+        self.projects.iter().find(|project| {
+            project.path == path || self.extra_worktrees(project).iter().any(|w| w.path == path)
+        })
     }
 
-    /// Branch on screen, `None` outside Git.
-    pub fn current_branch(&self) -> Option<String> {
-        let repo = self.repos.get(&self.current_project()?.path)?;
-        let worktree = repo.worktrees.iter().find(|w| w.path == self.current);
-        match worktree {
-            Some(worktree) => Some(crate::sidebar::worktree_label(worktree)),
-            None => repo.current_branch.clone(),
+    pub fn current_project(&self) -> Option<&Project> {
+        self.owner(&self.current)
+    }
+
+    /// Name shown for the current workspace, `None` before the first one is opened.
+    pub fn current_name(&self) -> Option<String> {
+        match self.current_project() {
+            Some(project) => Some(project.name.clone()),
+            None if self.current.is_empty() => None,
+            None => Some(persist::base_name(&self.current).into()),
         }
     }
 
-    /// The most urgent agent status among `paths`, and how many tabs share it.
-    pub fn agent_summary<'a>(
-        &self,
-        paths: impl Iterator<Item = &'a str>,
-        cx: &App,
-    ) -> Option<(AgentStatus, usize)> {
-        let statuses: Vec<_> = paths
+    pub fn is_git(&self) -> bool {
+        let repo = self.current_project().and_then(|p| self.repos.get(&p.id));
+        repo.is_some_and(|repo| repo.is_git_repo)
+    }
+
+    /// Branch on screen, or the commit of a detached worktree.
+    pub fn current_branch(&self) -> Option<String> {
+        let project = self.current_project()?;
+        let repo = self.repos.get(&project.id)?;
+        if project.path == self.current {
+            return repo.current_branch.clone();
+        }
+        let worktree = repo.worktrees.iter().find(|w| w.path == self.current)?;
+        let detached = worktree.is_detached.then(|| worktree.head.clone());
+        worktree.branch.clone().or(detached)
+    }
+
+    pub fn summary<'a>(&self, paths: impl Iterator<Item = &'a str>, cx: &App) -> Option<Summary> {
+        let mut best: Option<(&AgentState, _, usize)> = None;
+        for tab in paths
             .filter_map(|path| self.spaces.get(path))
-            .flat_map(|space| &space.tabs)
-            .map(|tab| tab.read(cx).agent.status)
-            .collect();
-        [
-            AgentStatus::Waiting,
-            AgentStatus::Working,
-            AgentStatus::Done,
-        ]
-        .into_iter()
-        .map(|status| (status, statuses.iter().filter(|s| **s == status).count()))
-        .find(|(_, count)| *count > 0)
+            .flat_map(|s| &s.tabs)
+        {
+            let agent = &tab.read(cx).agent;
+            let Some(state) = agent.state() else { continue };
+            let since = agent.since();
+            best = Some(match best {
+                Some((top, at, count)) if top.status == state.status => {
+                    let (top, at) = if since > at {
+                        (state, since)
+                    } else {
+                        (top, at)
+                    };
+                    (top, at, count + 1)
+                }
+                Some(top) if urgency(top.0.status) > urgency(state.status) => top,
+                _ => (state, since, 1),
+            });
+        }
+        best.map(|(state, _, count)| Summary {
+            state: state.clone(),
+            count,
+        })
+    }
+
+    /// The summary of every open tab.
+    pub fn overall(&self, cx: &App) -> Option<Summary> {
+        self.summary(self.spaces.keys().map(String::as_str), cx)
+    }
+
+    /// Whether something on top owns the keyboard.
+    fn busy(&self) -> bool {
+        self.modal.is_some() || self.project_filter.is_some() || self.rename.is_some()
     }
 
     /// Applies what is on screen to the tabs (hidden ones never repaint) and to the focus.
@@ -293,38 +486,128 @@ impl Workspace {
                 tab.update(cx, |tab, cx| tab.set_visible(visible, cx));
             }
         }
-        let focus = match (&self.modal, &self.git, self.active_tab()) {
-            (Some(Modal::Create { field, .. }), _, _) => field.read(cx).focus.clone(),
-            (Some(_), _, _) => self.focus.clone(),
-            (None, Some(panel), _) => panel.read(cx).focus.clone(),
-            (None, None, Some(tab)) => tab.read(cx).focus.clone(),
-            _ => self.focus.clone(),
-        };
-        window.focus(&focus, cx);
+        if !self.busy() {
+            let focus = match (&self.git, self.active_tab()) {
+                (Some(panel), _) => panel.read(cx).focus.clone(),
+                (None, Some(tab)) => tab.read(cx).focus.clone(),
+                _ => self.focus.clone(),
+            };
+            window.focus(&focus, cx);
+        }
         cx.notify();
     }
 
-    fn add_tab(&mut self, path: &str, cx: &mut Context<Self>) -> Entity<TerminalView> {
+    fn add_tab(
+        &mut self,
+        path: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<TerminalView> {
+        let count = self.spaces.get(path).map_or(0, |space| space.tabs.len());
+        let title = format!("Terminal {}", count + 1);
         let (family, font_size) = (self.family.clone(), px(self.font_size));
-        let tab = cx.new(|cx| TerminalView::new(path.into(), family, font_size, cx));
-        cx.subscribe(&tab, |_, _, _: &TabChanged, cx| cx.notify())
-            .detach();
+        let services = Arc::clone(&self.services);
+        let tab = cx.new(|cx| {
+            TerminalView::new(path.into(), title.into(), family, font_size, services, cx)
+        });
+        cx.subscribe_in(&tab, window, |this, tab, event, window, cx| {
+            if let TabEvent::Agent(before) = event {
+                this.announce(tab, before.as_ref(), window, cx);
+                this.spin(cx);
+            }
+            cx.notify();
+        })
+        .detach();
         let space = self.spaces.entry(path.to_string()).or_default();
         space.tabs.push(tab.clone());
         space.active = space.tabs.len() - 1;
+        self.tabs_scroll.scroll_to_item(space.active);
         tab
     }
 
-    fn open_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Desktop notification for an agent that needs its user, unless its tab is in view.
+    fn announce(
+        &mut self,
+        tab: &Entity<TerminalView>,
+        before: Option<&AgentState>,
+        window: &Window,
+        cx: &App,
+    ) {
+        let before = before.map_or(AgentStatus::Idle, |state| state.status);
+        let view = tab.read(cx);
+        let Some(state) = view.agent.state() else {
+            return;
+        };
+        let in_view = window.is_window_active() && self.active_tab() == Some(tab);
+        if !self.notifications || in_view || !notifications::announces(before, state.status) {
+            return;
+        }
+        if !self.cooldown.allows(&view.id, state.status) {
+            return;
+        }
+        let path = view.cwd.to_string_lossy();
+        let name = match self.owner(&path) {
+            Some(project) => {
+                let extra = self.extra_worktrees(project);
+                let worktree = extra.into_iter().find(|w| w.path == path);
+                match worktree.and_then(|w| w.branch.as_ref()) {
+                    Some(branch) => format!("{} ({branch})", project.name),
+                    None => project.name.clone(),
+                }
+            }
+            None => persist::base_name(&path).into(),
+        };
+        let body = notifications::body(&name, &view.title, state.message.as_deref());
+        cx.show_system_notification(SystemNotification {
+            // Clicking it comes back with this tag.
+            tag: view.id.clone().into(),
+            title: notifications::title(state).into(),
+            body: body.into(),
+            actions: Vec::new(),
+        });
+    }
+
+    fn should_spin(&self, cx: &App) -> bool {
+        let working = |summary: Summary| summary.state.status == AgentStatus::Working;
+        self.window_active
+            && self.spaces.keys().any(|path| {
+                self.summary(std::iter::once(path.as_str()), cx)
+                    .is_some_and(working)
+            })
+    }
+
+    /// Turns the spinners while an agent works and someone may be looking.
+    fn spin(&mut self, cx: &mut Context<Self>) {
+        if self.spinning || !self.should_spin(cx) {
+            return;
+        }
+        self.spinning = true;
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor().timer(ui::SPIN_EVERY).await;
+            let spinning = this.update(cx, |this, cx| {
+                this.spinning = this.should_spin(cx);
+                for pane in [&this.panes.sidebar, &this.panes.tabs, &this.panes.status] {
+                    pane.update(cx, |_, cx| cx.notify());
+                }
+                this.spinning
+            });
+            if !spinning.unwrap_or(false) {
+                break;
+            }
+        })
+        .detach();
+    }
+
+    pub fn open_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.current.is_empty() {
             return;
         }
         self.git = None;
-        self.add_tab(&self.current.clone(), cx);
+        self.add_tab(&self.current.clone(), window, cx);
         self.sync(window, cx);
     }
 
-    fn close_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn close_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(space) = self.spaces.get_mut(&self.current) else {
             return;
         };
@@ -336,61 +619,152 @@ impl Workspace {
             space.active -= 1;
         }
         space.active = space.active.min(space.tabs.len().saturating_sub(1));
+        self.rename = None;
         self.sync(window, cx);
     }
 
-    fn activate(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+    /// Shows a tab. Choosing the one already shown dismisses its "done" badge; coming from
+    /// another keeps it, as news.
+    pub fn activate(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.git = None;
         if let Some(space) = self.spaces.get_mut(&self.current) {
             if index < space.tabs.len() {
+                if space.active == index {
+                    space.tabs[index].update(cx, |tab, cx| tab.dismiss_done(cx));
+                }
                 space.active = index;
+                self.tabs_scroll.scroll_to_item(index);
             }
         }
         self.sync(window, cx);
     }
 
     fn cycle_tab(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(space) = self.spaces.get(&self.current) {
-            if let Some(next) = cycle(space.active, delta, space.tabs.len()) {
-                self.activate(next, window, cx);
+        let space = self.spaces.get(&self.current);
+        let next = space.and_then(|s| cycle(Some(s.active), delta, s.tabs.len()));
+        if let Some(next) = next {
+            self.activate(next, window, cx);
+        }
+    }
+
+    /// Shows the tab a notification was about.
+    fn show_tab(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((path, index, _)) = self.find_tab(id, cx) {
+            self.spaces.get_mut(&path).unwrap().active = index;
+            self.git = None;
+            self.select(&path, window, cx);
+        }
+    }
+
+    pub fn start_rename(&mut self, tab: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(view) = self.spaces.get(&self.current).and_then(|s| s.tabs.get(tab)) else {
+            return;
+        };
+        let title = view.read(cx).title.clone();
+        let field = cx.new(|cx| {
+            let mut field = TextField::new("", cx);
+            field.set_text(title, cx);
+            field.select_all(cx);
+            field
+        });
+        let focus = field.read(cx).focus.clone();
+        let watch = [
+            cx.subscribe_in(&field, window, |this, _, event, window, cx| {
+                if matches!(event, FieldEvent::Submit) {
+                    this.finish_rename(true, window, cx);
+                }
+            }),
+            cx.on_blur(&focus, window, |this, window, cx| {
+                this.finish_rename(true, window, cx)
+            }),
+        ];
+        self.rename = Some(Rename {
+            tab,
+            field,
+            _watch: watch,
+        });
+        window.focus(&focus, cx);
+        cx.notify();
+    }
+
+    pub fn finish_rename(&mut self, keep: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(rename) = self.rename.take() else {
+            return;
+        };
+        let title = rename.field.read(cx).text().trim().to_string();
+        let tab = self.spaces.get(&self.current).map(|s| &s.tabs);
+        if let Some(tab) = tab.and_then(|tabs| tabs.get(rename.tab)) {
+            if keep && !title.is_empty() {
+                tab.update(cx, |tab, _| tab.title = title.into());
             }
         }
+        self.sync(window, cx);
     }
 
     /// Shows a project folder or worktree, opening its first tab when it has none.
     pub fn select(&mut self, path: &str, window: &mut Window, cx: &mut Context<Self>) {
-        if self.current != path {
-            self.git = None;
+        if let Some(owner) = self.owner(path).map(|project| project.id.clone()) {
+            self.last_space.insert(owner, path.to_string());
         }
+        let moved = self.current != path;
         self.current = path.to_string();
+        self.reveal |= moved;
+        if moved {
+            self.rename = None;
+            if self.git.is_some() {
+                self.open_git(window, cx);
+            }
+        }
         if self.active_tab().is_none() {
-            self.add_tab(path, cx);
+            self.add_tab(path, window, cx);
         }
         self.sync(window, cx);
+    }
+
+    /// `select`, from a click in the explorer: teaches the shortcut that does the same.
+    pub fn select_by_click(&mut self, path: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.current != path {
+            let project = self.current_project();
+            let spaces = project.map_or(Vec::new(), |p| self.project_spaces(p));
+            if spaces.iter().any(|space| space == path) {
+                self.hint("worktreeNav", cx);
+            } else if self.visible_projects().len() > 1 {
+                self.hint("projectNav", cx);
+            }
+        }
+        self.select(path, window, cx);
     }
 
     fn cycle_worktree(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(project) = self.current_project() else {
             return;
         };
-        let spaces = self.project_spaces(project);
+        let (id, spaces) = (project.id.clone(), self.project_spaces(project));
         let at = spaces.iter().position(|path| *path == self.current);
-        if let Some(next) = cycle(at.unwrap_or(0), delta, spaces.len()) {
+        if let Some(next) = cycle(at, delta, spaces.len()) {
+            self.collapsed.remove(&id);
             self.select(&spaces[next], window, cx);
         }
     }
 
     fn cycle_project(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
-        let current = self.current_project().map(|p| p.path.clone());
-        let paths: Vec<_> = self.visible_projects().map(|p| p.path.clone()).collect();
-        let at = paths.iter().position(|path| Some(path) == current.as_ref());
-        if let Some(next) = cycle(at.unwrap_or(0), delta, paths.len()) {
-            self.select(&paths[next], window, cx);
-        }
+        let current = self.current_project().map(|p| p.id.clone());
+        let visible = self.visible_projects();
+        let at = visible.iter().position(|p| Some(&p.id) == current.as_ref());
+        let Some(next) = cycle(at, delta, visible.len()) else {
+            return;
+        };
+        let next = visible[next];
+        let remembered = self.last_space.get(&next.id);
+        let path = remembered
+            .filter(|path| self.project_spaces(next).contains(path))
+            .unwrap_or(&next.path)
+            .clone();
+        self.select(&path, window, cx);
     }
 
-    fn zoom(&mut self, font_size: f32, cx: &mut Context<Self>) {
-        self.font_size = font_size.clamp(8., 32.);
+    pub fn zoom(&mut self, font_size: f32, cx: &mut Context<Self>) {
+        self.font_size = clamp_font(font_size);
         for tab in self.spaces.values().flat_map(|space| &space.tabs) {
             tab.update(cx, |tab, cx| {
                 tab.font_size = px(self.font_size);
@@ -400,43 +774,155 @@ impl Workspace {
         cx.notify();
     }
 
-    fn refresh_repos(&mut self, cx: &mut Context<Self>) {
-        let paths: Vec<_> = self.projects.iter().map(|p| p.path.clone()).collect();
-        cx.spawn(async move |this, cx| {
-            let infos = paths.into_iter().map(|path| async {
-                let info = git::git_inspect_repo(path.clone()).await;
-                (path, info.unwrap_or_default())
-            });
+    fn inspect(&self, ids: Vec<String>, window: &mut Window, cx: &mut Context<Self>) {
+        let projects: Vec<_> = ids
+            .into_iter()
+            .filter_map(|id| Some((self.project(&id)?.path.clone(), id)))
+            .collect();
+        cx.spawn_in(window, async move |this, cx| {
+            let infos = projects
+                .into_iter()
+                .map(|(path, id)| async { (id, git::git_inspect_repo(path).await) });
             let infos = futures::future::join_all(infos).await;
-            let _ = this.update(cx, |this, cx| {
-                this.repos.extend(infos);
-                this.adopt_folders(cx);
-                cx.notify();
+            let _ = this.update_in(cx, |this, window, cx| {
+                for (id, info) in infos {
+                    match info {
+                        Ok(info) => this.apply_repo(&id, info, window, cx),
+                        Err(error) => eprintln!("{error}"),
+                    }
+                }
+                this.adopt_folders(window, cx);
             });
         })
         .detach();
     }
 
-    /// Folders opened from the command line that no project covers become projects.
-    fn adopt_folders(&mut self, cx: &mut Context<Self>) {
-        let known: HashSet<String> = self
-            .projects
-            .iter()
-            .flat_map(|p| self.project_spaces(p))
-            .collect();
-        let new: Vec<_> = self
-            .spaces
-            .keys()
-            .filter(|path| !known.contains(*path))
+    fn inspect_all(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let ids = self.projects.iter().map(|p| p.id.clone()).collect();
+        self.inspect(ids, window, cx);
+    }
+
+    pub fn refresh_project(&self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.inspect(vec![id.to_string()], window, cx);
+    }
+
+    /// Takes in a project's Git state, closing what belonged to worktrees deleted elsewhere.
+    pub fn apply_repo(
+        &mut self,
+        id: &str,
+        info: RepoInfo,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(project) = self.project(id).cloned() else {
+            return;
+        };
+        let before = self.repos.get(id);
+        if before == Some(&info) {
+            return;
+        }
+        let became_git = info.is_git_repo && before.is_some_and(|before| !before.is_git_repo);
+        let kept: HashSet<&str> = if info.is_git_repo {
+            info.worktrees.iter().map(|w| w.path.as_str()).collect()
+        } else {
+            HashSet::new()
+        };
+        let gone: Vec<WorktreeInfo> = self
+            .extra_worktrees(&project)
+            .into_iter()
+            .filter(|w| !kept.contains(w.path.as_str()) && !self.removing.contains(&w.path))
             .cloned()
             .collect();
-        if !new.is_empty() {
-            self.projects.extend(new.into_iter().map(new_project));
-            self.refresh_repos(cx);
+        self.repos.insert(id.to_string(), info);
+        self.forget_spaces(&project, gone.iter().map(|w| w.path.as_str()), window, cx);
+        match &gone[..] {
+            [] => {}
+            [one] => {
+                let name = one.branch.as_deref();
+                let name = name.unwrap_or(persist::base_name(&one.path));
+                self.show_toast(format!("Worktree \"{name}\" was removed."), cx);
+            }
+            many => self.show_toast(format!("{} worktrees were removed.", many.len()), cx),
+        }
+        if became_git {
+            self.sync_watchers();
+        }
+        if self.git.is_some() && !self.is_git() {
+            self.git = None;
+            self.sync(window, cx);
+        }
+        cx.notify();
+    }
+
+    /// Closes the tabs of worktrees that no longer exist, going back to the project.
+    fn forget_spaces<'a>(
+        &mut self,
+        project: &Project,
+        paths: impl Iterator<Item = &'a str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        for path in paths {
+            self.spaces.remove(path);
+            self.last_space.retain(|_, last| last != path);
+            if self.current == path {
+                self.select(&project.path, window, cx);
+            }
         }
     }
 
-    pub fn add_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn watched(&self, wanted: impl Fn(&Project) -> bool) -> Vec<WatchedProjectInput> {
+        let projects = self.projects.iter().filter(|project| wanted(project));
+        projects
+            .map(|project| WatchedProjectInput {
+                project_id: project.id.clone(),
+                path: project.path.clone(),
+            })
+            .collect()
+    }
+
+    /// Tells the watcher which repositories matter, after the project list changes.
+    fn sync_watchers(&self) {
+        let (services, projects) = (Arc::clone(&self.services), self.watched(|_| true));
+        async_runtime::spawn(async move {
+            let synced = git_sync_watchers(projects, State(&services.watcher)).await;
+            if let Err(error) = synced {
+                eprintln!("{error}");
+            }
+        });
+    }
+
+    /// Plain folders are not watched: a `git init` is noticed on coming back to the window.
+    fn probe_folders(&self) {
+        let plain = |p: &Project| self.repos.get(&p.id).is_some_and(|repo| !repo.is_git_repo);
+        let projects = self.watched(plain);
+        if !projects.is_empty() {
+            let services = Arc::clone(&self.services);
+            async_runtime::spawn(async move {
+                let _ = git_probe_non_git_projects(projects, State(&services.watcher)).await;
+            });
+        }
+    }
+
+    /// Folders opened from the command line that no project covers become projects.
+    fn adopt_folders(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let strays: Vec<_> = self
+            .spaces
+            .keys()
+            .filter(|path| self.owner(path).is_none())
+            .map(|path| new_project(path.clone()))
+            .collect();
+        if !strays.is_empty() {
+            let ids = strays.iter().map(|project| project.id.clone()).collect();
+            self.projects.extend(strays);
+            self.sync_watchers();
+            self.inspect(ids, window, cx);
+            cx.notify();
+        }
+    }
+
+    /// Asks for a folder and opens it.
+    pub fn pick_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let picked = cx.prompt_for_paths(PathPromptOptions {
             files: false,
             directories: true,
@@ -447,43 +933,98 @@ impl Workspace {
             let Ok(Ok(Some(paths))) = picked.await else {
                 return;
             };
-            let Some(path) = paths.first() else { return };
-            let path = store::normalize_path_clean(path);
-            let path = path.to_string_lossy().into_owned();
+            let Some(path) = paths.into_iter().next() else {
+                return;
+            };
+            let path = cx
+                .background_spawn(async move { persist::canonical(&path) })
+                .await;
             let _ = this.update_in(cx, |this, window, cx| {
-                if !this.projects.iter().any(|p| p.path == path) {
-                    let project = new_project(path.clone());
-                    if !this.filter.is_empty() {
-                        this.filter.push(project.id.clone());
-                    }
-                    this.projects.push(project);
-                    this.refresh_repos(cx);
+                if let Some(path) = path {
+                    this.add_project(path, window, cx);
                 }
-                this.select(&path, window, cx);
             });
         })
         .detach();
     }
 
-    fn toggle_git(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.git.take().is_none() {
-            if self.current_branch().is_none() {
-                return;
+    pub fn add_project(&mut self, path: String, window: &mut Window, cx: &mut Context<Self>) {
+        let known = self.projects.iter().find(|p| p.path == path).cloned();
+        let project = known.clone().unwrap_or_else(|| new_project(path));
+        if !self.filter.is_empty() && !self.filter.contains(&project.id) {
+            self.filter.push(project.id.clone());
+        }
+        if known.is_some() {
+            let text = format!("Project \"{}\" is already in the list.", project.name);
+            self.show_toast(text, cx);
+        } else {
+            self.projects.push(project.clone());
+            self.sync_watchers();
+            self.refresh_project(&project.id, window, cx);
+        }
+        self.select(&project.path, window, cx);
+    }
+
+    /// Takes a project off the list, closing its tabs. Nothing on disk changes.
+    pub fn remove_project(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(project) = self.project(id).cloned() else {
+            return;
+        };
+        let spaces = self.project_spaces(&project);
+        self.projects.retain(|p| p.id != id);
+        self.filter.retain(|p| p != id);
+        self.repos.remove(id);
+        self.collapsed.remove(id);
+        self.last_space.remove(id);
+        self.spaces.retain(|path, _| !spaces.contains(path));
+        self.sync_watchers();
+        if spaces.contains(&self.current) {
+            self.git = None;
+            self.current = String::new();
+            let next = self.visible_projects().first().map(|p| p.path.clone());
+            if let Some(next) = next {
+                return self.select(&next, window, cx);
             }
-            let (repo, mono) = (self.current.clone(), self.family.clone());
-            let panel = cx.new(|cx| GitPanel::new(repo, mono, cx));
-            cx.subscribe_in(&panel, window, |this, _, _: &ClosePanel, window, cx| {
-                this.git = None;
-                this.sync(window, cx);
-            })
-            .detach();
-            self.git = Some(panel);
-            self.refresh_repos(cx);
         }
         self.sync(window, cx);
     }
 
-    fn show_toast(&mut self, text: impl Into<SharedString>, cx: &mut Context<Self>) {
+    pub fn set_emoji(&mut self, id: &str, emoji: Option<String>, cx: &mut Context<Self>) {
+        if let Some(project) = self.projects.iter_mut().find(|p| p.id == id) {
+            project.emoji = emoji;
+            cx.notify();
+        }
+    }
+
+    fn open_git(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.git = None;
+        if !self.is_git() {
+            return;
+        }
+        let (repo, mono) = (self.current.clone(), self.family.clone());
+        let panel = cx.new(|cx| GitPanel::new(repo, mono, cx));
+        cx.subscribe_in(&panel, window, |this, _, _: &ClosePanel, window, cx| {
+            this.git = None;
+            this.sync(window, cx);
+        })
+        .detach();
+        self.git = Some(panel);
+    }
+
+    pub fn toggle_git(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.git.take().is_none() {
+            if !self.is_git() {
+                return;
+            }
+            self.open_git(window, cx);
+            if let Some(id) = self.current_project().map(|p| p.id.clone()) {
+                self.refresh_project(&id, window, cx);
+            }
+        }
+        self.sync(window, cx);
+    }
+
+    pub fn show_toast(&mut self, text: impl Into<SharedString>, cx: &mut Context<Self>) {
         let expire = cx.spawn(async move |this, cx| {
             cx.background_executor().timer(TOAST).await;
             let _ = this.update(cx, |this, cx| {
@@ -495,152 +1036,220 @@ impl Workspace {
         cx.notify();
     }
 
-    pub fn show_modal(&mut self, modal: Modal, window: &mut Window, cx: &mut Context<Self>) {
-        self.modal = Some(modal);
+    /// Shows in the status bar which keys do what was just clicked.
+    pub fn hint(&mut self, target: &str, cx: &mut Context<Self>) {
+        if !self.shortcut_hints {
+            return;
+        }
+        let Some((label, keys)) = shortcuts::hint(&self.keybindings, target) else {
+            return;
+        };
+        let expire = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(HINT).await;
+            let _ = this.update(cx, |this, cx| {
+                this.shortcut_hint = None;
+                cx.notify();
+            });
+        });
+        self.shortcut_hint = Some((label, keys, expire));
+        cx.notify();
+    }
+
+    pub fn set_shortcut_hints(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.shortcut_hints = on;
+        self.shortcut_hint = self.shortcut_hint.take().filter(|_| on);
+        cx.notify();
+    }
+
+    pub fn set_keybindings(&mut self, keybindings: Keybindings, cx: &mut Context<Self>) {
+        commands::bind(&keybindings, cx);
+        self.keybindings = keybindings;
+        cx.notify();
+    }
+
+    pub fn tooltip(&self, label: &str, id: &str) -> String {
+        shortcuts::tooltip(&self.keybindings, label, id)
+    }
+
+    pub fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
+        self.sidebar_open = !self.sidebar_open;
+        self.reveal = true;
+        cx.notify();
+    }
+
+    pub fn set_sidebar_width(&mut self, width: f32, cx: &mut Context<Self>) {
+        self.sidebar_width = clamp_sidebar(width);
+        cx.notify();
+    }
+
+    pub fn show_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.rename = None;
+        let this = cx.weak_entity();
+        let filter = cx.new(|cx| ProjectFilter::new(this, window, cx));
+        let focus = filter.read(cx).focus_handle(cx);
+        window.focus(&focus, cx);
+        self.project_filter = Some(filter);
+        cx.notify();
+    }
+
+    pub fn close_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.project_filter = None;
         self.sync(window, cx);
     }
 
-    fn close_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn show_modal(&mut self, modal: Modal, window: &mut Window, cx: &mut Context<Self>) {
+        self.rename = None;
+        self.project_filter = None;
+        self.project_menu = None;
+        window.focus(&modal.focus(cx), cx);
+        self.modal = Some(modal);
+        cx.notify();
+    }
+
+    pub fn close_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.modal = None;
         self.sync(window, cx);
     }
 
-    pub fn new_worktree(&mut self, project: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let field = cx.new(|cx| TextField::new("feature/my-branch", cx));
-        cx.subscribe_in(&field, window, |this, _, event, window, cx| match event {
-            FieldEvent::Submit => this.submit_modal(window, cx),
-            FieldEvent::Changed => cx.notify(),
-        })
-        .detach();
-        let modal = Modal::Create {
-            project: project.to_string(),
-            field,
-            branches: Vec::new(),
-            base: None,
-            busy: false,
-            error: None,
+    pub fn show_themes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let this = cx.weak_entity();
+        let dialog = cx.new(|cx| Themes::new(this, cx));
+        self.show_modal(Modal::Themes(dialog), window, cx);
+    }
+
+    pub fn show_hooks(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (this, services) = (cx.weak_entity(), Arc::clone(&self.services));
+        let dialog = cx.new(|cx| AgentHooks::new(this, services, cx));
+        self.show_modal(Modal::Hooks(dialog), window, cx);
+    }
+
+    pub fn show_shortcuts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let this = cx.weak_entity();
+        let dialog = cx.new(|cx| Shortcuts::new(this, window, cx));
+        self.show_modal(Modal::Shortcuts(dialog), window, cx);
+    }
+
+    pub fn show_emoji(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(project) = self.project(id).cloned() {
+            let this = cx.weak_entity();
+            let dialog = cx.new(|cx| EmojiPicker::new(this, project, window, cx));
+            self.show_modal(Modal::Emoji(dialog), window, cx);
+        }
+    }
+
+    pub fn new_worktree(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(project) = self.project(id).cloned() {
+            let this = cx.weak_entity();
+            let mono = self.family.clone();
+            let dialog = cx.new(|cx| CreateWorktree::new(this, project, mono, window, cx));
+            self.show_modal(Modal::Create(dialog), window, cx);
+        }
+    }
+
+    pub fn confirm_removal(
+        &mut self,
+        project: Project,
+        worktree: WorktreeInfo,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (this, mono) = (cx.weak_entity(), self.family.clone());
+        let dialog = cx.new(|cx| RemoveWorktree::new(this, project, worktree, mono, cx));
+        self.show_modal(Modal::Remove(dialog), window, cx);
+    }
+
+    /// Reports to the dialog that asked or, if it is gone, to the user.
+    fn git_failed(&mut self, error: String, cx: &mut Context<Self>) {
+        match &self.modal {
+            Some(Modal::Create(dialog)) => dialog.update(cx, |d, cx| d.failed(error, cx)),
+            Some(Modal::Remove(dialog)) => dialog.update(cx, |d, cx| d.failed(error, cx)),
+            _ => self.show_toast(error, cx),
+        }
+    }
+
+    pub fn create_worktree(
+        &mut self,
+        id: String,
+        branch: String,
+        base: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(project) = self.project(&id) else {
+            return;
         };
-        self.show_modal(modal, window, cx);
-        let repo = project.to_string();
-        cx.spawn(async move |this, cx| {
-            let found = git::git_list_branches(repo).await;
-            let _ = this.update(cx, |this, cx| {
-                if let Some(Modal::Create {
-                    branches, error, ..
-                }) = &mut this.modal
-                {
-                    match found {
-                        Ok(found) => *branches = found,
-                        Err(e) => *error = Some(e.into()),
-                    }
-                    cx.notify();
-                }
+        let work = git::git_create_worktree(project.path.clone(), branch.clone(), base);
+        cx.spawn_in(window, async move |this, cx| {
+            let result = work.await;
+            let _ = this.update_in(cx, |this, window, cx| match result {
+                Ok(created) => this.worktree_created(&id, &branch, created, window, cx),
+                Err(error) => this.git_failed(error, cx),
             });
         })
         .detach();
     }
 
-    fn modal_failed(&mut self, message: String, cx: &mut Context<Self>) {
-        match &mut self.modal {
-            Some(Modal::Create { busy, error, .. } | Modal::Remove { busy, error, .. }) => {
-                *busy = false;
-                *error = Some(message.into());
-                cx.notify();
-            }
-            // Dismissed while Git was running: still say what happened.
-            _ => self.show_toast(message, cx),
+    fn worktree_created(
+        &mut self,
+        id: &str,
+        branch: &str,
+        created: CreateWorktreeResult,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(repo) = self.repos.get_mut(id) {
+            repo.worktrees = created.worktrees;
         }
+        self.collapsed.remove(id);
+        if matches!(self.modal, Some(Modal::Create(_))) {
+            self.modal = None;
+        }
+        let name = created.worktree.branch.as_deref().unwrap_or(branch);
+        self.show_toast(format!("Worktree \"{name}\" created."), cx);
+        self.select(&created.worktree.path, window, cx);
     }
 
-    /// Confirms the open dialog.
-    pub fn submit_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        match &mut self.modal {
-            Some(Modal::Create {
-                project,
-                field,
-                base,
-                busy,
-                ..
-            }) if !*busy => {
-                let branch = field.read(cx).text.trim().to_string();
-                if branch.is_empty() {
-                    return;
+    /// Its shells close only once Git agrees: if it refuses, nothing was lost.
+    pub fn remove_worktree(
+        &mut self,
+        project: Project,
+        worktree: &WorktreeInfo,
+        force: bool,
+        delete_branch: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let path = worktree.path.clone();
+        self.removing.insert(path.clone());
+        let work = git::git_remove_worktree(
+            project.path.clone(),
+            path.clone(),
+            force,
+            delete_branch,
+            worktree.branch.clone(),
+        );
+        cx.spawn_in(window, async move |this, cx| {
+            let result = work.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.removing.remove(&path);
+                if let Err(error) = result {
+                    return this.git_failed(error, cx);
                 }
-                *busy = true;
-                let project = project.clone();
-                let work = git::git_create_worktree(project.clone(), branch, base.clone());
-                cx.spawn_in(window, async move |this, cx| {
-                    let result = work.await;
-                    let _ = this.update_in(cx, |this, window, cx| match result {
-                        Ok(created) => {
-                            if let Some(repo) = this.repos.get_mut(&project) {
-                                repo.worktrees = created.worktrees;
-                            }
-                            this.modal = None;
-                            this.select(&created.worktree.path, window, cx);
-                        }
-                        Err(error) => this.modal_failed(error, cx),
-                    });
-                })
-                .detach();
-            }
-            Some(Modal::Remove {
-                project,
-                worktree,
-                force,
-                delete_branch,
-                busy,
-                ..
-            }) if !*busy => {
-                *busy = true;
-                let (project, path) = (project.clone(), worktree.path.clone());
-                let work = git::git_remove_worktree(
-                    project.clone(),
-                    path.clone(),
-                    *force,
-                    *delete_branch,
-                    worktree.branch.clone(),
-                );
-                cx.spawn_in(window, async move |this, cx| {
-                    let result = work.await;
-                    let _ = this.update_in(cx, |this, window, cx| match result {
-                        Ok(()) => {
-                            // Its shells go only now: if Git refuses, nothing was lost.
-                            this.spaces.remove(&path);
-                            if let Some(repo) = this.repos.get_mut(&project) {
-                                repo.worktrees.retain(|w| w.path != path);
-                            }
-                            this.modal = None;
-                            this.show_toast("Worktree removed.", cx);
-                            if this.current == path {
-                                this.select(&project, window, cx);
-                            } else {
-                                this.sync(window, cx);
-                            }
-                        }
-                        Err(error) => this.modal_failed(error, cx),
-                    });
-                })
-                .detach();
-            }
-            _ => return,
-        }
-        cx.notify();
+                if let Some(repo) = this.repos.get_mut(&project.id) {
+                    repo.worktrees.retain(|w| w.path != path);
+                }
+                if matches!(this.modal, Some(Modal::Remove(_))) {
+                    this.modal = None;
+                }
+                this.forget_spaces(&project, std::iter::once(path.as_str()), window, cx);
+                this.show_toast("Worktree removed.", cx);
+                this.sync(window, cx);
+            });
+        })
+        .detach();
     }
 
-    fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        let key = &event.keystroke;
-        if self.modal.is_some() {
-            match key.key.as_str() {
-                "escape" => self.close_modal(window, cx),
-                "enter" => self.submit_modal(window, cx),
-                _ => return,
-            }
-            cx.stop_propagation();
-        }
-    }
-
-    /// Commands that act on the workspace; a dialog on top disables them.
+    /// Commands that act on the workspace; whatever is on top disables them.
     fn with_commands(&self, root: Stateful<Div>, cx: &mut Context<Self>) -> Stateful<Div> {
         macro_rules! on {
             ($root:expr; $($action:ident => $run:expr;)*) => {
@@ -656,7 +1265,7 @@ impl Workspace {
             ToggleFullScreen => |_, window, _| window.toggle_fullscreen();
             CloseWindow => |_, window, _| window.remove_window();
         };
-        if self.modal.is_some() {
+        if self.busy() {
             return root;
         }
         on! { root.key_context(WORKSPACE);
@@ -671,670 +1280,56 @@ impl Workspace {
             NextWorktree => |this, window, cx| this.cycle_worktree(1, window, cx);
             PrevProject => |this, window, cx| this.cycle_project(-1, window, cx);
             NextProject => |this, window, cx| this.cycle_project(1, window, cx);
-            AddProject => Self::add_project;
+            AddProject => Self::pick_project;
+            FilterProjects => Self::show_filter;
             ToggleGit => Self::toggle_git;
-            ToggleSidebar => |this, _, cx| {
-                this.sidebar_open = !this.sidebar_open;
-                cx.notify();
-            };
+            ToggleSidebar => |this, _, cx| this.toggle_sidebar(cx);
             ZoomIn => |this, _, cx| this.zoom(this.font_size + 1., cx);
             ZoomOut => |this, _, cx| this.zoom(this.font_size - 1., cx);
             ZoomReset => |this, _, cx| this.zoom(DEFAULT_FONT_SIZE, cx);
-            ChooseTheme => |this, window, cx| this.show_modal(Modal::Themes, window, cx);
+            ChooseTheme => Self::show_themes;
+            ShowShortcuts => Self::show_shortcuts;
+            ConfigureHooks => Self::show_hooks;
         }
-        .on_action(
-            cx.listener(|this, tab: &SelectTab, window, cx| this.activate(tab.0, window, cx)),
-        )
-    }
-
-    /// Drag and double click, as on any title bar. Windows does both by itself.
-    fn title_area(&self, area: Stateful<Div>, cx: &mut Context<Self>) -> Stateful<Div> {
-        if cfg!(windows) {
-            return area.window_control_area(WindowControlArea::Drag);
-        }
-        let release = |this: &mut Self, _: &MouseUpEvent, _: &mut Window, _: &mut Context<Self>| {
-            this.title_pressed = false
-        };
-        area.on_mouse_down(
-            MouseButton::Left,
-            cx.listener(|this, _, _, _| this.title_pressed = true),
-        )
-        .on_mouse_up(MouseButton::Left, cx.listener(release))
-        .on_mouse_up_out(MouseButton::Left, cx.listener(release))
-        .on_mouse_move(cx.listener(|this, _, window, _| {
-            if std::mem::take(&mut this.title_pressed) {
-                window.start_window_move();
+        .on_action(cx.listener(|this, tab: &SelectTab, window, cx| {
+            let tabs = this.spaces.get(&this.current).map_or(0, |s| s.tabs.len());
+            if tab.0 < tabs {
+                this.activate(tab.0, window, cx);
             }
         }))
-        .on_click(|event, window, _| {
-            if event.click_count() == 2 {
-                // macOS: whatever System Settings says a double click does.
-                if MAC {
-                    window.titlebar_double_click();
-                } else {
-                    window.zoom_window();
-                }
-            }
-        })
-    }
-
-    /// Minimize, maximize and close. macOS draws its own.
-    fn window_buttons(&self, window: &Window, cx: &App) -> Option<Div> {
-        if MAC {
-            return None;
-        }
-        let ui = theme::ui();
-        // Windows 11's icon font; Windows 10 has the same glyphs under the older name.
-        let fonts = cx.text_system().all_font_names();
-        let font = ["Segoe Fluent Icons", "Segoe MDL2 Assets"]
-            .into_iter()
-            .find(|font| fonts.iter().any(|name| name == font));
-        let button = |id: &'static str, glyph: &'static str, plain: &'static str, area| {
-            let close = id == "window-close";
-            div()
-                .id(id)
-                .flex()
-                .w(px(46.))
-                .h_full()
-                .items_center()
-                .justify_center()
-                .window_control_area(area)
-                .hover(|style| {
-                    if close {
-                        style.bg(rgb(0xc42b1c)).text_color(rgb(0xffffff))
-                    } else {
-                        style.bg(ui.surface_hover)
-                    }
-                })
-                .map(|button| match font {
-                    Some(font) => button.font_family(font).text_size(px(10.)).child(glyph),
-                    None => button.child(plain),
-                })
-        };
-        let (maximize, plain) = if window.is_maximized() {
-            ("\u{e923}", "❐")
-        } else {
-            ("\u{e922}", "□")
-        };
-        let buttons = [
-            button("window-min", "\u{e921}", "–", WindowControlArea::Min)
-                .when(!cfg!(windows), |b| {
-                    b.on_click(|_, window, _| window.minimize_window())
-                }),
-            button("window-max", maximize, plain, WindowControlArea::Max)
-                .when(!cfg!(windows), |b| {
-                    b.on_click(|_, window, _| window.zoom_window())
-                }),
-            button("window-close", "\u{e8bb}", "×", WindowControlArea::Close)
-                .when(!cfg!(windows), |b| {
-                    b.on_click(|_, window, _| window.remove_window())
-                }),
-        ];
-        Some(div().flex().flex_none().h_full().children(buttons))
-    }
-
-    fn render_title(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let ui = theme::ui();
-        let project = self.current_project();
-        let title = div()
-            .id("title")
-            .flex()
-            .flex_1()
-            .min_w_0()
-            .h_full()
-            .items_center()
-            .justify_center()
-            .gap_2()
-            .children(project.and_then(|p| p.emoji.clone()))
-            .child(project.map_or("Orca Lite".into(), |p| p.name.clone()))
-            .children(self.current_branch().map(|branch| {
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .text_color(ui.fg_muted)
-                    .child(icon("git-branch", 12., ui.fg_muted))
-                    .child(branch)
-            }));
-        div()
-            .size_full()
-            .flex()
-            .bg(ui.titlebar)
-            .border_b_1()
-            .border_color(ui.line_subtle)
-            .text_size(px(12.))
-            .text_color(ui.fg_secondary)
-            .child(self.title_area(title, cx))
-            .children(self.window_buttons(window, cx))
-            .into_any_element()
-    }
-
-    fn render_activity(&mut self, _: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let ui = theme::ui();
-        let button = |id: &'static str, name: &'static str, active: bool| {
-            div()
-                .id(id)
-                .flex()
-                .w_full()
-                .h(px(46.))
-                .items_center()
-                .justify_center()
-                .cursor_pointer()
-                .border_l_2()
-                .border_color(if active { ui.accent } else { ui.activitybar })
-                .hover(|style| style.bg(ui.surface_hover))
-                .child(icon(name, 22., if active { ui.fg } else { ui.fg_muted }))
-        };
-        div()
-            .size_full()
-            .flex()
-            .flex_col()
-            .bg(ui.activitybar)
-            .border_r_1()
-            .border_color(ui.line_subtle)
-            .child(
-                button("explorer", "files", self.sidebar_open).on_click(cx.listener(
-                    |this, _, _, cx| {
-                        this.sidebar_open = !this.sidebar_open;
-                        cx.notify();
-                    },
-                )),
-            )
-            .child(
-                button("source-control", "git-branch", self.git.is_some())
-                    .on_click(cx.listener(|this, _, window, cx| this.toggle_git(window, cx))),
-            )
-            .child(div().flex_1())
-            .child(button("themes", "palette", false).on_click(
-                cx.listener(|this, _, window, cx| this.show_modal(Modal::Themes, window, cx)),
-            ))
-            .into_any_element()
-    }
-
-    fn render_tab(&self, ix: usize, active: bool, cx: &mut Context<Self>) -> Stateful<Div> {
-        let ui = theme::ui();
-        let tab = self.spaces[&self.current].tabs[ix].read(cx);
-        let status = tab.agent.status;
-        let dot = status_style(status).map_or(rgb(theme::EMERALD).into(), |(_, color, _)| color);
-        let top = status_style(status).map(|(_, color, _)| color);
-        let background = if active {
-            rgb(theme::term().background)
-        } else {
-            ui.tab_inactive
-        };
-        let title = tab.title.clone();
-        div()
-            .id(ix)
-            .group("tab")
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap(px(6.))
-            .h_full()
-            .min_w(px(110.))
-            .max_w(px(240.))
-            .px_3()
-            .border_r_1()
-            .border_color(ui.line_subtle)
-            .cursor_pointer()
-            .bg(background)
-            .text_color(if active { ui.fg } else { ui.fg_muted })
-            .when(!active, |tab| tab.hover(|style| style.bg(ui.tab_hover)))
-            .relative()
-            .child(
-                div()
-                    .absolute()
-                    .top_0()
-                    .left_0()
-                    .right_0()
-                    .h(px(2.))
-                    .bg(match (top, active) {
-                        (Some(color), _) => color,
-                        (None, true) => ui.accent.into(),
-                        (None, false) => background.into(),
-                    }),
-            )
-            .child(div().size(px(6.)).flex_none().rounded_full().bg(dot))
-            .child(icon("terminal", 14., ui.fg_muted))
-            .child(div().min_w_0().truncate().child(title))
-            .children(status_badge(status, 1))
-            .child(
-                div()
-                    .id("close")
-                    .ml_auto()
-                    .p(px(2.))
-                    .rounded(px(3.))
-                    .when(!active, |close| {
-                        close
-                            .invisible()
-                            .group_hover("tab", |style| style.visible())
-                    })
-                    .hover(|style| style.bg(ui.surface_hover))
-                    .child(icon("x", 12., ui.fg_muted))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        cx.stop_propagation();
-                        this.close_tab(ix, window, cx);
-                    })),
-            )
-            .on_click(cx.listener(move |this, _, window, cx| this.activate(ix, window, cx)))
-    }
-
-    fn render_tabs(&mut self, _: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let ui = theme::ui();
-        let (count, active) = self
-            .spaces
-            .get(&self.current)
-            .map_or((0, 0), |space| (space.tabs.len(), space.active));
-        let git_open = self.git.is_some();
-        let tabs: Vec<_> = (0..count)
-            .map(|ix| self.render_tab(ix, ix == active && !git_open, cx))
-            .collect();
-        div()
-            .size_full()
-            .flex()
-            .bg(ui.tab_inactive)
-            .border_b_1()
-            .border_color(ui.line_subtle)
-            .text_size(px(12.))
-            .child(
-                div()
-                    .id("tabs")
-                    .flex()
-                    .flex_1()
-                    .min_w_0()
-                    .h_full()
-                    .overflow_x_scroll()
-                    .children(tabs)
-                    .child(
-                        div()
-                            .id("new-tab")
-                            .flex()
-                            .flex_none()
-                            .w(px(32.))
-                            .items_center()
-                            .justify_center()
-                            .cursor_pointer()
-                            .hover(|style| style.bg(ui.surface_hover))
-                            .child(icon("plus", 14., ui.fg_muted))
-                            .on_click(cx.listener(|this, _, window, cx| this.open_tab(window, cx))),
-                    ),
-            )
-            .children(self.current_branch().map(|branch| {
-                div().flex().flex_none().items_center().px_2().child(
-                    div()
-                        .id("branch")
-                        .flex()
-                        .h(px(26.))
-                        .max_w(px(260.))
-                        .items_center()
-                        .gap(px(6.))
-                        .px_2()
-                        .rounded(px(3.))
-                        .cursor_pointer()
-                        .text_size(px(11.5))
-                        .font_family(self.family.clone())
-                        .map(|button| {
-                            if git_open {
-                                button.bg(ui.accent_soft).text_color(ui.accent_text)
-                            } else {
-                                button
-                                    .text_color(ui.fg_secondary)
-                                    .hover(|style| style.bg(ui.surface_hover))
-                            }
-                        })
-                        .child(icon("git-branch", 14., ui.accent_icon))
-                        .child(div().min_w_0().truncate().child(branch))
-                        .child(div().flex_none().text_color(ui.fg_muted).child(GIT_HINT))
-                        .on_click(cx.listener(|this, _, window, cx| this.toggle_git(window, cx))),
-                )
-            }))
-            .into_any_element()
-    }
-
-    fn render_status(&mut self, _: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let ui = theme::ui();
-        let item = |id: &'static str| {
-            div()
-                .id(id)
-                .flex()
-                .h_full()
-                .items_center()
-                .gap(px(6.))
-                .px(px(10.))
-                .cursor_pointer()
-                .hover(|style| style.bg(ui.surface_hover).text_color(ui.fg))
-        };
-        let agents = self.agent_summary(self.spaces.keys().map(String::as_str), cx);
-        let tabs: usize = self.spaces.values().map(|space| space.tabs.len()).sum();
-        div()
-            .size_full()
-            .flex()
-            .items_center()
-            .bg(ui.statusbar)
-            .border_t_1()
-            .border_color(ui.line_subtle)
-            .text_size(px(12.))
-            .text_color(ui.statusbar_fg)
-            .children(self.current_branch().map(|branch| {
-                item("status-branch")
-                    .child(icon("git-branch", 13., ui.fg_muted))
-                    .child(branch)
-                    .on_click(cx.listener(|this, _, window, cx| this.toggle_git(window, cx)))
-            }))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .px(px(10.))
-                    .child(icon("terminal", 13., ui.fg_muted))
-                    .child(format!("{tabs} open")),
-            )
-            .child(div().flex_1())
-            .children(agents.and_then(|(status, count)| {
-                let (_, color, _) = status_style(status)?;
-                let label = match status {
-                    AgentStatus::Waiting => "waiting",
-                    AgentStatus::Working => "working",
-                    _ => "done",
-                };
-                Some(
-                    div()
-                        .px_2()
-                        .text_color(color)
-                        .child(format!("{count} {label}")),
-                )
-            }))
-            .child(
-                item("zoom")
-                    .child(format!("{}px", self.font_size))
-                    .on_click(cx.listener(|this, _, _, cx| this.zoom(DEFAULT_FONT_SIZE, cx))),
-            )
-            .child(
-                item("status-theme")
-                    .child(icon("palette", 14., ui.fg_muted))
-                    .child(theme::active().name)
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.show_modal(Modal::Themes, window, cx)
-                    })),
-            )
-            .into_any_element()
-    }
-
-    fn render_branches(&self, cx: &mut Context<Self>) -> AnyElement {
-        let Some(Modal::Create { branches, .. }) = &self.modal else {
-            return div().into_any_element();
-        };
-        let rows = cx.processor(|this, range: std::ops::Range<usize>, _, cx| {
-            let ui = theme::ui();
-            let Some(Modal::Create { branches, base, .. }) = &this.modal else {
-                return Vec::new();
-            };
-            range
-                .map(|ix| {
-                    let branch = &branches[ix];
-                    let name = branch.name.clone();
-                    let selected = match base {
-                        Some(base) => *base == name,
-                        None => branch.is_current,
-                    };
-                    div()
-                        .id(ix)
-                        .flex()
-                        .w_full()
-                        .h(px(24.))
-                        .items_center()
-                        .gap_2()
-                        .px_2()
-                        .cursor_pointer()
-                        .when(selected, |row| {
-                            row.bg(ui.list_active).text_color(ui.list_active_fg)
-                        })
-                        .when(!selected, |row| {
-                            row.hover(|style| style.bg(ui.surface_hover))
-                        })
-                        .child(icon("git-branch", 12., ui.fg_muted))
-                        .child(div().flex_1().min_w_0().truncate().child(name.clone()))
-                        .children(branch.is_current.then_some("current"))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if let Some(Modal::Create { base, .. }) = &mut this.modal {
-                                *base = Some(name.clone());
-                                cx.notify();
-                            }
-                        }))
-                })
-                .collect()
-        });
-        uniform_list("branches", branches.len(), rows)
-            .h(px(168.))
-            .font_family(self.family.clone())
-            .text_size(px(11.5))
-            .into_any_element()
-    }
-
-    fn render_modal(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let ui = theme::ui();
-        let label =
-            |text: &'static str| div().text_size(px(11.)).text_color(ui.fg_muted).child(text);
-        let checkbox = |id: &'static str, text: String, on: bool| {
-            div()
-                .id(id)
-                .flex()
-                .items_center()
-                .gap_2()
-                .cursor_pointer()
-                .child(
-                    div()
-                        .flex()
-                        .size(px(14.))
-                        .items_center()
-                        .justify_center()
-                        .rounded(px(2.))
-                        .border_1()
-                        .border_color(ui.line)
-                        .when(on, |tick| {
-                            tick.bg(ui.accent).child(icon("check", 12., ui.accent_fg))
-                        }),
-                )
-                .child(text)
-        };
-        let (title, body, confirm, busy, error): (&str, Div, _, _, _) = match self.modal.as_ref()? {
-            Modal::Create {
-                field, busy, error, ..
-            } => (
-                "New Git worktree",
-                div()
-                    .child(label("Branch (created if it does not exist)"))
-                    .child(field.clone())
-                    .child(label("Based on"))
-                    .child(
-                        div()
-                            .border_1()
-                            .border_color(ui.line)
-                            .rounded(px(3.))
-                            .child(self.render_branches(cx)),
-                    ),
-                Some("Create worktree"),
-                *busy,
-                error.clone(),
-            ),
-            Modal::Remove {
-                worktree,
-                force,
-                delete_branch,
-                busy,
-                error,
-                ..
-            } => (
-                "Remove worktree",
-                div()
-                    .child(
-                        div()
-                            .text_color(ui.fg)
-                            .child(crate::sidebar::worktree_label(worktree)),
-                    )
-                    .child(label("This deletes the folder and closes its terminals:"))
-                    .child(
-                        div()
-                            .font_family(self.family.clone())
-                            .text_size(px(11.))
-                            .child(worktree.path.clone()),
-                    )
-                    .child(
-                        checkbox("force", "Discard uncommitted changes".into(), *force).on_click(
-                            cx.listener(|this, _, _, cx| {
-                                if let Some(Modal::Remove { force, .. }) = &mut this.modal {
-                                    *force = !*force;
-                                    cx.notify();
-                                }
-                            }),
-                        ),
-                    )
-                    .children(worktree.branch.as_ref().map(|branch| {
-                        let text = format!("Also delete branch {branch}");
-                        checkbox("branch", text, *delete_branch).on_click(cx.listener(
-                            |this, _, _, cx| {
-                                if let Some(Modal::Remove { delete_branch, .. }) = &mut this.modal {
-                                    *delete_branch = !*delete_branch;
-                                    cx.notify();
-                                }
-                            },
-                        ))
-                    })),
-                Some("Remove"),
-                *busy,
-                error.clone(),
-            ),
-            Modal::Themes => (
-                "Color theme",
-                div()
-                    .gap_0()
-                    .children(theme::THEMES.iter().enumerate().map(|(ix, choice)| {
-                        let swatch = |color| div().size(px(12.)).rounded_full().bg(color);
-                        div()
-                            .id(choice.id)
-                            .flex()
-                            .h(px(30.))
-                            .items_center()
-                            .gap_2()
-                            .px_2()
-                            .rounded(px(3.))
-                            .cursor_pointer()
-                            .when(choice.id == theme::active().id, |row| {
-                                row.bg(ui.list_active).text_color(ui.list_active_fg)
-                            })
-                            .hover(|style| style.bg(ui.surface_hover))
-                            .child(swatch(choice.ui.app))
-                            .child(swatch(choice.ui.accent))
-                            .child(choice.name)
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                theme::set(ix);
-                                // Cached panes hold the old colors.
-                                window.refresh();
-                                this.close_modal(window, cx);
-                            }))
-                    })),
-                None,
-                false,
-                None,
-            ),
-        };
-        let button = |id: &'static str, text: &str, primary: bool| {
-            div()
-                .id(id)
-                .flex()
-                .h(px(28.))
-                .px_3()
-                .items_center()
-                .rounded(px(3.))
-                .cursor_pointer()
-                .map(|button| {
-                    if primary {
-                        button
-                            .bg(ui.accent)
-                            .text_color(ui.accent_fg)
-                            .hover(|style| style.bg(ui.accent_hover))
-                    } else {
-                        button.hover(|style| style.bg(ui.surface_hover))
-                    }
-                })
-                .child(text.to_string())
-        };
-        let dialog = div()
-            .occlude()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .w(px(440.))
-            .p_4()
-            .rounded(px(6.))
-            .bg(ui.surface)
-            .border_1()
-            .border_color(ui.line)
-            .shadow_lg()
-            .child(
-                div()
-                    .text_size(px(13.))
-                    .text_color(ui.fg)
-                    .child(title.to_string()),
-            )
-            .child(
-                body.flex()
-                    .flex_col()
-                    .when(confirm.is_some(), |body| body.gap_2()),
-            )
-            .children(error.map(|error| div().text_color(ui.danger_text).child(error)))
-            .child(
-                div()
-                    .flex()
-                    .justify_end()
-                    .gap_2()
-                    .child(
-                        button("cancel", "Cancel", false).on_click(
-                            cx.listener(|this, _, window, cx| this.close_modal(window, cx)),
-                        ),
-                    )
-                    .children(confirm.map(|text| {
-                        button("confirm", if busy { "Working..." } else { text }, true).on_click(
-                            cx.listener(|this, _, window, cx| this.submit_modal(window, cx)),
-                        )
-                    })),
-            );
-        Some(
-            deferred(
-                div()
-                    .id("backdrop")
-                    .occlude()
-                    .absolute()
-                    .size_full()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .bg(theme::tint(0x000000, 0x80))
-                    .text_size(px(12.))
-                    .text_color(ui.fg_secondary)
-                    .child(dialog),
-            )
-            .into_any_element(),
-        )
     }
 }
 
 fn new_project(path: String) -> Project {
     Project {
-        id: path.clone(),
-        name: store::base_name(&path).to_string(),
+        id: new_id("proj"),
+        name: persist::base_name(&path).to_string(),
         path,
         emoji: None,
     }
 }
 
-fn cycle(at: usize, delta: isize, count: usize) -> Option<usize> {
-    (count > 0).then(|| (at as isize + delta).rem_euclid(count as isize) as usize)
+fn clamp_font(size: f32) -> f32 {
+    size.round().clamp(8., 32.)
+}
+
+fn clamp_sidebar(width: f32) -> f32 {
+    width.round().clamp(SIDEBAR_RANGE.0, SIDEBAR_RANGE.1)
+}
+
+/// The next of `count` items, wrapping around; `None` when there is nowhere to go.
+/// From outside the list, enters at the near end.
+fn cycle(at: Option<usize>, delta: isize, count: usize) -> Option<usize> {
+    let at = match at {
+        Some(at) => at as isize + delta,
+        None if delta > 0 => 0,
+        None => -1,
+    };
+    (count > 1).then(|| at.rem_euclid(count as isize) as usize)
 }
 
 impl Render for Workspace {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let ui = theme::ui();
         let row = |height: f32| {
             StyleRefinement::default()
@@ -1346,44 +1341,12 @@ impl Render for Workspace {
         let content = match (&self.git, self.active_tab()) {
             (Some(panel), _) => panel.clone().into_any_element(),
             (None, Some(tab)) => tab.clone().into_any_element(),
-            (None, None) => {
-                let (text, action) = if self.current.is_empty() {
-                    ("You have not yet opened a project folder.", "Open Folder")
-                } else {
-                    ("No terminal tabs open in this workspace.", "New terminal")
-                };
-                div()
-                    .size_full()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .justify_center()
-                    .gap_3()
-                    .text_size(px(12.))
-                    .text_color(ui.fg_muted)
-                    .child(icon("terminal", 32., ui.fg_muted))
-                    .child(text)
-                    .child(
-                        div()
-                            .id("empty-action")
-                            .px_3()
-                            .py(px(6.))
-                            .rounded(px(3.))
-                            .cursor_pointer()
-                            .bg(ui.accent)
-                            .text_color(ui.accent_fg)
-                            .child(action)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                if this.current.is_empty() {
-                                    this.add_project(window, cx);
-                                } else {
-                                    this.open_tab(window, cx);
-                                }
-                            })),
-                    )
-                    .into_any_element()
-            }
+            (None, None) => self.render_empty(cx),
         };
+        let opened = !self.current.is_empty();
+        let sidebar = self
+            .sidebar_width
+            .min((f32::from(window.viewport_size().width) * 0.48).round());
         let panes = &self.panes;
         self.with_commands(div().id("workspace"), cx)
             .size_full()
@@ -1392,13 +1355,10 @@ impl Render for Workspace {
             .bg(ui.app)
             .text_color(ui.fg)
             .track_focus(&self.focus)
-            .on_key_down(cx.listener(Self::on_key_down))
             .on_drag_move(
                 cx.listener(|this, drag: &DragMoveEvent<SidebarEdge>, _, cx| {
                     let width = f32::from(drag.event.position.x) - ACTIVITY_BAR;
-                    let max = f32::from(drag.bounds.size.width) * 0.48;
-                    this.sidebar_width = width.clamp(180., max.max(180.));
-                    cx.notify();
+                    this.set_sidebar_width(width, cx);
                 }),
             )
             .child(panes.title.clone().cached(row(35.)))
@@ -1409,7 +1369,7 @@ impl Render for Workspace {
                     .min_h_0()
                     .child(panes.activity.clone().cached(column(ACTIVITY_BAR)))
                     .when(self.sidebar_open, |body| {
-                        body.child(panes.sidebar.clone().cached(column(self.sidebar_width)))
+                        body.child(panes.sidebar.clone().cached(column(sidebar)))
                     })
                     .child(
                         div()
@@ -1418,27 +1378,25 @@ impl Render for Workspace {
                             .flex_col()
                             .flex_1()
                             .min_w_0()
-                            .child(panes.tabs.clone().cached(row(35.)))
+                            .when(opened, |main| {
+                                main.child(panes.tabs.clone().cached(row(35.)))
+                            })
                             .child(div().flex_1().min_h_0().child(content))
-                            .children(self.toast.as_ref().map(|(text, _)| {
-                                div()
-                                    .absolute()
-                                    .bottom_4()
-                                    .right_4()
-                                    .max_w(px(420.))
-                                    .px_3()
-                                    .py_2()
-                                    .rounded(px(4.))
-                                    .bg(ui.surface)
-                                    .border_1()
-                                    .border_color(ui.line)
-                                    .text_size(px(12.))
-                                    .child(text.clone())
-                            })),
+                            .children(self.render_toast()),
                     ),
             )
             .child(panes.status.clone().cached(row(30.)))
-            .children(self.render_modal(cx))
+            .children(self.render_popups(cx))
+            .children(self.modal.as_ref().map(|modal| {
+                let escape = cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                    if event.keystroke.key == "escape" {
+                        cx.stop_propagation();
+                        this.close_modal(window, cx);
+                    }
+                });
+                let layer = div().absolute().top_0().left_0().size_full();
+                deferred(layer.on_key_down(escape).child(modal.view())).with_priority(2)
+            }))
     }
 }
 

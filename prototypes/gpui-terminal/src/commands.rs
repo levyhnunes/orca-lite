@@ -1,6 +1,7 @@
-//! Every command of the app: its shortcut on each system and its place in the menu bar.
-//! Shortcuts shared with the Tauri app keep the defaults of `src/lib/shortcuts.ts`.
+//! Every command of the app and its place in the menu bar. The configurable shortcuts are
+//! in `shortcuts.rs`; the ones here are fixed.
 
+use crate::shortcuts::{self, Keybindings};
 use gpui::{actions, Action, App, KeyBinding, Menu, MenuItem, OsAction, OsMenu, SystemMenuType};
 
 actions!(
@@ -21,7 +22,11 @@ actions!(
         ZoomOut,
         ZoomReset,
         ChooseTheme,
+        FilterProjects,
+        ShowShortcuts,
+        ConfigureHooks,
         Copy,
+        Cut,
         Paste,
         SelectAll,
         ClearTerminal,
@@ -41,40 +46,23 @@ actions!(
 pub struct SelectTab(pub usize);
 
 pub const MAC: bool = cfg!(target_os = "macos");
-pub const GIT_HINT: &str = if MAC { "⇧⌘G" } else { "Ctrl+Shift+G" };
 
 /// Key context of the window while no dialog is open.
 pub const WORKSPACE: &str = "Workspace";
 
-fn bindings() -> Vec<KeyBinding> {
+fn fixed_bindings() -> Vec<KeyBinding> {
     let mut all = Vec::new();
     // `mac` and `other` may list alternatives, separated by spaces.
     macro_rules! bind {
-        ($context:expr; $($action:expr => $mac:literal, $other:literal;)*) => {$(
+        ($($action:expr => $mac:literal, $other:literal;)*) => {$(
             for keys in (if MAC { $mac } else { $other }).split_whitespace() {
-                all.push(KeyBinding::new(keys, $action, $context));
+                all.push(KeyBinding::new(keys, $action, None));
             }
         )*};
     }
-    bind! { Some(WORKSPACE);
-        NewTab => "cmd-t", "ctrl-shift-t";
-        CloseTab => "cmd-w", "ctrl-shift-w";
-        // The bracket keys report the shifted character on some layouts.
-        PrevTab => "cmd-shift-[ cmd-{ cmd-[ ctrl-shift-tab", "ctrl-shift-[ ctrl-{ ctrl-shift-tab";
-        NextTab => "cmd-shift-] cmd-} cmd-] ctrl-tab", "ctrl-shift-] ctrl-} ctrl-tab";
-        PrevWorktree => "cmd-alt-up", "ctrl-alt-up";
-        NextWorktree => "cmd-alt-down", "ctrl-alt-down";
-        PrevProject => "cmd-shift-up", "ctrl-shift-up";
-        NextProject => "cmd-shift-down", "ctrl-shift-down";
-        AddProject => "cmd-o", "ctrl-shift-o";
-        ToggleGit => "cmd-shift-g", "ctrl-shift-g";
-        ToggleSidebar => "cmd-b", "ctrl-shift-b";
-        ZoomIn => "cmd-= cmd-+", "ctrl-= ctrl-+";
-        ZoomOut => "cmd--", "ctrl--";
-        ZoomReset => "cmd-0", "ctrl-0";
-    }
-    bind! { None;
+    bind! {
         Copy => "cmd-c", "ctrl-shift-c ctrl-insert";
+        Cut => "cmd-x", "shift-delete";
         Paste => "cmd-v", "ctrl-shift-v shift-insert";
         SelectAll => "cmd-a", "ctrl-shift-a";
         ClearTerminal => "cmd-k", "ctrl-shift-k";
@@ -112,6 +100,9 @@ fn menus() -> Vec<Menu> {
                 menu_type: SystemMenuType::Services,
             }),
             MenuItem::separator(),
+            MenuItem::action("Keyboard Shortcuts...", ShowShortcuts),
+            MenuItem::action("Agent Hooks...", ConfigureHooks),
+            MenuItem::separator(),
             MenuItem::action("Hide Orca Lite", Hide),
             MenuItem::action("Hide Others", HideOthers),
             MenuItem::action("Show All", ShowAll),
@@ -126,6 +117,7 @@ fn menus() -> Vec<Menu> {
             MenuItem::action("Close Window", CloseWindow),
         ]),
         Menu::new("Edit").items([
+            MenuItem::os_action("Cut", Cut, OsAction::Cut),
             MenuItem::os_action("Copy", Copy, OsAction::Copy),
             MenuItem::os_action("Paste", Paste, OsAction::Paste),
             MenuItem::os_action("Select All", SelectAll, OsAction::SelectAll),
@@ -135,6 +127,7 @@ fn menus() -> Vec<Menu> {
         Menu::new("View").items([
             MenuItem::action("Toggle Sidebar", ToggleSidebar),
             MenuItem::action("Source Control", ToggleGit),
+            MenuItem::action("Filter Projects...", FilterProjects),
             MenuItem::action("Color Theme...", ChooseTheme),
             MenuItem::separator(),
             MenuItem::action("Zoom In", ZoomIn),
@@ -158,33 +151,23 @@ fn menus() -> Vec<Menu> {
     ]
 }
 
-/// Registers shortcuts, app-wide commands and, on macOS, the menu bar.
-pub fn init(cx: &mut App) {
-    cx.bind_keys(bindings());
-    cx.on_action(|_: &Quit, cx| cx.quit());
-    cx.on_action(|_: &Hide, cx| cx.hide());
-    cx.on_action(|_: &HideOthers, cx| cx.hide_other_apps());
-    cx.on_action(|_: &ShowAll, cx| cx.unhide_other_apps());
+/// Puts the shortcuts in force, replacing the previous ones.
+pub fn bind(overrides: &Keybindings, cx: &mut App) {
+    cx.clear_key_bindings();
+    cx.bind_keys(fixed_bindings());
+    let custom = shortcuts::bindings(overrides, cx);
+    cx.bind_keys(custom);
     if MAC {
+        // Menu items copy their keys when the menu is built.
         cx.set_menus(menus());
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::collections::HashSet;
-
-    #[test]
-    fn every_shortcut_runs_one_command() {
-        let mut seen = HashSet::new();
-        for binding in bindings() {
-            let keys: Vec<_> = binding
-                .keystrokes()
-                .iter()
-                .map(|k| format!("{:?} {}", k.modifiers(), k.key()))
-                .collect();
-            assert!(seen.insert(keys.clone()), "{keys:?} is bound twice");
-        }
-    }
+/// Registers app-wide commands, the default shortcuts and, on macOS, the menu bar.
+pub fn init(cx: &mut App) {
+    cx.on_action(|_: &Quit, cx| cx.quit());
+    cx.on_action(|_: &Hide, cx| cx.hide());
+    cx.on_action(|_: &HideOthers, cx| cx.hide_other_apps());
+    cx.on_action(|_: &ShowAll, cx| cx.unhide_other_apps());
+    bind(&Keybindings::new(), cx);
 }

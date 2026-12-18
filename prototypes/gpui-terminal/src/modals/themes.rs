@@ -1,0 +1,330 @@
+//! Color theme, explorer spacing and the terminal's palette.
+
+use super::{closer, on_workspace};
+use crate::{
+    icons::icon,
+    theme::{self, Theme},
+    ui::{self, Kind},
+    workspace::Workspace,
+};
+use gpui::{
+    div, prelude::*, px, rgb, App, Context, Div, FocusHandle, Focusable, FontWeight, Rgba,
+    Stateful, WeakEntity, Window,
+};
+
+pub struct Themes {
+    workspace: WeakEntity<Workspace>,
+    focus: FocusHandle,
+}
+
+impl Focusable for Themes {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+/// A tiny drawing of the window in a theme's colors.
+fn preview(choice: &Theme) -> Div {
+    let ui = &choice.ui;
+    let terminal = rgb(choice.terminal().background);
+    let text = rgb(choice.terminal().foreground);
+    let bar = |width: f32, color: Rgba, alpha: f32| {
+        div()
+            .flex_none()
+            .h(px(4.))
+            .w(px(width))
+            .bg(color.opacity(alpha))
+    };
+    let column = |width: f32| {
+        div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .gap_1()
+            .w(px(width))
+            .border_r_1()
+            .border_color(ui.line_subtle)
+    };
+    div()
+        .flex()
+        .flex_col()
+        .flex_none()
+        .h(px(68.))
+        .overflow_hidden()
+        .rounded_t(px(3.))
+        .bg(terminal)
+        .border_b_1()
+        .border_color(ui.line)
+        .child(
+            div()
+                .flex()
+                .flex_none()
+                .h(px(10.))
+                .items_center()
+                .justify_center()
+                .bg(ui.titlebar)
+                .border_b_1()
+                .border_color(ui.line_subtle)
+                .child(bar(40., ui.fg, 0.2)),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_1()
+                .min_h_0()
+                .child(
+                    column(10.)
+                        .items_center()
+                        .pt_1()
+                        .bg(ui.activitybar)
+                        .child(bar(4., ui.accent, 1.))
+                        .child(bar(4., ui.fg, 0.3)),
+                )
+                .child(
+                    column(36.)
+                        .p(px(6.))
+                        .bg(ui.sidebar)
+                        .child(bar(24., ui.list_active, 1.))
+                        .child(bar(19., ui.fg, 0.35))
+                        .child(bar(14., ui.fg, 0.2)),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .child(
+                            div()
+                                .flex()
+                                .h(px(12.))
+                                .bg(ui.tab_inactive)
+                                .border_b_1()
+                                .border_color(ui.line_subtle)
+                                .child(
+                                    div()
+                                        .flex()
+                                        .w(px(36.))
+                                        .items_center()
+                                        .px_1()
+                                        .border_t_1()
+                                        .border_color(ui.accent)
+                                        .bg(terminal)
+                                        .child(bar(20., ui.fg, 0.65)),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .w(px(28.))
+                                        .items_center()
+                                        .px_1()
+                                        .child(bar(16., ui.fg, 0.25)),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .flex_1()
+                                .justify_center()
+                                .gap_1()
+                                .px_2()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .gap_1()
+                                        .child(bar(8., ui.accent_icon, 1.))
+                                        .child(bar(40., text, 0.75)),
+                                )
+                                .child(bar(56., text, 0.35)),
+                        ),
+                ),
+        )
+        .child(
+            div()
+                .flex_none()
+                .h(px(8.))
+                .bg(ui.statusbar)
+                .border_t_1()
+                .border_color(ui.line_subtle)
+                .child(div().h_full().w(px(16.)).bg(ui.badge_bg)),
+        )
+}
+
+impl Themes {
+    pub fn new(workspace: WeakEntity<Workspace>, cx: &mut Context<Self>) -> Self {
+        Self {
+            workspace,
+            focus: cx.focus_handle(),
+        }
+    }
+
+    /// Cached panes hold the old colors, so everything is drawn again.
+    fn repaint(&self, window: &mut Window, cx: &mut Context<Self>) {
+        on_workspace(&self.workspace, cx, |_, _| {});
+        window.refresh();
+    }
+
+    fn choice(&self, ix: usize, choice: &'static Theme, cx: &mut Context<Self>) -> Stateful<Div> {
+        let ui = theme::ui();
+        let active = choice.id == theme::active().id;
+        div()
+            .id(choice.id)
+            .flex()
+            .flex_col()
+            .rounded(px(4.))
+            .border_1()
+            .cursor_pointer()
+            .map(|card| {
+                if active {
+                    card.border_color(ui.accent).bg(ui.accent_soft)
+                } else {
+                    card.border_color(ui.line)
+                        .bg(ui.input.opacity(0.6))
+                        .hover(|style| style.border_color(ui.line_strong).bg(ui.surface_hover))
+                }
+            })
+            .child(preview(choice))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px(px(10.))
+                    .py(px(7.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .truncate()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(ui.fg)
+                                    .child(choice.name),
+                            )
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(10.))
+                                    .text_color(ui.fg_muted)
+                                    .child(choice.description),
+                            ),
+                    )
+                    .when(active, |row| {
+                        row.child(
+                            div()
+                                .flex()
+                                .flex_none()
+                                .size(px(16.))
+                                .items_center()
+                                .justify_center()
+                                .rounded(px(2.))
+                                .bg(ui.accent)
+                                .child(icon("check", 12., ui.accent_fg)),
+                        )
+                    }),
+            )
+            .on_click(cx.listener(move |this, _, window, cx| {
+                theme::set(ix);
+                this.repaint(window, cx);
+            }))
+    }
+}
+
+impl Render for Themes {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let ui = theme::ui();
+        let close = closer(&self.workspace);
+        let workspace = self.workspace.upgrade();
+        let comfortable = workspace.is_some_and(|workspace| workspace.read(cx).comfortable);
+        let choices: Vec<_> = theme::THEMES
+            .iter()
+            .enumerate()
+            .map(|(ix, choice)| self.choice(ix, choice, cx))
+            .collect();
+        let spacings = [
+            ("compact", "Compact", "rows-3", false),
+            ("comfortable", "Comfortable", "rows-2", true),
+        ];
+        let spacings = spacings.map(|(id, label, name, value)| {
+            let color = if value == comfortable {
+                ui.accent_fg
+            } else {
+                ui.fg_muted
+            };
+            div()
+                .id(id)
+                .flex()
+                .items_center()
+                .gap_1()
+                .px_2()
+                .py(px(3.))
+                .rounded(px(3.))
+                .cursor_pointer()
+                .font_weight(FontWeight::MEDIUM)
+                .text_size(px(11.))
+                .text_color(color)
+                .when(value == comfortable, |button| button.bg(ui.accent))
+                .child(icon(name, 12., color))
+                .child(label)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    on_workspace(&this.workspace, cx, |w, _| w.comfortable = value);
+                }))
+        });
+        let body = div()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .child(div().grid().grid_cols(2).gap(px(10.)).children(choices))
+            .child(
+                ui::card()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .child(ui::setting(
+                        "Explorer spacing",
+                        "Choose tighter rows or extra breathing room in the sidebar.",
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_none()
+                            .p(px(2.))
+                            .rounded(px(4.))
+                            .border_1()
+                            .border_color(ui.line)
+                            .bg(ui.surface)
+                            .children(spacings),
+                    ),
+            )
+            .child(
+                ui::card()
+                    .id("native-terminal")
+                    .flex()
+                    .gap(px(10.))
+                    .cursor_pointer()
+                    .hover(|style| style.border_color(ui.line))
+                    .child(ui::checkbox(theme::native_terminal()))
+                    .child(ui::setting(
+                        "Use native terminal default",
+                        "Keeps the terminal in its default palette instead of following the workbench color theme.",
+                    ))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        theme::set_native_terminal(!theme::native_terminal());
+                        this.repaint(window, cx);
+                    })),
+            )
+            .child(div().flex().justify_end().child({
+                let close = close.clone();
+                ui::button("close", "Close", Kind::Plain, true)
+                    .on_click(move |_, window, cx| close(window, cx))
+            }));
+        div().size_full().track_focus(&self.focus).child(ui::dialog(
+            "Color Theme",
+            icon("palette", 16., ui.accent_icon),
+            448.,
+            body,
+            close,
+        ))
+    }
+}

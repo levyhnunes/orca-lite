@@ -6,7 +6,9 @@ use gpui::{
     WindowOptions,
 };
 use orca_lite_gpui_proto::{
-    commands, store,
+    commands,
+    host::Services,
+    persist,
     workspace::{bench_tabs, run_bench, TabSpec, Workspace},
 };
 use std::path::PathBuf;
@@ -28,13 +30,16 @@ fn main() {
         });
     }
     let bench = bench_tabs();
-    let state = store::load().unwrap_or_else(|error| {
+    let (data, home) = (persist::data_dir(), persist::home_dir());
+    let state = persist::load(&data).unwrap_or_else(|error| {
         eprintln!("{error}");
-        store::State::default()
+        Default::default()
     });
+    let services = Services::start(&data, &home);
 
     gpui_platform::application().run(move |cx: &mut App| {
         commands::init(cx);
+        cx.set_app_identity("dev.arcadesunlabs.orca-lite.gpui", "Orca Lite");
         let options = WindowOptions {
             window_min_size: Some(size(px(820.), px(520.))),
             window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
@@ -65,7 +70,7 @@ fn main() {
         };
         cx.on_window_closed(|cx, _| cx.quit()).detach();
         let opened = cx.open_window(options, move |window, cx| {
-            let workspace = cx.new(|cx| Workspace::new(state, tabs, window, cx));
+            let workspace = cx.new(|cx| Workspace::new(services, state, tabs, window, cx));
             if let Some(tabs) = bench {
                 run_bench(tabs, workspace.clone(), window, cx);
             }

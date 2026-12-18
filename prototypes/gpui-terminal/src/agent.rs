@@ -1,16 +1,15 @@
-//! Reduced port of `src/lib/agentSignals.ts`: just the terminal-signal fallback
-//! (OSC 9 / OSC 777 / title spinner / bell), enough to show the signals still work.
+//! Port of `src/lib/agentSignals.ts`: what the agent in a tab is doing, from its hooks or,
+//! without them, from terminal signals (OSC 9, OSC 777, title spinner, bell).
 
+pub use crate::agent_hooks::{AgentStatus, AgentStatusEvent, AgentStatusReason};
 use crate::osc::Osc;
+use std::time::{Duration, Instant};
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum AgentStatus {
-    #[default]
-    Idle,
-    Working,
-    Waiting,
-    Done,
-}
+/// A bell this soon after a key is the shell's own (tab completion, empty backspace).
+const BELL_USER_INPUT_GRACE: Duration = Duration::from_millis(1500);
+/// A spinner shorter than this was not work worth announcing.
+const SPINNER_MIN_WORK: Duration = Duration::from_millis(800);
+const MAX_MESSAGE_CHARS: usize = 120;
 
 const WAITING_KEYWORDS: &[&str] = &[
     "permission",
@@ -28,72 +27,223 @@ const WAITING_KEYWORDS: &[&str] = &[
     "aprova",
 ];
 
-fn classify(text: &str) -> AgentStatus {
-    let lower = text.to_lowercase();
-    if WAITING_KEYWORDS
-        .iter()
-        .any(|keyword| lower.contains(keyword))
-    {
-        AgentStatus::Waiting
-    } else {
-        AgentStatus::Done
-    }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Source {
+    Hook,
+    Terminal,
 }
 
-#[derive(Default)]
-pub struct AgentTracker {
+/// What a badge shows; a tab without one is idle.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AgentState {
     pub status: AgentStatus,
-    spinning: bool,
+    pub source: Source,
+    pub reason: Option<AgentStatusReason>,
+    pub agent: Option<String>,
+    pub message: Option<String>,
 }
 
-impl AgentTracker {
-    pub fn on_osc(&mut self, osc: &Osc) {
-        let next = match osc {
-            Osc::Osc9(data) => match data.strip_prefix("4;") {
-                Some(progress) => match progress.split(';').next() {
-                    Some("1" | "3") => AgentStatus::Working,
-                    Some("2" | "4") => AgentStatus::Waiting,
-                    Some("0") if self.status == AgentStatus::Working => AgentStatus::Done,
-                    Some("0") => AgentStatus::Idle,
-                    _ => return,
-                },
-                None if data.is_empty() => return,
-                None => classify(data),
-            },
-            Osc::Osc777(data) => match data.strip_prefix("notify;") {
-                Some(text) => classify(text),
-                None => return,
-            },
-        };
-        self.status = next;
-    }
-
-    pub fn on_title(&mut self, title: &str) {
-        let spinning = title
-            .chars()
-            .any(|c| ('\u{2801}'..='\u{28ff}').contains(&c));
-        if spinning != self.spinning {
-            self.spinning = spinning;
-            self.status = if spinning {
-                AgentStatus::Working
-            } else {
-                AgentStatus::Done
-            };
+impl AgentState {
+    fn terminal(status: AgentStatus) -> Self {
+        Self {
+            status,
+            source: Source::Terminal,
+            reason: None,
+            agent: None,
+            message: None,
         }
     }
+}
 
-    pub fn on_background_bell(&mut self) {
-        self.status = if self.spinning {
+/// Waiting beats working beats done.
+pub fn urgency(status: AgentStatus) -> u8 {
+    match status {
+        AgentStatus::Idle => 0,
+        AgentStatus::Done => 1,
+        AgentStatus::Working => 2,
+        AgentStatus::Waiting => 3,
+    }
+}
+
+fn compact(raw: &str) -> Option<String> {
+    let text = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    match text.char_indices().nth(MAX_MESSAGE_CHARS) {
+        _ if text.is_empty() => None,
+        Some((end, _)) => Some(format!("{}…", &text[..end])),
+        None => Some(text),
+    }
+}
+
+fn classify(text: &str) -> AgentState {
+    let message = compact(text);
+    let lower = message.as_deref().unwrap_or_default().to_lowercase();
+    let waiting = WAITING_KEYWORDS.iter().any(|word| lower.contains(word));
+    AgentState {
+        message,
+        ..AgentState::terminal(if waiting {
             AgentStatus::Waiting
         } else {
             AgentStatus::Done
-        };
+        })
+    }
+}
+
+/// One shell's agent. Every method returns whether `state` changed.
+#[derive(Default)]
+pub struct AgentTracker {
+    state: Option<AgentState>,
+    /// When the state last changed.
+    since: Option<Instant>,
+    /// Hooks know better: once they speak, terminal signals are ignored.
+    hooked: bool,
+    working_since: Option<Instant>,
+    spinning: bool,
+    last_key: Option<Instant>,
+}
+
+impl AgentTracker {
+    pub fn state(&self) -> Option<&AgentState> {
+        self.state.as_ref()
     }
 
-    pub fn on_user_key(&mut self) {
-        if matches!(self.status, AgentStatus::Done | AgentStatus::Waiting) {
-            self.status = AgentStatus::Idle;
+    pub fn status(&self) -> AgentStatus {
+        self.state
+            .as_ref()
+            .map_or(AgentStatus::Idle, |state| state.status)
+    }
+
+    pub fn since(&self) -> Option<Instant> {
+        self.since
+    }
+
+    fn set(&mut self, next: Option<AgentState>) -> bool {
+        let next = next.filter(|state| state.status != AgentStatus::Idle);
+        let changed = self.state != next;
+        if changed {
+            self.state = next;
+            self.since = Some(Instant::now());
         }
+        changed
+    }
+
+    pub fn on_hook(&mut self, event: &AgentStatusEvent) -> bool {
+        if event.status == AgentStatus::Idle {
+            return self.reset();
+        }
+        self.hooked = true;
+        self.set(Some(AgentState {
+            status: event.status,
+            source: Source::Hook,
+            reason: event.reason,
+            agent: event.agent_name.clone(),
+            message: event.message.clone(),
+        }))
+    }
+
+    pub fn on_osc(&mut self, osc: &Osc) -> bool {
+        if self.hooked {
+            return false;
+        }
+        let next = match osc {
+            Osc::Osc9(data) => match data.strip_prefix("4;") {
+                Some(progress) => AgentState::terminal(match progress.split(';').next() {
+                    Some("1" | "3") => AgentStatus::Working,
+                    Some("2" | "4") => AgentStatus::Waiting,
+                    Some("0") if self.working_since.is_some() => AgentStatus::Done,
+                    Some("0") => AgentStatus::Idle,
+                    _ => return false,
+                }),
+                None if data.is_empty() => return false,
+                None => classify(data),
+            },
+            Osc::Osc777(data) => {
+                let Some(rest) = data.strip_prefix("notify;") else {
+                    return false;
+                };
+                let (title, body) = rest.split_once(';').unwrap_or((rest, ""));
+                let parts = [title.trim(), body.trim()];
+                let parts: Vec<_> = parts.into_iter().filter(|part| !part.is_empty()).collect();
+                if parts.is_empty() {
+                    return false;
+                }
+                classify(&parts.join(" — "))
+            }
+        };
+        let error = matches!(osc, Osc::Osc9(data) if data.split(';').nth(1) == Some("2") && data.starts_with("4;"));
+        self.working_since = match next.status {
+            AgentStatus::Working => self.working_since.or(Some(Instant::now())),
+            _ => None,
+        };
+        self.set(Some(AgentState {
+            reason: error.then_some(AgentStatusReason::Error),
+            ..next
+        }))
+    }
+
+    pub fn on_title(&mut self, title: &str) -> bool {
+        if self.hooked {
+            return false;
+        }
+        let spinning = title
+            .chars()
+            .any(|c| ('\u{2801}'..='\u{28ff}').contains(&c));
+        if spinning == self.spinning {
+            return false;
+        }
+        self.spinning = spinning;
+        let status = if spinning {
+            self.working_since.get_or_insert_with(Instant::now);
+            AgentStatus::Working
+        } else {
+            match self.working_since.take() {
+                Some(since) if since.elapsed() >= SPINNER_MIN_WORK => AgentStatus::Done,
+                _ => AgentStatus::Idle,
+            }
+        };
+        self.set(Some(AgentState::terminal(status)))
+    }
+
+    pub fn on_bell(&mut self, visible: bool) -> bool {
+        let just_typed = self
+            .last_key
+            .is_some_and(|at| at.elapsed() < BELL_USER_INPUT_GRACE);
+        if self.hooked || visible && just_typed {
+            return false;
+        }
+        self.set(Some(AgentState::terminal(
+            if self.spinning || self.working_since.is_some() {
+                AgentStatus::Waiting
+            } else {
+                AgentStatus::Done
+            },
+        )))
+    }
+
+    /// `interrupt` is Esc or Ctrl+C: agents send no hook when a turn is interrupted or a
+    /// permission denied, which would leave the badge stuck until the next prompt.
+    pub fn on_key(&mut self, enter: bool, interrupt: bool) -> bool {
+        self.last_key = Some(Instant::now());
+        let dismissed =
+            self.state
+                .as_ref()
+                .is_some_and(|state| match (state.status, state.source) {
+                    (AgentStatus::Done, _) => true,
+                    (_, Source::Hook) => interrupt,
+                    (AgentStatus::Waiting, Source::Terminal) => enter,
+                    _ => false,
+                });
+        dismissed && self.set(None)
+    }
+
+    pub fn dismiss_done(&mut self) -> bool {
+        self.status() == AgentStatus::Done && self.set(None)
+    }
+
+    pub fn reset(&mut self) -> bool {
+        self.hooked = false;
+        self.working_since = None;
+        self.spinning = false;
+        self.set(None)
     }
 }
 
@@ -101,30 +251,88 @@ impl AgentTracker {
 mod tests {
     use super::*;
 
+    fn hook(status: AgentStatus) -> AgentStatusEvent {
+        AgentStatusEvent {
+            tab_id: "term_1".into(),
+            pty_id: None,
+            status,
+            reason: None,
+            agent_name: Some("Claude Code".into()),
+            message: None,
+        }
+    }
+
     #[test]
     fn progress_then_clear_is_done() {
         let mut tracker = AgentTracker::default();
-        tracker.on_osc(&Osc::Osc9("4;3".into()));
-        assert_eq!(tracker.status, AgentStatus::Working);
-        tracker.on_osc(&Osc::Osc9("4;0".into()));
-        assert_eq!(tracker.status, AgentStatus::Done);
+        assert!(!tracker.on_osc(&Osc::Osc9("4;0".into())));
+        assert!(tracker.on_osc(&Osc::Osc9("4;3".into())));
+        assert_eq!(tracker.status(), AgentStatus::Working);
+        assert!(tracker.on_osc(&Osc::Osc9("4;0".into())));
+        assert_eq!(tracker.status(), AgentStatus::Done);
+        assert!(tracker.on_osc(&Osc::Osc9("4;2".into())));
+        assert_eq!(
+            tracker.state().unwrap().reason,
+            Some(AgentStatusReason::Error)
+        );
     }
 
     #[test]
     fn notifications_are_classified() {
         let mut tracker = AgentTracker::default();
-        tracker.on_osc(&Osc::Osc777("notify;Claude;needs your permission".into()));
-        assert_eq!(tracker.status, AgentStatus::Waiting);
+        tracker.on_osc(&Osc::Osc777("notify;Claude;needs  your permission".into()));
+        let state = tracker.state().unwrap();
+        assert_eq!(state.status, AgentStatus::Waiting);
+        assert_eq!(
+            state.message.as_deref(),
+            Some("Claude — needs your permission")
+        );
         tracker.on_osc(&Osc::Osc9("Build finished".into()));
-        assert_eq!(tracker.status, AgentStatus::Done);
+        assert_eq!(tracker.status(), AgentStatus::Done);
+        tracker.on_osc(&Osc::Osc9("é".repeat(200)));
+        let message = tracker.state().unwrap().message.clone().unwrap();
+        assert_eq!(message.chars().count(), MAX_MESSAGE_CHARS + 1);
     }
 
     #[test]
-    fn title_spinner_toggles_working() {
+    fn a_short_spinner_is_not_work() {
         let mut tracker = AgentTracker::default();
+        assert!(tracker.on_title("\u{280b} thinking"));
+        assert_eq!(tracker.status(), AgentStatus::Working);
+        assert!(!tracker.on_title("\u{2819} thinking"));
+        assert!(tracker.on_title("zsh"));
+        assert_eq!(tracker.status(), AgentStatus::Idle);
         tracker.on_title("\u{280b} thinking");
-        assert_eq!(tracker.status, AgentStatus::Working);
+        tracker.working_since = Instant::now().checked_sub(SPINNER_MIN_WORK);
         tracker.on_title("zsh");
-        assert_eq!(tracker.status, AgentStatus::Done);
+        assert_eq!(tracker.status(), AgentStatus::Done);
+    }
+
+    #[test]
+    fn hooks_silence_terminal_signals_until_the_session_ends() {
+        let mut tracker = AgentTracker::default();
+        assert!(tracker.on_hook(&hook(AgentStatus::Working)));
+        assert!(!tracker.on_title("\u{280b}") && !tracker.on_bell(false));
+        assert!(!tracker.on_osc(&Osc::Osc9("done".into())));
+        assert_eq!(tracker.status(), AgentStatus::Working);
+        assert!(tracker.on_hook(&hook(AgentStatus::Idle)));
+        assert!(tracker.on_bell(false));
+        assert_eq!(tracker.status(), AgentStatus::Done);
+    }
+
+    #[test]
+    fn keys_dismiss_what_they_answer() {
+        let mut tracker = AgentTracker::default();
+        tracker.on_hook(&hook(AgentStatus::Waiting));
+        assert!(!tracker.on_key(true, false), "a hook reports the answer");
+        assert!(tracker.on_key(false, true), "Esc denies it");
+        tracker.reset();
+        tracker.on_osc(&Osc::Osc9("needs your input".into()));
+        assert!(!tracker.on_key(false, false));
+        assert!(tracker.on_key(true, false));
+        assert!(!tracker.on_bell(true), "the shell's own bell");
+        assert!(tracker.on_bell(false));
+        assert!(tracker.dismiss_done());
+        assert!(!tracker.dismiss_done());
     }
 }

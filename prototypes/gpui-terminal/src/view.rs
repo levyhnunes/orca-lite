@@ -1,12 +1,14 @@
 //! Interaction for one terminal tab: keyboard, IME, mouse, scrolling, selection, links.
 
 use crate::{
-    agent::{AgentStatus, AgentTracker},
+    agent::{AgentState, AgentStatusEvent, AgentTracker},
     commands::{ClearTerminal, Copy, Paste, SelectAll, MAC},
     element::TerminalElement,
+    host::{new_id, Services},
     keys, links,
     session::{GridSize, Session, SessionEvent},
     theme,
+    wheel::Wheel,
 };
 use alacritty_terminal::{
     grid::{Dimensions, Scroll},
@@ -19,18 +21,11 @@ use gpui::{
     div, point, prelude::*, px, size, App, Bounds, ClipboardItem, Context, CursorStyle,
     DispatchPhase, Entity, EventEmitter, ExternalPaths, FocusHandle, InputHandler, KeyDownEvent,
     Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point,
-    ScrollDelta, ScrollEvent, SharedString, Size, Task, UTF16Selection, Window,
+    ScrollEvent, SharedString, Size, Task, UTF16Selection, Window,
 };
-use std::{
-    ops::Range,
-    path::{Path, PathBuf},
-    time::Duration,
-};
+use std::{ops::Range, path::PathBuf, sync::Arc, time::Duration};
 
 const BLINK: Duration = Duration::from_millis(530);
-/// Mouse-tracking TUIs scroll ~3 lines per wheel report (see `terminalSessions.ts`).
-const LINES_PER_REPORT: f32 = 3.;
-const MAX_REPORTS: i32 = 4;
 
 #[derive(Clone, Copy, Default)]
 pub struct Geometry {
@@ -91,10 +86,18 @@ impl Link {
     }
 }
 
-/// Emitted when something the tab strip shows (title, status) has changed.
-pub struct TabChanged;
+/// Something the rest of the window shows about a tab has changed.
+pub enum TabEvent {
+    Exited,
+    /// Carries the agent's previous state.
+    Agent(Option<AgentState>),
+}
 
 pub struct TerminalView {
+    pub id: String,
+    /// New at every spawn, so reports from an earlier shell are told apart.
+    pty: String,
+    services: Arc<Services>,
     pub session: Option<Session>,
     pub focus: FocusHandle,
     pub geometry: Geometry,
@@ -111,20 +114,24 @@ pub struct TerminalView {
     pub focused: bool,
     visible: bool,
     selecting: bool,
-    scroll_remainder: f32,
+    wheel: Wheel,
     last_report: Option<(usize, usize)>,
+    /// Set once the shell ends, with its code when known.
+    pub exit: Option<Option<u32>>,
     error: Option<SharedString>,
     _events: Option<Task<()>>,
     _blink: Task<()>,
 }
 
-impl EventEmitter<TabChanged> for TerminalView {}
+impl EventEmitter<TabEvent> for TerminalView {}
 
 impl TerminalView {
     pub fn new(
         cwd: PathBuf,
+        title: SharedString,
         family: SharedString,
         font_size: Pixels,
+        services: Arc<Services>,
         cx: &mut Context<Self>,
     ) -> Self {
         let blink = cx.spawn(async move |this, cx| loop {
@@ -141,13 +148,16 @@ impl TerminalView {
             }
         });
         Self {
+            id: new_id("term"),
+            pty: String::new(),
+            services,
             session: None,
             focus: cx.focus_handle(),
             geometry: Geometry::default(),
             cursor_on: true,
             marked: None,
             link: None,
-            title: folder_name(&cwd),
+            title,
             agent: AgentTracker::default(),
             font_size,
             family,
@@ -156,8 +166,9 @@ impl TerminalView {
             focused: false,
             visible: false,
             selecting: false,
-            scroll_remainder: 0.,
+            wheel: Wheel::default(),
             last_report: None,
+            exit: None,
             error: None,
             _events: None,
             _blink: blink,
@@ -168,10 +179,6 @@ impl TerminalView {
         self.visible = visible;
         if visible {
             self.cursor_on = true;
-            if self.agent.status == AgentStatus::Done {
-                self.agent.status = AgentStatus::Idle;
-                cx.emit(TabChanged);
-            }
             cx.notify();
         }
     }
@@ -186,10 +193,12 @@ impl TerminalView {
             session.resize(size);
             return;
         }
-        if self.error.is_some() {
+        if self.exit.is_some() {
             return;
         }
-        match Session::spawn(&self.cwd, size) {
+        self.pty = new_id("pty");
+        let env = self.services.shell_env(&self.id, &self.pty, &self.cwd);
+        match Session::spawn(&self.cwd, size, env) {
             Ok((session, mut events)) => {
                 if let Some(command) = self.prefill.take() {
                     session.write(command);
@@ -206,12 +215,45 @@ impl TerminalView {
                     }
                 }));
             }
-            Err(error) => self.error = Some(error.into()),
+            Err(error) => {
+                self.error = Some(format!("Failed to start PTY: {error}").into());
+                self.exit = Some(Some(1));
+                cx.emit(TabEvent::Exited);
+            }
         }
     }
 
+    /// Starts a new shell in the same tab.
+    pub fn restart(&mut self, cx: &mut Context<Self>) {
+        self.session = None;
+        self._events = None;
+        self.exit = None;
+        self.error = None;
+        self.link = None;
+        self.track(cx, AgentTracker::reset);
+        cx.notify();
+    }
+
+    /// Feeds the agent tracker and reports a change of state.
+    fn track(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut AgentTracker) -> bool) {
+        let before = self.agent.state().cloned();
+        if f(&mut self.agent) {
+            cx.emit(TabEvent::Agent(before));
+        }
+    }
+
+    pub fn on_hook(&mut self, event: &AgentStatusEvent, cx: &mut Context<Self>) {
+        let current = event.pty_id.as_ref().is_none_or(|pty| *pty == self.pty);
+        if current && self.session.is_some() && self.exit.is_none() {
+            self.track(cx, |agent| agent.on_hook(event));
+        }
+    }
+
+    pub fn dismiss_done(&mut self, cx: &mut Context<Self>) {
+        self.track(cx, AgentTracker::dismiss_done);
+    }
+
     fn on_event(&mut self, event: SessionEvent, cx: &mut Context<Self>) {
-        let before = self.agent.status;
         match event {
             SessionEvent::Wake => {
                 if self.visible {
@@ -220,26 +262,19 @@ impl TerminalView {
                     self.link = None;
                     cx.notify();
                 }
-                return;
             }
-            SessionEvent::Title(title) => {
-                self.agent.on_title(&title);
-                self.title = if title.is_empty() {
-                    folder_name(&self.cwd)
-                } else {
-                    title.into()
-                };
-                cx.emit(TabChanged);
-                return;
+            SessionEvent::Title(title) => self.track(cx, |agent| agent.on_title(&title)),
+            SessionEvent::Osc(osc) => self.track(cx, |agent| agent.on_osc(&osc)),
+            SessionEvent::Bell => {
+                let visible = self.visible;
+                self.track(cx, |agent| agent.on_bell(visible));
             }
-            SessionEvent::Osc(osc) => self.agent.on_osc(&osc),
-            SessionEvent::Bell if !self.visible => self.agent.on_background_bell(),
-            SessionEvent::Bell => {}
             SessionEvent::Copy(text) => cx.write_to_clipboard(ClipboardItem::new_string(text)),
-            SessionEvent::Exit => self.agent = AgentTracker::default(),
-        }
-        if before != self.agent.status {
-            cx.emit(TabChanged);
+            SessionEvent::Exit(code) => {
+                self.exit = Some(code);
+                self.track(cx, AgentTracker::reset);
+                cx.emit(TabEvent::Exited);
+            }
         }
     }
 
@@ -259,10 +294,6 @@ impl TerminalView {
         }
         session.write(bytes);
         self.cursor_on = true;
-        if self.agent.status != AgentStatus::Idle {
-            self.agent.on_user_key();
-            cx.emit(TabChanged);
-        }
         cx.notify();
     }
 
@@ -297,6 +328,8 @@ impl TerminalView {
             return cx.stop_propagation();
         }
         if let Some(bytes) = keys::to_bytes(key, self.mode()) {
+            let interrupt = key.key == "escape" || ctrl_c;
+            self.track(cx, |agent| agent.on_key(key.key == "enter", interrupt));
             let pages = match key.key.as_str() {
                 "pageup" => 1,
                 "pagedown" => -1,
@@ -345,11 +378,20 @@ impl TerminalView {
         cx.notify();
     }
 
+    /// Keeps only the line the cursor is on, moved to the top, like xterm.js's `clear()`.
     fn clear(&mut self, _: &ClearTerminal, _: &mut Window, cx: &mut Context<Self>) {
         if let Some(session) = &self.session {
-            session.term.lock().grid_mut().clear_history();
-            // Ctrl+L makes the shell redraw its prompt at the top.
-            session.write(*b"\x0c");
+            let mut term = session.term.lock();
+            term.selection = None;
+            let grid = term.grid_mut();
+            let (row, rows) = (grid.cursor.point.line, grid.screen_lines() as i32);
+            if row.0 > 0 {
+                grid.scroll_up(&(Line(0)..Line(rows)), row.0 as usize);
+                grid.cursor.point.line = Line(0);
+            }
+            grid.reset_region(Line(1)..);
+            grid.clear_history();
+            grid.scroll_display(Scroll::Bottom);
         }
         cx.notify();
     }
@@ -570,31 +612,26 @@ impl TerminalView {
     }
 
     fn on_scroll(&mut self, event: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
-        let lines = match event.delta {
-            ScrollDelta::Pixels(delta) => delta.y / self.geometry.cell.height,
-            ScrollDelta::Lines(delta) => delta.y * LINES_PER_REPORT,
-        };
-        let mode = self.mode();
-        let tracking = self.tracks_mouse(&event.modifiers);
-        if self.scroll_remainder.signum() != lines.signum() {
-            self.scroll_remainder = 0.;
+        if event.modifiers.control {
+            return;
         }
-        self.scroll_remainder += if tracking {
-            lines / LINES_PER_REPORT
-        } else {
-            lines
-        };
-        let steps = self.scroll_remainder.trunc() as i32;
-        self.scroll_remainder -= steps as f32;
+        let rows = self.session.as_ref().map_or(0, |s| s.size().rows);
+        let tracking = self.tracks_mouse(&event.modifiers);
+        let mode = self.mode();
+        let row_height = f32::from(self.geometry.cell.height);
+        let fast = event.modifiers.alt;
+        let steps = self
+            .wheel
+            .steps(event.delta, row_height, rows, tracking, fast);
         if steps == 0 {
             return;
         }
         if tracking {
             let button = if steps > 0 { 64 } else { 65 };
-            for _ in 0..steps.abs().min(MAX_REPORTS) {
+            for _ in 0..steps.abs() {
                 self.report_mouse(button, true, event.position, &event.modifiers);
             }
-        } else if mode.contains(TermMode::ALT_SCREEN | TermMode::ALTERNATE_SCROLL) {
+        } else if mode.contains(TermMode::ALT_SCREEN) {
             let prefix = if mode.contains(TermMode::APP_CURSOR) {
                 "\x1bO"
             } else {
@@ -617,12 +654,6 @@ impl TerminalView {
         }
         self.paste(&text, cx);
     }
-}
-
-fn folder_name(path: &Path) -> SharedString {
-    path.file_name().map_or("zsh".into(), |name| {
-        name.to_string_lossy().into_owned().into()
-    })
 }
 
 fn shell_escape(path: &str) -> String {
@@ -725,6 +756,7 @@ impl InputHandler for TerminalInput {
             if text.is_empty() {
                 cx.notify();
             } else {
+                view.track(cx, |agent| agent.on_key(false, false));
                 view.send(text.as_bytes().to_vec(), cx);
             }
         });

@@ -47,7 +47,9 @@ ui! {
     diff_add_gutter "--diff-add-gutter" diff_add_text "--diff-add-text"
     diff_del_bg "--diff-del-bg" diff_del_gutter "--diff-del-gutter"
     diff_del_text "--diff-del-text" diff_hunk_bg "--diff-hunk-bg"
-    diff_hunk_text "--diff-hunk-text"
+    diff_hunk_text "--diff-hunk-text" line_strong "--line-strong"
+    accent_ring "--accent-ring" badge_bg "--bg-statusbar-badge"
+    badge_hover "--bg-statusbar-badge-hover" badge_fg "--statusbar-badge-fg"
 }
 
 pub struct Terminal {
@@ -61,6 +63,7 @@ pub struct Terminal {
 pub struct Theme {
     pub id: &'static str,
     pub name: &'static str,
+    pub description: &'static str,
     pub ui: Ui,
     terminal: Terminal,
 }
@@ -105,6 +108,7 @@ pub static THEMES: LazyLock<Vec<Theme>> = LazyLock::new(|| {
             Theme {
                 id,
                 name: field("name"),
+                description: field("description"),
                 ui: Ui::parse(&vars),
                 terminal: Terminal {
                     background: opaque(background, background),
@@ -143,9 +147,18 @@ pub fn set(index: usize) {
     ACTIVE.store(index.min(THEMES.len() - 1), Ordering::Relaxed);
 }
 
+/// Keeps the terminal in xterm.js's palette, whatever the theme.
+pub fn set_native_terminal(native: bool) {
+    NATIVE_TERMINAL.store(native, Ordering::Relaxed);
+}
+
+pub fn native_terminal() -> bool {
+    NATIVE_TERMINAL.load(Ordering::Relaxed)
+}
+
 pub fn set_by_id(id: &str, native_terminal: bool) {
     set(THEMES.iter().position(|theme| theme.id == id).unwrap_or(0));
-    NATIVE_TERMINAL.store(native_terminal, Ordering::Relaxed);
+    set_native_terminal(native_terminal);
 }
 
 pub fn active() -> &'static Theme {
@@ -156,12 +169,18 @@ pub fn ui() -> &'static Ui {
     &active().ui
 }
 
-pub fn term() -> &'static Terminal {
-    if NATIVE_TERMINAL.load(Ordering::Relaxed) {
-        &NATIVE
-    } else {
-        &active().terminal
+impl Theme {
+    pub fn terminal(&self) -> &Terminal {
+        if native_terminal() {
+            &NATIVE
+        } else {
+            &self.terminal
+        }
     }
+}
+
+pub fn term() -> &'static Terminal {
+    active().terminal()
 }
 
 fn css_color(vars: &HashMap<&str, &str>, name: &str) -> Rgba {

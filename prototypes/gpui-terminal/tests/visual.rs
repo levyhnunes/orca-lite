@@ -25,14 +25,17 @@ mod mac {
         commands,
         diff::Kind,
         element::FRAMES,
-        store::{Project, State},
+        host::Services,
+        modals::Modal,
+        persist, shortcuts,
+        store::{PersistedState, Project},
         view::{TerminalInput, TerminalView},
-        workspace::{Modal, TabSpec, Workspace, PANE_RENDERS},
+        workspace::{TabSpec, Workspace, PANE_RENDERS},
     };
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use std::{
         path::{Path, PathBuf},
-        process::Command,
+        process::{Command, Stdio},
         sync::atomic::Ordering,
         time::{Duration, Instant},
     };
@@ -195,11 +198,60 @@ mod mac {
         assert!(output.status.success(), "git {args:?}: {output:?}");
     }
 
+    /// AppKit allows one harness per process, so each part runs in its own, side by side.
     pub fn run() {
+        let part = match std::env::var("ORCA_VISUAL_PART") {
+            Ok(part) => part,
+            Err(_) => return run_parts(&["terminal", "worktrees", "dialogs"]),
+        };
+        let mut world = setup(&part);
+        match part.as_str() {
+            "terminal" => terminal(&mut world.h),
+            "worktrees" => worktrees(world),
+            "dialogs" => dialogs(world),
+            _ => panic!("no such part: {part}"),
+        }
+    }
+
+    fn run_parts(parts: &[&str]) {
+        let running: Vec<_> = parts
+            .iter()
+            .map(|part| {
+                let test = std::env::current_exe().unwrap();
+                let mut test = Command::new(test);
+                let test = test.env("ORCA_VISUAL_PART", part);
+                let output = [Stdio::piped(), Stdio::piped()];
+                let [stdout, stderr] = output;
+                test.stdout(stdout).stderr(stderr).spawn().unwrap()
+            })
+            .collect();
+        let mut failed = Vec::new();
+        for (part, child) in parts.iter().zip(running) {
+            let output = child.wait_with_output().unwrap();
+            println!("--- {part}");
+            print!("{}", String::from_utf8_lossy(&output.stdout));
+            eprint!("{}", String::from_utf8_lossy(&output.stderr));
+            if !output.status.success() {
+                failed.push(*part);
+            }
+        }
+        assert!(failed.is_empty(), "failed: {failed:?}");
+    }
+
+    struct World {
+        h: Harness,
+        home: PathBuf,
+        home_path: String,
+        repo_path: String,
+        data: PathBuf,
+        code: String,
+    }
+
+    fn setup(part: &str) -> World {
         let out = PathBuf::from(
             std::env::var("ORCA_VISUAL_OUT").unwrap_or_else(|_| "target/visual".into()),
         );
-        let home = out.join("home");
+        let home = out.join(part).join("home");
         std::fs::create_dir_all(&home).unwrap();
         let home = home.canonicalize().unwrap();
         std::fs::write(home.join(".zshrc"), "PS1='$ '\n").unwrap();
@@ -215,6 +267,8 @@ mod mac {
         // A project with one extra worktree, as the sidebar would find it.
         let _ = std::fs::remove_dir_all(home.join("demo"));
         let _ = std::fs::remove_dir_all(home.join("demo.worktrees"));
+        // What an earlier run installed.
+        let _ = std::fs::remove_dir_all(home.join(".claude"));
         let repo = home.join("demo");
         std::fs::create_dir(&repo).unwrap();
         git(&repo, &["init", "-q", "-b", "main"]);
@@ -234,8 +288,7 @@ mod mac {
             ],
         );
         let repo_path = repo.to_str().unwrap().to_string();
-        let feat_a = home.join("demo.worktrees/feat-a");
-        let state = State {
+        let state = PersistedState {
             projects: vec![Project {
                 id: "demo".into(),
                 name: "demo".into(),
@@ -246,16 +299,23 @@ mod mac {
             ..Default::default()
         };
 
+        let data = home.join("data");
+        let _ = std::fs::remove_dir_all(&data);
+        let services = Services::start(&data, &home);
         let mut cx = VisualTestAppContext::new(gpui_platform::current_platform(false));
         cx.update(commands::init);
         let mut workspace = None;
         let window = cx
             .open_offscreen_window(size(px(1200.), px(720.)), |window, cx| {
                 let tab = TabSpec {
-                    cwd: home.clone(),
+                    cwd: if part == "dialogs" {
+                        repo.clone()
+                    } else {
+                        home.clone()
+                    },
                     prefill: None,
                 };
-                let entity = cx.new(|cx| Workspace::new(state, vec![tab], window, cx));
+                let entity = cx.new(|cx| Workspace::new(services, state, vec![tab], window, cx));
                 workspace = Some(entity.clone());
                 entity
             })
@@ -268,7 +328,17 @@ mod mac {
         };
 
         h.wait("shell prompt appears", |s| s.contains("$"));
+        World {
+            h,
+            home_path: home.to_str().unwrap().to_string(),
+            home,
+            repo_path,
+            data,
+            code,
+        }
+    }
 
+    fn terminal(h: &mut Harness) {
         // Line editing through real AppKit events. Each case edits the line, then runs it.
         const ARROW: NSEventModifierFlags =
             NSEventModifierFlags::NumericPad.union(NSEventModifierFlags::Function);
@@ -436,7 +506,7 @@ mod mac {
             h.pump();
         }
         assert_eq!(
-            h.cx.read(|cx| view.read(cx).agent.status),
+            h.cx.read(|cx| view.read(cx).agent.status()),
             AgentStatus::Waiting
         );
         println!("ok   OSC 777 marks the tab as waiting");
@@ -458,10 +528,20 @@ mod mac {
             h.shot("claude");
             h.cx.simulate_keystrokes(h.window, "ctrl-c ctrl-c");
         }
+    }
 
+    fn worktrees(world: World) {
+        let World {
+            mut h,
+            home,
+            home_path,
+            repo_path,
+            code,
+            ..
+        } = world;
+        let feat_a = home.join("demo.worktrees/feat-a");
         h.cx.simulate_keystrokes(h.window, "cmd-t");
         h.pump();
-        let home_path = home.to_str().unwrap().to_string();
         h.until("cmd-t opens a second tab", |w, _| {
             w.spaces[&home_path].tabs.len() == 2
         });
@@ -470,12 +550,9 @@ mod mac {
 
         // Sidebar rows, top down: demo, main, feat-a, "New worktree...", then the home folder.
         const ROW: f32 = 24.;
-        const TOP: f32 = 35. + 38. + 2. + ROW / 2.;
+        const TOP: f32 = 35. + 38. + 22. + 2. + ROW / 2.;
         h.until("the sidebar lists the worktrees", |w, _| {
-            w.repos
-                .get(&repo_path)
-                .is_some_and(|r| r.worktrees.len() == 2)
-                && w.projects.len() == 2
+            w.repos.get("demo").is_some_and(|r| r.worktrees.len() == 2) && w.projects.len() == 2
         });
         h.click(150., TOP + 2. * ROW);
         h.until("clicking a worktree shows it", |w, _| {
@@ -506,7 +583,7 @@ mod mac {
         h.click(150., TOP + 3. * ROW);
         h.until(
             "the new worktree dialog lists the branches",
-            |w, _| matches!(&w.modal, Some(Modal::Create { branches, .. }) if branches.len() == 2),
+            |w, cx| matches!(&w.modal, Some(Modal::Create(d)) if d.read(cx).branches.len() == 2),
         );
         h.cx.simulate_input(h.window, "feat/novo");
         h.shot("new-worktree");
@@ -545,15 +622,15 @@ mod mac {
         h.until("escape returns to the terminal", |w, _| w.git.is_none());
 
         // Rows are now demo, main, feat-a, feat/novo: its trash icon is at the right edge.
-        let trash = 48. + 244. - 8. - 1. - 8.;
+        let trash = 48. + 256. - 1. - 8. - 8.;
         h.click(trash, TOP + 3. * ROW);
-        h.until("the trash icon asks before removing", |w, _| {
-            matches!(&w.modal, Some(Modal::Remove { worktree, .. })
-                if worktree.branch.as_deref() == Some("feat/novo"))
+        h.until("the trash icon asks before removing", |w, cx| {
+            matches!(&w.modal, Some(Modal::Remove(dialog))
+                if dialog.read(cx).worktree.branch.as_deref() == Some("feat/novo"))
         });
         h.cx.simulate_keystrokes(h.window, "enter");
-        h.until("Git refuses a dirty worktree", |w, _| {
-            matches!(&w.modal, Some(Modal::Remove { error: Some(_), .. }))
+        h.until("Git refuses a dirty worktree", |w, cx| {
+            matches!(&w.modal, Some(Modal::Remove(dialog)) if dialog.read(cx).error.is_some())
         });
         h.shot("remove-worktree");
         assert!(novo.join("novo.txt").exists());
@@ -563,24 +640,197 @@ mod mac {
                 .len()),
             1
         );
-        h.cx.update_entity(&h.workspace, |w, _| {
-            if let Some(Modal::Remove { force, .. }) = &mut w.modal {
-                *force = true;
-            }
+        let dialog = h.cx.read(|cx| match &h.workspace.read(cx).modal {
+            Some(Modal::Remove(dialog)) => dialog.clone(),
+            _ => unreachable!(),
         });
+        h.cx.update_entity(&dialog, |dialog, _| dialog.force = true);
         h.cx.simulate_keystrokes(h.window, "enter");
         h.until("forcing removes it and returns to the project", |w, _| {
             w.modal.is_none() && w.current == repo_path
         });
         assert!(!novo.exists());
 
-        h.click(24., 720. - 30. - 23.);
+        h.click(24., 720. - 30. - 4. - 24.);
         h.until("the theme list opens", |w, _| {
-            matches!(w.modal, Some(Modal::Themes))
+            matches!(w.modal, Some(Modal::Themes(_)))
         });
         h.shot("themes");
         h.cx.simulate_keystrokes(h.window, "escape cmd-b");
-        h.pump();
+        h.until("escape closes the theme list", |w, _| {
+            w.modal.is_none() && !w.sidebar_open
+        });
         h.shot("sidebar-hidden");
+    }
+
+    fn dialogs(world: World) {
+        let World {
+            mut h,
+            home,
+            repo_path,
+            data,
+            ..
+        } = world;
+        h.until("the branch is known", |w, _| w.is_git());
+
+        // Shortcuts: what they are called differs per keyboard, so the test asks the app.
+        h.cx.update_window(h.window, |_, window, cx| {
+            h.workspace.update(cx, |w, cx| w.show_shortcuts(window, cx))
+        })
+        .unwrap();
+        h.until("the shortcut list opens", |w, _| {
+            matches!(w.modal, Some(Modal::Shortcuts(_)))
+        });
+        h.shot("shortcuts");
+        let dialog = h.cx.read(|cx| match &h.workspace.read(cx).modal {
+            Some(Modal::Shortcuts(dialog)) => dialog.clone(),
+            _ => unreachable!(),
+        });
+        let new_tab = shortcuts::find("newTab").unwrap();
+        h.cx.update_entity(&dialog, |d, cx| d.record(new_tab, cx));
+        h.pump();
+        h.cx.simulate_keystrokes(h.window, "cmd-shift-g");
+        h.until("recording a taken shortcut asks first", |w, cx| {
+            w.git.is_none() && dialog.read(cx).pending.is_some()
+        });
+        h.shot("shortcut-conflict");
+        h.cx.update_entity(&dialog, |d, cx| d.confirm(cx));
+        h.cx.simulate_keystrokes(h.window, "escape");
+        h.until("escape closes the dialog", |w, _| w.modal.is_none());
+        let tabs = |w: &Workspace| w.spaces[&w.current].tabs.len();
+        let before = h.cx.read(|cx| tabs(h.workspace.read(cx)));
+        h.cx.simulate_keystrokes(h.window, "cmd-shift-g");
+        h.until("the new shortcut opens a tab", |w, _| {
+            tabs(w) == before + 1 && w.git.is_none()
+        });
+        h.cx.simulate_keystrokes(h.window, "cmd-t");
+        h.pump();
+        assert_eq!(h.cx.read(|cx| tabs(h.workspace.read(cx))), before + 1);
+        println!("ok   the old one no longer does");
+
+        // Renaming: the second tab starts after the first one's minimum width.
+        let tab = point(px(48. + 256. + 110. + 50.), px(35. + 17.));
+        for count in [1, 2] {
+            h.cx.simulate_event(
+                h.window,
+                gpui::MouseDownEvent {
+                    position: tab,
+                    button: MouseButton::Left,
+                    click_count: count,
+                    ..Default::default()
+                },
+            );
+            h.cx.simulate_event(
+                h.window,
+                gpui::MouseUpEvent {
+                    position: tab,
+                    button: MouseButton::Left,
+                    click_count: count,
+                    ..Default::default()
+                },
+            );
+            h.pump();
+        }
+        h.until("double click renames a tab", |w, _| w.rename.is_some());
+        h.cx.simulate_input(h.window, "servidor");
+        h.shot("rename");
+        h.cx.simulate_keystrokes(h.window, "enter");
+        h.until("enter keeps the new name", |w, cx| {
+            let tab = w.active_tab().unwrap().read(cx);
+            w.rename.is_none() && tab.title == "servidor"
+        });
+
+        // The hooks' own script, as an agent would run it from this tab.
+        h.cx.update_window(h.window, |_, window, cx| {
+            h.workspace.update(cx, |w, cx| w.show_hooks(window, cx))
+        })
+        .unwrap();
+        h.until("the agent list loads", |w, cx| {
+            matches!(&w.modal, Some(Modal::Hooks(d)) if !d.read(cx).integrations.is_empty())
+        });
+        h.shot("hooks");
+        let dialog = h.cx.read(|cx| match &h.workspace.read(cx).modal {
+            Some(Modal::Hooks(dialog)) => dialog.clone(),
+            _ => unreachable!(),
+        });
+        h.cx.update_entity(&dialog, |d, cx| {
+            let claude = d.integrations.iter().find(|i| i.id == "claude").unwrap();
+            let claude = claude.clone();
+            d.toggle(&claude, cx);
+        });
+        h.until("the hooks of Claude Code are installed", |w, cx| {
+            let dialog = dialog.read(cx);
+            w.toast.is_some() && dialog.integrations.iter().any(|i| i.installed)
+        });
+        assert!(home.join(".claude/settings.json").exists());
+        h.shot("hooks-installed");
+        h.cx.simulate_keystrokes(h.window, "escape");
+        h.wait("the shell of the new tab is ready", |s| s.contains("$"));
+        let script = data.join("hooks/orca-hook.sh");
+        let event = r#"{"hook_event_name":"PermissionRequest","message":"Posso editar?"}"#;
+        h.run_line(&format!(
+            "echo '{event}' | sh '{}' --agent claude",
+            script.display()
+        ));
+        h.until("a hook marks its tab as waiting", |w, cx| {
+            w.active_tab().unwrap().read(cx).agent.status() == AgentStatus::Waiting
+        });
+        h.shot("agent-waiting");
+
+        h.cx.update_window(h.window, |_, window, cx| {
+            h.workspace.update(cx, |w, cx| w.show_filter(window, cx))
+        })
+        .unwrap();
+        h.cx.simulate_input(h.window, "demo");
+        h.pump();
+        h.click(600., 38. + 1. + 34. + 4. + 14.);
+        h.until("the filter keeps the chosen project", |w, _| {
+            w.filter == ["demo"] && w.visible_projects().len() == 1
+        });
+        h.shot("filter");
+        h.cx.simulate_keystrokes(h.window, "escape");
+        h.until("escape closes the filter", |w, _| {
+            w.project_filter.is_none()
+        });
+
+        h.cx.update_window(h.window, |_, window, cx| {
+            h.workspace
+                .update(cx, |w, cx| w.show_emoji("demo", window, cx))
+        })
+        .unwrap();
+        h.shot("emoji");
+        h.cx.simulate_input(h.window, "🚀");
+        h.cx.simulate_keystrokes(h.window, "enter");
+        h.until("typing an emoji replaces the old one", |w, _| {
+            w.modal.is_none() && w.projects[0].emoji.as_deref() == Some("🚀")
+        });
+
+        h.cx.update_entity(&h.workspace, |w, cx| {
+            w.comfortable = true;
+            cx.notify();
+        });
+        h.shot("comfortable");
+        h.cx.advance_clock(Duration::from_millis(200));
+        h.pump();
+        let saved = persist::load(&data).unwrap();
+        assert_eq!(saved.projects[0].emoji.as_deref(), Some("🚀"));
+        assert_eq!(saved.sidebar_density.as_deref(), Some("comfortable"));
+        assert_eq!(saved.project_filter_ids, ["demo"]);
+        assert_eq!(saved.last_workspace_path.as_ref(), Some(&repo_path));
+        assert!(saved.keybindings.contains_key("newTab"));
+        println!("ok   everything above is in the state file");
+
+        h.cx.update_window(h.window, |_, window, cx| {
+            h.workspace.update(cx, |w, cx| {
+                for project in w.projects.clone() {
+                    w.remove_project(&project.id, window, cx);
+                }
+            })
+        })
+        .unwrap();
+        h.until("without projects there is nothing to show", |w, _| {
+            w.current.is_empty() && w.spaces.is_empty()
+        });
+        h.shot("welcome");
     }
 }

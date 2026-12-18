@@ -11,7 +11,9 @@ fn main() {
     use objc2_app_kit::{NSEvent, NSEventModifierFlags, NSEventType};
     use objc2_foundation::{NSPoint, NSRect, NSString};
     use orca_lite_gpui_proto::{
-        commands, store,
+        commands,
+        host::Services,
+        store::PersistedState,
         workspace::{TabSpec, Workspace},
     };
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -44,7 +46,9 @@ fn main() {
             prefill: None,
         };
         let opened = cx.open_window(options, |window, cx| {
-            cx.new(|cx| Workspace::new(store::State::default(), vec![tab], window, cx))
+            let home = std::env::temp_dir().join(format!("orca-window-{}", std::process::id()));
+            let services = Services::start(&home.join("data"), &home);
+            cx.new(|cx| Workspace::new(services, PersistedState::default(), vec![tab], window, cx))
         });
         cx.spawn(async move |cx| {
             let window = opened.await.expect("window");
@@ -66,7 +70,7 @@ fn main() {
             let number: isize = unsafe { msg_send![native, windowNumber] };
             let click = |count| {
                 for kind in [NSEventType::LeftMouseDown, NSEventType::LeftMouseUp] {
-                    let at = NSPoint::new(450., frame().size.height - 17.);
+                    let at = NSPoint::new(120., frame().size.height - 17.);
                     let event = NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
                         kind, at, NSEventModifierFlags::empty(), 0., number, None, 0, count, 1.,
                     )

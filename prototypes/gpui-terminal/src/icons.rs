@@ -14,12 +14,16 @@ macro_rules! icons {
 }
 
 icons! {
-    "check" "chevron-down" "chevron-right" "circle-check" "file-code-2" "files" "fold-vertical"
+    "arrow-down-to-line" "ban" "bell" "bell-off" "bot" "check" "chevron-down" "chevron-right"
+    "circle-check" "cloud" "copy" "ellipsis" "file-code-2" "file-warning" "files" "fold-vertical"
     "folder-git-2" "folder-open" "folder-plus" "git-branch" "git-branch-plus"
-    "git-commit-horizontal" "git-fork" "history" "loader-circle" "palette" "plus" "refresh-cw"
-    "rows-2" "rows-3" "terminal" "trash-2" "triangle-alert" "unfold-vertical" "x"
+    "git-commit-horizontal" "git-fork" "history" "info" "keyboard" "list-filter" "loader-circle"
+    "palette" "panel-left" "panel-right" "plug" "plus" "refresh-cw" "rotate-ccw" "rotate-cw"
+    "rows-2" "rows-3" "search" "smile" "smile-plus" "terminal" "trash-2" "triangle-alert"
+    "unfold-vertical" "x"
 }
 
+/// Colored by the caller, e.g. under the pointer.
 pub fn icon(name: &'static str, size: f32, color: impl Into<Hsla>) -> Svg {
     svg()
         .data(bytes(name))

@@ -34,7 +34,8 @@ pub enum SessionEvent {
     Bell,
     Osc(Osc),
     Copy(String),
-    Exit,
+    /// The shell ended, with its exit code when known.
+    Exit(Option<u32>),
 }
 
 enum PtyMsg {
@@ -125,6 +126,7 @@ impl Session {
     pub fn spawn(
         cwd: &Path,
         size: GridSize,
+        env: Vec<(&'static str, String)>,
     ) -> Result<(Self, UnboundedReceiver<SessionEvent>), String> {
         let pair = native_pty_system()
             .openpty(size.into())
@@ -155,6 +157,9 @@ impl Session {
         cmd.env("TERM_PROGRAM", "orca-lite");
         if std::env::var("LANG").is_err() {
             cmd.env("LANG", "en_US.UTF-8");
+        }
+        for (key, value) in env {
+            cmd.env(key, value);
         }
 
         let mut child = pair
@@ -227,10 +232,8 @@ impl Session {
                     parser.advance(&mut *term.lock(), &buf[..n]);
                     wake();
                 }
-                let suffix = match child.wait() {
-                    Ok(status) => format!(" with code {}", status.exit_code()),
-                    Err(_) => String::new(),
-                };
+                let code = child.wait().ok().map(|status| status.exit_code());
+                let suffix = code.map_or(String::new(), |code| format!(" with code {code}"));
                 let notice = format!("\r\n\x1b[90m[Process exited{suffix}]\x1b[0m\r\n");
                 {
                     let mut term = term.lock();
@@ -238,7 +241,7 @@ impl Session {
                     parser.advance(&mut *term, notice.as_bytes());
                 }
                 wake();
-                let _ = events.unbounded_send(SessionEvent::Exit);
+                let _ = events.unbounded_send(SessionEvent::Exit(code));
             });
         }
 
