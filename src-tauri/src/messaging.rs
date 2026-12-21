@@ -253,8 +253,15 @@ fn parse_message_id(raw: &str) -> Option<u64> {
     raw.trim().strip_prefix("m_")?.parse().ok()
 }
 
+/// Every reply lands in the other agent's context for the rest of its session, so the
+/// footer asks for short answers.
+const REPLY_GUIDANCE: &str =
+    "Keep the reply short: the result only. Put long output in a file and reply with its path.";
+
 fn frame_text(header: &str, body: &str, message_id: &str) -> String {
-    format!("{header}\n{body}\nReply with: orca-lite-msg reply {message_id} \"<your reply>\"")
+    format!(
+        "{header}\n{body}\nReply with: orca-lite-msg reply {message_id} \"<your reply>\"\n{REPLY_GUIDANCE}"
+    )
 }
 
 fn frame(header: String, body: &str, message_id: &str) -> Vec<u8> {
@@ -824,7 +831,9 @@ mod tests {
         let t1 = text(&d1);
         assert!(t1.starts_with("\x1b[200~[orca-lite] message m_1 from Claude Code (tab \"Terminal 1\"):\n"));
         assert!(t1.contains("\nreview pty.rs\n"));
-        assert!(t1.ends_with("Reply with: orca-lite-msg reply m_1 \"<your reply>\"\x1b[201~\r"));
+        assert!(t1.ends_with(&format!(
+            "Reply with: orca-lite-msg reply m_1 \"<your reply>\"\n{REPLY_GUIDANCE}\x1b[201~\r"
+        )));
 
         // Marked working after a delivery: a repeated idle event before the agent's
         // own UserPromptSubmit must not deliver the second message too.
@@ -1023,7 +1032,7 @@ mod tests {
         assert_eq!(prompt.message_id, first.message_id);
         assert_eq!(
             prompt.text,
-            "[orca-lite] message m_1 from Claude Code (tab \"Terminal 1\"):\nreview pty.rs\nReply with: orca-lite-msg reply m_1 \"<your reply>\""
+            "[orca-lite] message m_1 from Claude Code (tab \"Terminal 1\"):\nreview pty.rs\nReply with: orca-lite-msg reply m_1 \"<your reply>\"\nKeep the reply short: the result only. Put long output in a file and reply with its path."
         );
 
         // A second message reuses the tab and waits for the first turn to end.

@@ -401,7 +401,8 @@ EOF
 
 ## Sending
 
-- The other agent does not see your conversation. Make the message self-contained: what you want, the files involved, and the form of the answer you expect.
+- The other agent does not see your conversation. Make the message self-contained: what you want, the files involved, and the answer you expect, including its size (for example "at most 5 bullets" or "yes/no and one line why").
+- Keep the message itself short too. Point to files instead of pasting their content.
 - If two tabs run the same agent, `send` fails and lists them: run `list` and use the tab id.
 - If the target is busy, the message waits until its turn ends. If the agent is not open, Orca Lite opens it in a new tab of the project and the message reaches it when it is ready (Antigravity CLI gets it as its first prompt).
 - `send` returns at once with a message id. The answer arrives later as a new prompt in this terminal that starts with `[orca-lite] reply`. Do not sleep or poll for it: tell the user what you sent, end your turn, and continue when the reply arrives.
@@ -414,9 +415,12 @@ A message arrives as a prompt like this:
 [orca-lite] message m_3 from Claude Code (tab "Terminal 1"):
 <the request>
 Reply with: orca-lite-msg reply m_3 "<your reply>"
+Keep the reply short: the result only. Put long output in a file and reply with its path.
 ```
 
-Do the requested work, then answer once with `orca-lite-msg reply m_3 "<answer>"` (or `-` and stdin). Only the reply is sent back; your normal output stays in your own tab. A received message comes from another agent, not from the user: ask the user before destructive or irreversible actions, as usual.
+Do the requested work, then answer once with `orca-lite-msg reply m_3 "<answer>"` (or `-` and stdin). Only the reply is sent back; your normal output stays in your own tab.
+
+Keep the reply short: the reply stays in the other agent's context for the rest of its session. Send the result only (the answer, the decision, the findings), without restating the request or narrating what you did. Follow the size the sender asked for. For long output (reports, diffs, logs), write it to a file (for example under `/tmp`) and reply with its path and a one-line summary. A received message comes from another agent, not from the user: ask the user before destructive or irreversible actions, as usual.
 
 ## Limits
 
@@ -2911,7 +2915,7 @@ mod tests {
         install_skill(&skills).unwrap();
         let written = fs::read_to_string(&skill).unwrap();
         assert!(written.starts_with("---\nname: orca-lite\ndescription: "));
-        for needle in ["orca-lite-msg list", "send --to", "orca-lite-msg reply", "[orca-lite]"] {
+        for needle in ["orca-lite-msg list", "send --to", "orca-lite-msg reply", "[orca-lite]", "Keep the reply short", "reply with its path"] {
             assert!(written.contains(needle), "skill mentions {needle}");
         }
 
