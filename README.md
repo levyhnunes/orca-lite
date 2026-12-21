@@ -22,6 +22,28 @@ Designed for minimal RAM, CPU, GPU VRAM, DOM, and IPC overhead while running mul
 
 ---
 
+## Installation
+
+Download the latest prebuilt installer from [GitHub Releases](https://github.com/levyhnunes/orca-lite/releases).
+
+> **Note:** Prebuilt installers are currently **unsigned** (not notarized with an Apple Developer certificate or signed with a Windows Authenticode certificate).
+
+### macOS (Apple Silicon — `.dmg`)
+
+1. Download the `.dmg` from the latest release, open it, and drag **Orca Lite** into **Applications**.
+2. Because the app is unsigned, macOS Gatekeeper on Apple Silicon will typically report that **"Orca Lite.app" is damaged and can't be opened** for browser downloads. Clear the quarantine attribute once in Terminal before opening:
+
+```bash
+xattr -cr "/Applications/Orca Lite.app"
+```
+
+### Windows (x64 — `.msi`)
+
+1. Download and run the `.msi` installer from the latest release.
+2. If Windows Defender SmartScreen displays a warning, click **More info** and then **Run anyway**.
+
+---
+
 ## Keyboard Shortcuts (macOS)
 
 | Shortcut | Action |
