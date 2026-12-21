@@ -15,6 +15,8 @@ pub struct Comment {
     /// The picked lines, each with its diff sign.
     pub code: String,
     pub note: String,
+    /// The old and new numbers of the last line picked: the review shows the comment under it.
+    pub after: (Option<u32>, Option<u32>),
 }
 
 impl Comment {
@@ -41,6 +43,11 @@ impl Comment {
             lines: describe(picked),
             code: text,
             note: note.trim().to_string(),
+            after: picked
+                .iter()
+                .rev()
+                .find(|line| line.old.is_some() || line.new.is_some())
+                .map_or((None, None), |line| (line.old, line.new)),
         }
     }
 
@@ -120,6 +127,7 @@ mod tests {
             " let items = list();\n-let x = items[0];\n+let x = items.first();"
         );
         assert_eq!(comment.note, "may be empty");
+        assert_eq!(comment.after, (None, Some(41)));
         let removed = Comment::new("a.rs", Some("abcdef123"), &picked[2..3], "");
         assert_eq!(
             (removed.lines.as_str(), removed.commit.as_deref()),

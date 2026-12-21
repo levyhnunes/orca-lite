@@ -722,14 +722,19 @@ mod mac {
             };
             (at(Kind::Del, "x40 = 40"), at(Kind::Add, "x40 = 42"))
         });
-        h.cx.update_window(h.window, |_, window, cx| {
-            panel.update(cx, |panel, cx| {
-                panel.pick(del, false, cx);
-                panel.pick(add, true, cx);
-                window.focus(&panel.focus_now(), cx);
-            })
-        })
-        .unwrap();
+        // Drags from the "+" of one row to the next, as GitHub does. Rows start under the
+        // title bar and the bar of the diff; the "+" is at the left of the diff column.
+        let at = |ix: usize| point(px(272. + 12.), px(40. + 52. + 1. + 20. * ix as f32 + 10.));
+        let none = Modifiers::default();
+        h.cx.simulate_mouse_move(h.window, at(del), None, none);
+        h.pump();
+        h.cx.simulate_mouse_down(h.window, at(del), MouseButton::Left, none);
+        h.pump();
+        h.shot("git-comment-drag");
+        h.cx.simulate_mouse_move(h.window, at(add), MouseButton::Left, none);
+        h.pump();
+        h.cx.simulate_mouse_up(h.window, at(add), MouseButton::Left, none);
+        h.pump();
         assert_eq!(
             h.cx.read(|cx| panel.read(cx).picked_lines()),
             Some((del, add))

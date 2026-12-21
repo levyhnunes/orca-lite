@@ -13,8 +13,8 @@ use crate::{
 use gpui::{
     div, list, prelude::*, px, rgb, uniform_list, AnyElement, App, ClipboardItem, Context, Div,
     Entity, EventEmitter, FocusHandle, FontWeight, KeyDownEvent, ListAlignment, ListOffset,
-    ListState, MouseButton, MouseDownEvent, ScrollStrategy, SharedString, Stateful, Svg, Task,
-    UniformListScrollHandle, WeakEntity, Window,
+    ListState, MouseButton, MouseDownEvent, MouseMoveEvent, ScrollStrategy, SharedString, Stateful,
+    Svg, Task, UniformListScrollHandle, WeakEntity, Window,
 };
 use jiff::tz::TimeZone;
 use std::{
@@ -230,6 +230,8 @@ pub struct GitPanel {
     /// Where to scroll when the other version of the same diff arrives.
     anchor: Option<Anchor>,
     pick: Option<Pick>,
+    /// The pointer is still down on a "+": the comment opens when it lets go.
+    dragging: bool,
     /// What the user says about the picked lines.
     note: Entity<TextField>,
     note_focus: FocusHandle,
@@ -253,7 +255,7 @@ impl GitPanel {
         mono: SharedString,
         cx: &mut Context<Self>,
     ) -> Self {
-        let note = cx.new(|cx| TextField::new("Say what to change, or leave empty", cx));
+        let note = cx.new(|cx| TextField::new("Leave a comment for the agent", cx));
         let note_focus = note.read(cx).focus.clone();
         cx.subscribe(&note, |this, _, event: &FieldEvent, cx| {
             if matches!(event, FieldEvent::Submit) {
@@ -288,6 +290,7 @@ impl GitPanel {
             split: false,
             anchor: None,
             pick: None,
+            dragging: false,
             note,
             note_focus,
             copied: None,
@@ -611,29 +614,24 @@ impl GitPanel {
         self.diff = Some(diff);
     }
 
-    /// The lines a click on a row picks: a hunk header takes its whole hunk.
+    /// The lines on a row: one, or one per side.
     fn row_lines(&self, row: usize) -> Option<(usize, usize)> {
         let diff = self.diff.as_ref()?;
-        let (lo, hi) = match self.split {
+        match self.split {
             true => {
                 let pair = diff.pairs.get(row)?;
-                let ends = [pair.left, pair.right];
-                let mut ends = ends.into_iter().flatten();
+                let mut ends = [pair.left, pair.right].into_iter().flatten();
                 let first = ends.next()?;
-                ends.fold((first, first), |(lo, hi), at| (lo.min(at), hi.max(at)))
+                Some(ends.fold((first, first), |(lo, hi), at| (lo.min(at), hi.max(at))))
             }
-            false => (row, row),
-        };
-        let line = diff.lines.get(lo)?;
-        Some(match line.kind {
-            Kind::Hunk => {
-                let rest = diff.lines.iter().enumerate().skip(lo + 1);
-                let mut next = rest.filter(|(_, line)| line.kind == Kind::Hunk);
-                let end = next.next().map_or(diff.lines.len(), |(at, _)| at);
-                (lo, end - 1)
-            }
-            _ => (lo, hi),
-        })
+            false => (row < diff.lines.len()).then_some((row, row)),
+        }
+    }
+
+    /// Rows grow and shrink with the comment box and the comments under them.
+    fn reshape(&mut self, cx: &mut Context<Self>) {
+        self.diff_list.remeasure();
+        cx.notify();
     }
 
     /// Picks the lines of a row, or with `extend` everything from the first row picked.
@@ -641,7 +639,7 @@ impl GitPanel {
         let Some((lo, hi)) = self.row_lines(row) else {
             return;
         };
-        self.pick = Some(match self.pick {
+        let next = match self.pick {
             Some(Pick { anchor, .. }) if extend => Pick {
                 anchor,
                 range: (anchor.0.min(lo), anchor.1.max(hi)),
@@ -650,28 +648,51 @@ impl GitPanel {
                 anchor: (lo, hi),
                 range: (lo, hi),
             },
-        });
-        cx.notify();
+        };
+        if self.pick != Some(next) {
+            self.pick = Some(next);
+            self.reshape(cx);
+        }
     }
 
-    fn on_row_down(
+    /// A press on a "+" picks its row; dragging over others adds them.
+    fn start_drag(&mut self, row: usize, event: &MouseDownEvent, cx: &mut Context<Self>) {
+        self.pick(row, event.modifiers.shift, cx);
+        self.dragging = self.pick.is_some();
+        cx.stop_propagation();
+        self.reshape(cx);
+    }
+
+    fn drag_over(
         &mut self,
         row: usize,
-        event: &MouseDownEvent,
+        event: &MouseMoveEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.pick(row, event.modifiers.shift, cx);
-        if self.pick.is_some() {
-            window.focus(&self.note_focus, cx);
+        if !self.dragging {
+            return;
         }
+        match event.pressed_button {
+            Some(MouseButton::Left) => self.pick(row, true, cx),
+            _ => self.end_drag(window, cx),
+        }
+    }
+
+    fn end_drag(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !std::mem::take(&mut self.dragging) {
+            return;
+        }
+        window.focus(&self.note_focus, cx);
+        self.reshape(cx);
     }
 
     fn cancel_pick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.pick = None;
+        self.dragging = false;
         self.note.update(cx, |note, cx| note.set_text("", cx));
         window.focus(&self.focus, cx);
-        cx.notify();
+        self.reshape(cx);
     }
 
     /// Where comments made here point to: the file, and the commit in the history.
@@ -703,7 +724,7 @@ impl GitPanel {
         self.pick = None;
         self.note.update(cx, |note, cx| note.set_text("", cx));
         cx.emit(PanelEvent::Refocus);
-        cx.notify();
+        self.reshape(cx);
     }
 
     pub fn comments<'a>(&self, cx: &'a App) -> &'a [Comment] {
@@ -721,7 +742,7 @@ impl GitPanel {
                 }
             }
         });
-        cx.notify();
+        self.reshape(cx);
     }
 
     /// Types every queued comment into the agent's tab and shows it.
@@ -1221,24 +1242,46 @@ impl GitPanel {
             .into_any_element()
     }
 
-    /// A diff row that a click picks for a comment.
+    /// The comments on this diff, with their places in the queue.
+    fn comments_here<'a>(&self, cx: &'a App) -> Vec<(usize, &'a Comment)> {
+        let Some((path, commit)) = self.comment_place() else {
+            return Vec::new();
+        };
+        let same_commit = |c: &Comment| match (&c.commit, &commit) {
+            (None, None) => true,
+            (Some(short), Some(hash)) => hash.starts_with(short.as_str()),
+            _ => false,
+        };
+        let all = self.comments(cx).iter().enumerate();
+        all.filter(|(_, c)| c.path == path && same_commit(c))
+            .collect()
+    }
+
+    /// A diff row with a "+" to comment on it, and the comments under it.
     fn pickable_row(&self, row: usize, cx: &mut Context<Self>) -> AnyElement {
+        let ui = theme::ui();
         let content = match self.split {
             true => self.split_row(row),
             false => self.diff_row(row),
         };
-        let own = match (self.split, self.diff.as_ref()) {
-            (true, Some(diff)) => diff
+        let Some(diff) = self.diff.as_ref() else {
+            return content;
+        };
+        let own = match self.split {
+            true => diff
                 .pairs
                 .get(row)
                 .map_or([None, None], |p| [p.left, p.right]),
-            _ => [Some(row), None],
+            false => [Some(row), None],
         };
-        let picked = self.pick.is_some_and(|pick| {
-            let (lo, hi) = pick.range;
-            own.into_iter().flatten().any(|at| (lo..=hi).contains(&at))
+        let own: Vec<usize> = own.into_iter().flatten().collect();
+        let code = own.iter().any(|&at| {
+            let kind = diff.lines.get(at).map(|line| line.kind);
+            matches!(kind, Some(Kind::Add | Kind::Del | Kind::Context))
         });
-        let ui = theme::ui();
+        let range = self.pick.map(|pick| pick.range);
+        let picked = range.is_some_and(|(lo, hi)| own.iter().any(|at| (lo..=hi).contains(at)));
+        let first = range.is_some_and(|(lo, _)| own.contains(&lo));
         // Over the row, so the colors of the change still show through.
         let mark = picked.then(|| {
             div()
@@ -1248,18 +1291,144 @@ impl GitPanel {
                 .border_l_2()
                 .border_color(ui.accent_icon)
         });
-        div()
+        let plus = code.then(|| {
+            div()
+                .id(("comment-on", row))
+                .absolute()
+                .left(px(3.))
+                .top(px(1.))
+                .flex()
+                .size(px(diff::ROW - 2.))
+                .items_center()
+                .justify_center()
+                .rounded(px(5.))
+                .cursor_pointer()
+                .bg(ui.accent)
+                .when(!first, |plus| {
+                    plus.invisible()
+                        .group_hover("diff-row", |style| style.visible())
+                })
+                .hover(|style| style.bg(ui.accent_hover))
+                .child(icon("plus", 13., ui.accent_fg))
+                .tip("Comment on this line. Drag, or Shift-click, for more.")
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, event, _, cx| this.start_drag(row, event, cx)),
+                )
+        });
+        let line = div()
             .relative()
             .w_full()
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, event, window, cx| {
-                    this.on_row_down(row, event, window, cx)
-                }),
-            )
             .child(content)
             .children(mark)
+            .children(plus);
+        let hosts = |numbers: (Option<u32>, Option<u32>)| {
+            own.iter().any(|&at| {
+                let line = &diff.lines[at];
+                (line.old, line.new) == numbers
+            })
+        };
+        let here: Vec<(usize, Comment)> = self
+            .comments_here(cx)
+            .into_iter()
+            .filter(|(_, comment)| hosts(comment.after))
+            .map(|(ix, comment)| (ix, comment.clone()))
+            .collect();
+        let cards: Vec<_> = here
+            .iter()
+            .map(|(ix, comment)| self.pending_card(*ix, comment, cx))
+            .collect();
+        let composer = range
+            .filter(|&(_, hi)| !self.dragging && own.contains(&hi))
+            .and_then(|_| self.render_composer(cx));
+        div()
+            .id(("diff-row", row))
+            .group("diff-row")
+            .w_full()
+            .on_mouse_move(
+                cx.listener(move |this, event, window, cx| this.drag_over(row, event, window, cx)),
+            )
+            .child(line)
+            .children(cards)
+            .children(composer)
             .into_any_element()
+    }
+
+    /// Text inside the diff list is code; boxes in it go back to the interface's type.
+    fn inline_box(&self) -> Div {
+        let ui = theme::ui();
+        div()
+            .ml(px(56.))
+            .mr(px(16.))
+            .my(px(8.))
+            .rounded(px(8.))
+            .border_1()
+            .border_color(ui.line)
+            .bg(ui.surface)
+            .font_family(".SystemUIFont")
+            .text_size(px(13.))
+            .line_height(px(19.))
+            .text_color(ui.fg_secondary)
+            .whitespace_normal()
+    }
+
+    /// A queued comment, under the line it is about.
+    fn pending_card(&self, ix: usize, comment: &Comment, cx: &mut Context<Self>) -> Div {
+        let ui = theme::ui();
+        let remove = div()
+            .id(("remove-pending", ix))
+            .flex()
+            .flex_none()
+            .size(px(24.))
+            .items_center()
+            .justify_center()
+            .rounded(px(5.))
+            .cursor_pointer()
+            .hover(|style| style.bg(ui.fg.opacity(0.08)))
+            .child(icon("trash-2", 13., ui.fg_muted))
+            .tip("Remove this comment")
+            .on_click(cx.listener(move |this, _, _, cx| this.remove_comment(ix, cx)));
+        let note = match comment.note.is_empty() {
+            true => div()
+                .italic()
+                .text_color(ui.fg_muted)
+                .child("No note, only the lines"),
+            false => div().text_color(ui.fg).child(comment.note.clone()),
+        };
+        self.inline_box()
+            .flex()
+            .gap(px(10.))
+            .px(px(14.))
+            .py(px(10.))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(px(4.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .text_size(px(12.))
+                            .child(
+                                div()
+                                    .px(px(7.))
+                                    .rounded(px(10.))
+                                    .border_1()
+                                    .border_color(theme::tint(theme::AMBER, 0x66))
+                                    .text_size(px(11.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(theme::AMBER))
+                                    .child("Pending"),
+                            )
+                            .child(div().text_color(ui.fg_muted).child(comment.lines.clone())),
+                    )
+                    .child(note),
+            )
+            .child(remove)
     }
 
     /// A row of the side-by-side view: what was on the left, what is now on the right.
@@ -1613,111 +1782,113 @@ impl GitPanel {
                     .into_any_element()
             }
         };
-        column
-            .child(header)
-            .children(truncated)
-            .child(content)
-            .children(self.render_composer(cx))
+        column.child(header).children(truncated).child(content)
     }
 
-    /// The comment on the picked lines, under the diff.
+    /// The box for a comment on the picked lines, under the last of them.
     fn render_composer(&self, cx: &mut Context<Self>) -> Option<Div> {
         let ui = theme::ui();
-        let pick = self.pick?;
-        let lines = self.diff.as_ref().map(|diff| {
-            let (lo, hi) = pick.range;
-            comments::describe(&diff.lines[lo..=hi.min(diff.lines.len() - 1)])
-        })?;
-        let name = self.file().map(|file| {
-            let name = file.path.rsplit('/').next().unwrap_or(&file.path);
-            name.to_string()
-        })?;
+        let (lo, hi) = self.pick?.range;
+        let lines = self.diff.as_ref()?;
+        let lines = comments::describe(&lines.lines[lo..=hi.min(lines.lines.len() - 1)]);
+        let waiting = self.comments(cx).len();
+        let plain = |id: &'static str, label: &'static str| {
+            ui::icon_text_button(id, None, label, ui::Kind::Plain, true)
+                .h(px(30.))
+                .rounded(px(6.))
+        };
+        let keys = if cfg!(target_os = "macos") {
+            "⌘↩"
+        } else {
+            "Ctrl+↩"
+        };
+        let send = ui::icon_text_button(
+            "send-now",
+            Some(icon("send", 13., ui.fg_secondary)),
+            "Send",
+            ui::Kind::Plain,
+            true,
+        )
+        .h(px(30.))
+        .rounded(px(6.))
+        .child(div().text_size(px(11.)).text_color(ui.fg_muted).child(keys))
+        .tip(match waiting {
+            0 => "Send this comment to the agent now".to_string(),
+            n => format!("Send this comment and the {n} waiting to the agent"),
+        })
+        .on_click(cx.listener(|this, _, window, cx| this.send_comments(window, cx)));
         let add = ui::icon_text_button(
             "add-comment",
             Some(icon("message-square", 13., ui.accent_fg)),
-            "Comment",
+            if waiting == 0 {
+                "Start a review"
+            } else {
+                "Add to review"
+            },
             ui::Kind::Primary,
             true,
         )
+        .h(px(30.))
         .rounded(px(6.))
-        .h(px(32.))
         .child(div().text_size(px(11.)).opacity(0.75).child("↩"))
+        .tip("Keep it with the others, to send them together")
         .on_click(cx.listener(|this, _, _, cx| this.add_comment(cx)));
-        let cancel = div()
-            .id("cancel-comment")
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap(px(6.))
-            .h(px(32.))
-            .px(px(10.))
-            .rounded(px(6.))
-            .cursor_pointer()
-            .text_size(px(12.5))
-            .text_color(ui.fg_secondary)
-            .hover(|style| style.bg(ui.fg.opacity(0.06)).text_color(ui.fg))
-            .child("Cancel")
-            .child(
-                div()
-                    .text_size(px(11.))
-                    .text_color(ui.fg_muted)
-                    .child("Esc"),
-            )
-            .on_click(cx.listener(|this, _, window, cx| this.cancel_pick(window, cx)));
         Some(
-            div()
+            self.inline_box()
                 .flex()
-                .flex_none()
                 .flex_col()
-                .gap(px(8.))
-                .px(px(18.))
-                .py(px(12.))
-                .border_t_1()
-                .border_color(ui.line_subtle)
-                .bg(ui.sidebar)
+                .gap(px(10.))
+                .p(px(14.))
                 .child(
                     div()
                         .flex()
                         .items_baseline()
                         .gap(px(8.))
-                        .text_size(px(12.5))
                         .child(
                             div()
+                                .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(ui.fg)
-                                .font_weight(FontWeight::MEDIUM)
-                                .child(name),
+                                .child(format!("Comment on {lines}")),
                         )
-                        .child(div().text_color(ui.fg_muted).child(lines))
                         .child(div().flex_1())
                         .child(
                             div()
                                 .text_size(px(11.5))
                                 .text_color(ui.fg_muted)
-                                .child("Shift-click another line to extend"),
+                                .child("Shift-click a \"+\" to extend"),
                         ),
                 )
                 .child(
                     div()
                         .flex()
+                        .h(px(38.))
                         .items_center()
+                        .px(px(12.))
+                        .rounded(px(6.))
+                        .border_1()
+                        .border_color(ui.accent_ring)
+                        .bg(ui.input)
+                        .child(self.note.clone()),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .justify_end()
                         .gap(px(8.))
                         .child(
-                            div()
-                                .flex()
-                                .flex_1()
-                                .min_w_0()
-                                .h(px(32.))
-                                .items_center()
-                                .px(px(10.))
-                                .rounded(px(6.))
-                                .border_1()
-                                .border_color(ui.accent_ring)
-                                .bg(ui.input)
-                                .text_size(px(13.))
-                                .child(self.note.clone()),
+                            plain("cancel-comment", "Cancel")
+                                .child(
+                                    div()
+                                        .text_size(px(11.))
+                                        .text_color(ui.fg_muted)
+                                        .child("Esc"),
+                                )
+                                .on_click(
+                                    cx.listener(|this, _, window, cx| this.cancel_pick(window, cx)),
+                                ),
                         )
-                        .child(add)
-                        .child(cancel),
+                        .child(send)
+                        .child(add),
                 ),
         )
     }
@@ -1741,7 +1912,7 @@ impl GitPanel {
                     .border_color(ui.line_subtle)
                     .text_size(px(11.5))
                     .text_color(ui.fg_muted)
-                    .child("Click a line in the diff to comment on it for the agent.")
+                    .child("Hover a line and press + to comment on it for the agent.")
             });
         }
         let workspace = self.workspace.upgrade()?;
@@ -2213,6 +2384,10 @@ impl Render for GitPanel {
             .bg(ui.surface)
             .track_focus(&self.focus)
             .capture_key_down(cx.listener(Self::on_capture_key))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| this.end_drag(window, cx)),
+            )
             .on_key_down(cx.listener(Self::on_key_down))
             .text_size(px(12.))
             .text_color(ui.fg_secondary)
