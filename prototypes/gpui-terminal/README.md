@@ -10,6 +10,19 @@ cargo run --release                      # abre os projetos do Orca Lite
 cargo test                               # unitários + testes na janela (macOS)
 ```
 
+## Interface
+
+As funções são as do app, mas o layout é outro: sem barra de atividades nem barra de status.
+
+- Barra de título: mostrar ou esconder a barra lateral, voltar e avançar entre os workspaces
+  abertos, e uma pílula com o workspace e o estado da aba visível, que abre o filtro de projetos.
+  À direita aparecem as dicas de atalho ou o resumo dos agentes.
+- Barra lateral: "New Terminal" e "Search" no topo, projetos como pastas com os worktrees
+  abaixo, e no rodapé os botões de abrir pasta, densidade, hooks, atalhos e temas.
+- Cabeçalho do workspace: nome, branch, pasta, número de terminais e estado; ações em texto
+  ("New Terminal", "Changes", "Options"); e as abas como texto sublinhado.
+- O terminal e o painel Git ficam num cartão de cantos arredondados.
+
 ## O que vem do app Tauri
 
 - `agent_hooks.rs`, `git.rs`, `git_watcher.rs` e `store.rs` são os mesmos arquivos, compilados

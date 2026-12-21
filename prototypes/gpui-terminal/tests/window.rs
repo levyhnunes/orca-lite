@@ -70,7 +70,8 @@ fn main() {
             let number: isize = unsafe { msg_send![native, windowNumber] };
             let click = |count| {
                 for kind in [NSEventType::LeftMouseDown, NSEventType::LeftMouseUp] {
-                    let at = NSPoint::new(120., frame().size.height - 17.);
+                    // Empty title bar, right of the workspace pill.
+                    let at = NSPoint::new(frame().size.width * 0.6, frame().size.height - 17.);
                     let event = NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
                         kind, at, NSEventModifierFlags::empty(), 0., number, None, 0, count, 1.,
                     )

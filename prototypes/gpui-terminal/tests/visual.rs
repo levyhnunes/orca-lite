@@ -532,7 +532,8 @@ mod mac {
         });
         assert_eq!(h.screen().matches("[Process exited").count(), 1);
         h.shot("exited");
-        h.click(1200. - 70., 720. - 30. - 18.);
+        // The exit bar's button, at the bottom right of the card around the terminal.
+        h.click(1110., 720. - 16. - 3. - 18.);
         h.wait("the button starts another one", |s| s.trim() == "$");
 
         h.run_line(
@@ -573,8 +574,9 @@ mod mac {
         h.shot("tabs");
 
         // Sidebar rows, top down: demo, main, feat-a, "New worktree...", then the home folder.
-        const ROW: f32 = 24.;
-        const TOP: f32 = 35. + 38. + 22. + 2. + ROW / 2.;
+        const ROW: f32 = 28.;
+        // Below the title bar and the "New Terminal" and "Search" rows.
+        const TOP: f32 = 40. + 8. + 2. * 30. + 10. + ROW / 2.;
         h.until("the sidebar lists the worktrees", |w, _| {
             w.repos.get("demo").is_some_and(|r| r.worktrees.len() == 2) && w.projects.len() == 2
         });
@@ -602,6 +604,28 @@ mod mac {
         h.cx.simulate_keystrokes(h.window, "cmd-shift-down");
         h.until("cmd-shift-down goes to the next project", |w, _| {
             w.current == home_path
+        });
+        // The back button, in the pill after the sidebar toggle.
+        h.click(80. + 26. + 8. + 3. + 12., 20.);
+        h.until("back returns to the workspace before", |w, _| {
+            w.current == repo_path
+        });
+        h.cx.update_window(h.window, |_, window, cx| {
+            h.workspace
+                .update(cx, |w, cx| w.navigate(false, window, cx))
+        })
+        .unwrap();
+        h.until("and further back", |w, _| Path::new(&w.current) == feat_a);
+        h.cx.update_window(h.window, |_, window, cx| {
+            h.workspace.update(cx, |w, cx| w.navigate(true, window, cx))
+        })
+        .unwrap();
+        h.until("forward undoes it", |w, _| {
+            w.current == repo_path && w.can_navigate(true)
+        });
+        h.cx.simulate_keystrokes(h.window, "cmd-shift-down");
+        h.until("going elsewhere drops what was ahead", |w, _| {
+            w.current == home_path && !w.can_navigate(true)
         });
 
         h.click(150., TOP + 3. * ROW);
@@ -657,7 +681,7 @@ mod mac {
         h.until("escape returns to the terminal", |w, _| w.git.is_none());
 
         // Rows are now demo, main, feat-a, feat/novo: its trash icon is at the right edge.
-        let trash = 48. + 256. - 1. - 8. - 8.;
+        let trash = 256. - 8. - 6. - 9.;
         h.click(trash, TOP + 3. * ROW);
         h.until("the trash icon asks before removing", |w, cx| {
             matches!(&w.modal, Some(Modal::Remove(dialog))
@@ -686,7 +710,8 @@ mod mac {
         });
         assert!(!novo.exists());
 
-        h.click(24., 720. - 30. - 4. - 24.);
+        // The palette, last in the explorer's footer.
+        h.click(256. - 12. - 1. - 14., 720. - 22.);
         h.until("the theme list opens", |w, _| {
             matches!(w.modal, Some(Modal::Themes(_)))
         });
@@ -696,6 +721,15 @@ mod mac {
             w.modal.is_none() && !w.sidebar_open
         });
         h.shot("sidebar-hidden");
+
+        let paint = |h: &mut Harness, id| {
+            orca_lite_gpui_proto::theme::set_by_id(id, false);
+            h.cx.update_entity(&h.workspace, |_, cx| cx.notify());
+        };
+        h.cx.simulate_keystrokes(h.window, "cmd-b");
+        paint(&mut h, "vscode-light");
+        h.shot("light");
+        paint(&mut h, "vscode-dark");
     }
 
     fn dialogs(world: World) {
@@ -743,8 +777,11 @@ mod mac {
         assert_eq!(h.cx.read(|cx| tabs(h.workspace.read(cx))), before + 1);
         println!("ok   the old one no longer does");
 
-        // Renaming: the second tab starts after the first one's minimum width.
-        let tab = point(px(48. + 256. + 110. + 50.), px(35. + 17.));
+        // Renaming: the second tab's title, in the strip at the bottom of the header.
+        let tab = point(
+            px(256. + 22. + 124. + 30.),
+            px(40. + 16. + 26. + 2. + 18. + 8. + 16.),
+        );
         for count in [1, 2] {
             h.cx.simulate_event(
                 h.window,
@@ -818,7 +855,7 @@ mod mac {
         .unwrap();
         h.cx.simulate_input(h.window, "demo");
         h.pump();
-        h.click(600., 38. + 1. + 34. + 4. + 14.);
+        h.click(600., 40. + 4. + 1. + 34. + 4. + 14.);
         h.until("the filter keeps the chosen project", |w, _| {
             w.filter == ["demo"] && w.visible_projects().len() == 1
         });

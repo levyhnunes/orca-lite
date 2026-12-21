@@ -1,5 +1,5 @@
 //! Everything around the terminal except the explorer: title bar and its project filter,
-//! activity bar, tabs, status bar, welcome screen and toast.
+//! the workspace header with its tabs, welcome screen and toast.
 
 use crate::{
     agent::AgentStatus,
@@ -10,7 +10,7 @@ use crate::{
     text_field::{FieldEvent, TextField},
     theme,
     ui::{self, Tip},
-    workspace::{Workspace, DEFAULT_FONT_SIZE},
+    workspace::{Workspace, CARD_MARGIN},
 };
 use gpui::{
     anchored, deferred, div, prelude::*, px, rgb, Anchor, AnyElement, App, Context, Div, Entity,
@@ -177,7 +177,7 @@ impl Render for ProjectFilter {
             .flex()
             .justify_center()
             .items_start()
-            .pt(px(38.))
+            .pt(px(crate::workspace::TITLE_BAR + 4.))
             .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
                 if event.keystroke.key == "escape" {
                     cx.stop_propagation();
@@ -330,72 +330,111 @@ impl Workspace {
         Some(div().flex().flex_none().h_full().children(buttons))
     }
 
+    /// Back and forward through the workspaces shown, in one rounded pill.
+    fn navigation(&self, cx: &mut Context<Self>) -> Div {
+        let ui = theme::ui();
+        let button = |id: &'static str, name: &'static str, forward: bool| {
+            let enabled = self.can_navigate(forward);
+            let color = if enabled {
+                ui.fg_secondary
+            } else {
+                ui.fg_muted
+            };
+            div()
+                .id(id)
+                .occlude()
+                .flex()
+                .size(px(24.))
+                .items_center()
+                .justify_center()
+                .rounded_full()
+                .when(enabled, |button| {
+                    button
+                        .cursor_pointer()
+                        .hover(|style| style.bg(ui.fg.opacity(0.08)))
+                })
+                .when(!enabled, |button| button.opacity(0.45))
+                .child(icon(name, 15., color))
+                .tip(if forward { "Forward" } else { "Back" })
+                .on_click(
+                    cx.listener(move |this, _, window, cx| this.navigate(forward, window, cx)),
+                )
+        };
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(2.))
+            .p(px(2.))
+            .rounded_full()
+            .border_1()
+            .border_color(ui.line)
+            .child(button("back", "chevron-left", false))
+            .child(div().w(px(1.)).h(px(14.)).bg(ui.line))
+            .child(button("forward", "chevron-right", true))
+    }
+
+    /// Color of the dot beside the workspace's name: what its visible tab is doing.
+    fn presence(&self, cx: &App) -> (gpui::Hsla, &'static str) {
+        let ui = theme::ui();
+        let Some(tab) = self.active_tab() else {
+            return (ui.fg_muted.into(), "No terminal");
+        };
+        let tab = tab.read(cx);
+        match (tab.agent.status(), tab.exit) {
+            (AgentStatus::Waiting, _) => (rgb(theme::AMBER).into(), "Waiting for your reply"),
+            (AgentStatus::Working, _) => (ui.accent_text.into(), "Agent working"),
+            (AgentStatus::Done, _) => (rgb(theme::EMERALD).into(), "Agent done"),
+            (_, Some(_)) => (ui.fg_muted.into(), "Exited"),
+            _ => (rgb(theme::EMERALD).into(), "Running"),
+        }
+    }
+
     /// The pill in the title bar that names the workspace and opens the project filter.
     fn command_center(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         let ui = theme::ui();
         let open = self.project_filter.is_some();
-        let keys = shortcuts::format(&self.keybindings, "openProjectFilter");
         let emoji = self.current_project().and_then(|p| p.emoji.clone());
         let name = self.current_name();
         let named = name.is_some();
+        let (dot, _) = self.presence(cx);
         div()
             .id("command-center")
             .occlude()
             .flex()
-            .w_full()
-            .max_w(px(440.))
-            .h(px(24.))
+            .flex_none()
+            .max_w(px(360.))
+            .h(px(30.))
             .items_center()
-            .justify_center()
-            .gap(px(6.))
-            .px(px(10.))
-            .rounded(px(5.))
+            .gap(px(7.))
+            .pl(px(10.))
+            .pr(px(12.))
+            .rounded_full()
             .border_1()
             .cursor_pointer()
             .map(|pill| {
                 if open {
-                    pill.border_color(ui.accent).bg(ui.surface)
+                    pill.border_color(ui.accent).bg(ui.fg.opacity(0.06))
                 } else {
                     pill.border_color(ui.line)
-                        .bg(ui.input.opacity(0.7))
-                        .hover(|style| style.border_color(ui.line_strong).bg(ui.surface_hover))
+                        .hover(|style| style.bg(ui.fg.opacity(0.06)))
                 }
             })
-            .child(icon("search", 12., ui.fg_muted))
-            .children(emoji)
+            .child(match emoji {
+                Some(emoji) => div().text_size(px(14.)).child(emoji).into_any_element(),
+                None => icon("terminal", 15., ui.accent_icon).into_any_element(),
+            })
+            .when(named, |pill| {
+                pill.child(div().size(px(8.)).flex_none().rounded_full().bg(dot))
+            })
             .child(
                 div()
                     .min_w_0()
                     .truncate()
-                    .font_weight(FontWeight::MEDIUM)
+                    .text_size(px(13.))
                     .text_color(if named { ui.fg } else { ui.fg_muted })
                     .child(name.unwrap_or("Orca Lite".into())),
             )
-            .children(self.current_branch().map(|branch| {
-                div()
-                    .min_w_0()
-                    .truncate()
-                    .font_family(self.family.clone())
-                    .text_size(px(11.))
-                    .text_color(ui.fg_muted)
-                    .child(format!("— {branch}"))
-            }))
-            .map(|pill| match (self.filter.len(), keys) {
-                (0, Some(keys)) => pill.child(ui::kbd(keys, &self.family).ml_1()),
-                (0, None) => pill,
-                (count, _) => pill.child(
-                    div()
-                        .flex_none()
-                        .ml_1()
-                        .px(px(6.))
-                        .rounded(px(3.))
-                        .bg(ui.accent)
-                        .text_color(ui.accent_fg)
-                        .font_family(self.family.clone())
-                        .text_size(px(10.5))
-                        .child(count.to_string()),
-                ),
-            })
             .tip(self.tooltip("Filter projects in Explorer", "openProjectFilter"))
             .on_click(cx.listener(|this, _, window, cx| {
                 this.hint("openProjectFilter", cx);
@@ -403,45 +442,72 @@ impl Workspace {
             }))
     }
 
+    /// What the agents are doing everywhere, as a link to their hooks.
+    fn agents_link(&self, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
+        let summary = self.overall(cx)?;
+        let (count, color) = (summary.count, status_color(summary.state.status));
+        let (mark, label, tip) = match summary.state.status {
+            AgentStatus::Waiting => (
+                div()
+                    .size(px(7.))
+                    .rounded_full()
+                    .bg(color)
+                    .into_any_element(),
+                "waiting",
+                "Agents waiting for your reply — click to configure hooks",
+            ),
+            AgentStatus::Working => (
+                ui::spinner(13., color).into_any_element(),
+                "working",
+                "Agents currently working — click to configure hooks",
+            ),
+            _ => (
+                icon("check", 13., color).into_any_element(),
+                "done",
+                "Agents finished — click to configure hooks",
+            ),
+        };
+        Some(
+            div()
+                .id("title-agents")
+                .occlude()
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .px_2()
+                .h(px(26.))
+                .rounded(px(5.))
+                .cursor_pointer()
+                .text_size(px(13.))
+                .text_color(color)
+                .hover(|style| style.bg(theme::ui().fg.opacity(0.06)))
+                .child(mark)
+                .child(format!("{count} {label}"))
+                .tip(tip)
+                .on_click(cx.listener(|this, _, window, cx| this.show_hooks(window, cx))),
+        )
+    }
+
     pub fn render_title(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let ui = theme::ui();
-        let (git, git_open) = (self.is_git(), self.git.is_some());
         let explorer = if self.sidebar_open { "Hide" } else { "Show" };
         let explorer = format!("{explorer} Primary Side Bar");
-        let source_control = match (git, git_open) {
-            (false, _) => "Source Control available for Git repositories".into(),
-            (_, true) => self.tooltip("Hide Source Control Panel", "toggleGitPanel"),
-            _ => self.tooltip("Show Source Control Panel", "toggleGitPanel"),
+        let hint = self.shortcut_hint.as_ref().map(|(label, keys, _)| {
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap_2()
+                .text_size(px(12.))
+                .text_color(ui.fg_secondary)
+                .child(icon("keyboard", 14., ui.accent_icon))
+                .child(*label)
+                .child(ui::kbd(keys.clone(), &self.family).text_color(ui.fg))
+        });
+        let right = match hint {
+            Some(hint) => Some(hint.into_any_element()),
+            None => self.agents_link(cx).map(IntoElement::into_any_element),
         };
-        let controls = div()
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap(px(2.))
-            .child(
-                ui::icon_button("toggle-sidebar", "panel-left", 24., self.sidebar_open)
-                    .occlude()
-                    .tip(self.tooltip(&explorer, "toggleSidebar"))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.hint("toggleSidebar", cx);
-                        this.toggle_sidebar(cx);
-                    })),
-            )
-            .child(
-                ui::enable(
-                    ui::icon_button("toggle-git", "panel-right", 24., git_open),
-                    git,
-                )
-                .occlude()
-                .tip(source_control)
-                .on_click(cx.listener(|this, _, window, cx| this.click_git(window, cx))),
-            )
-            .child(
-                ui::icon_button("title-add", "folder-plus", 24., false)
-                    .occlude()
-                    .tip(self.tooltip("Open Project Folder", "addProject"))
-                    .on_click(cx.listener(|this, _, window, cx| this.click_add(window, cx))),
-            );
         let area = div()
             .id("title")
             .flex()
@@ -451,25 +517,27 @@ impl Workspace {
             .items_center()
             .gap_2()
             // Room for the traffic lights.
-            .pl(px(if MAC { 78. } else { 8. }))
-            .pr_2()
-            .child(div().w(px(80.)).flex_none())
+            .pl(px(if MAC { 80. } else { 10. }))
+            .pr_3()
             .child(
-                div()
-                    .flex()
-                    .flex_1()
-                    .min_w_0()
-                    .justify_center()
-                    .child(self.command_center(cx)),
+                ui::icon_button("toggle-sidebar", "panel-left", 26., self.sidebar_open)
+                    .occlude()
+                    .tip(self.tooltip(&explorer, "toggleSidebar"))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.hint("toggleSidebar", cx);
+                        this.toggle_sidebar(cx);
+                    })),
             )
-            .child(controls);
+            .child(self.navigation(cx))
+            .child(self.command_center(cx))
+            .child(div().flex_1())
+            .children(right);
         div()
             .size_full()
             .flex()
             .bg(ui.titlebar)
             .border_b_1()
             .border_color(ui.line_subtle)
-            .text_size(px(12.))
             .text_color(ui.fg_secondary)
             .child(self.title_area(area, cx))
             .children(self.window_buttons(window, cx))
@@ -488,132 +556,15 @@ impl Workspace {
         self.pick_project(window, cx);
     }
 
-    fn click_shortcuts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn click_shortcuts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.hint("openShortcuts", cx);
         self.show_shortcuts(window, cx);
-    }
-
-    pub fn render_activity(&mut self, _: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let ui = theme::ui();
-        let button = |id: &'static str, name: &'static str, active: bool| {
-            div()
-                .id(id)
-                .group(id)
-                .relative()
-                .flex()
-                .w_full()
-                .h(px(48.))
-                .items_center()
-                .justify_center()
-                .cursor_pointer()
-                .when(active, |button| {
-                    button.child(
-                        div()
-                            .absolute()
-                            .top_0()
-                            .bottom_0()
-                            .left_0()
-                            .w(px(2.))
-                            .bg(ui.accent),
-                    )
-                })
-                .child(ui::lit_icon(name, 21., id, active))
-        };
-        let git = self.is_git();
-        let source_control = if git {
-            self.tooltip("Source Control — Changes & History", "toggleGitPanel")
-        } else {
-            "Source Control (open a Git repository)".into()
-        };
-        let agents = self.overall(cx).map(|summary| {
-            let (background, color) = match summary.state.status {
-                AgentStatus::Waiting => (rgb(theme::AMBER), rgb(0)),
-                AgentStatus::Working => (ui.accent, ui.accent_fg),
-                _ => (rgb(theme::EMERALD), rgb(0)),
-            };
-            div()
-                .absolute()
-                .right(px(8.))
-                .bottom(px(8.))
-                .flex()
-                .h(px(15.))
-                .min_w(px(15.))
-                .px(px(4.))
-                .items_center()
-                .justify_center()
-                .rounded_full()
-                .bg(background)
-                .text_color(color)
-                .font_family(self.family.clone())
-                .font_weight(FontWeight::BOLD)
-                .text_size(px(9.))
-                .child(summary.count.to_string())
-        });
-        div()
-            .size_full()
-            .flex()
-            .flex_col()
-            .bg(ui.activitybar)
-            .border_r_1()
-            .border_color(ui.line_subtle)
-            .child(
-                button("explorer", "files", self.sidebar_open)
-                    .tip(self.tooltip("Workspaces Explorer", "toggleSidebar"))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.hint("toggleSidebar", cx);
-                        this.toggle_sidebar(cx);
-                    })),
-            )
-            .child(
-                ui::enable(
-                    button("source-control", "git-branch", self.git.is_some()),
-                    git,
-                )
-                .tip(source_control)
-                .on_click(cx.listener(|this, _, window, cx| this.click_git(window, cx))),
-            )
-            .child(
-                button("activity-add", "folder-plus", false)
-                    .tip(self.tooltip("Open Project Folder", "addProject"))
-                    .on_click(cx.listener(|this, _, window, cx| this.click_add(window, cx))),
-            )
-            .child(div().flex_1())
-            .child(
-                button("agents", "bot", false)
-                    .children(agents)
-                    .tip("Agent Status & Hooks")
-                    .on_click(cx.listener(|this, _, window, cx| this.show_hooks(window, cx))),
-            )
-            .child(
-                button("shortcuts", "keyboard", false)
-                    .tip(self.tooltip("Keyboard Shortcuts", "openShortcuts"))
-                    .on_click(cx.listener(|this, _, window, cx| this.click_shortcuts(window, cx))),
-            )
-            .child(
-                button("themes", "palette", false)
-                    .mb_1()
-                    .tip("Color Theme & Appearance")
-                    .on_click(cx.listener(|this, _, window, cx| this.show_themes(window, cx))),
-            )
-            .into_any_element()
     }
 
     fn render_tab(&self, ix: usize, active: bool, cx: &mut Context<Self>) -> Stateful<Div> {
         let ui = theme::ui();
         let tab = self.spaces[&self.current].tabs[ix].read(cx);
         let status = tab.agent.status();
-        let background = if active {
-            rgb(theme::term().background)
-        } else {
-            ui.tab_inactive
-        };
-        let top = match status {
-            AgentStatus::Waiting => rgb(theme::AMBER),
-            AgentStatus::Done => rgb(theme::EMERALD),
-            AgentStatus::Working => ui.accent,
-            AgentStatus::Idle if active => ui.accent,
-            AgentStatus::Idle => background,
-        };
         let dot = match status {
             AgentStatus::Waiting => rgb(theme::AMBER),
             AgentStatus::Working => ui.accent_icon,
@@ -630,42 +581,38 @@ impl Workspace {
             .flex()
             .flex_none()
             .items_center()
-            .gap(px(6.))
+            .gap(px(7.))
             .h_full()
-            .min_w(px(110.))
             .max_w(px(240.))
-            .px_3()
-            .border_r_1()
-            .border_color(ui.line_subtle)
             .cursor_pointer()
-            .bg(background)
             .text_color(if active { ui.fg } else { ui.fg_muted })
+            .when(active, |tab| tab.font_weight(FontWeight::MEDIUM))
             .when(!active, |tab| {
-                tab.hover(|style| style.bg(ui.tab_hover).text_color(ui.fg_secondary))
-                    .child(line_below())
+                tab.hover(|style| style.text_color(ui.fg_secondary))
             })
             .child(
                 div()
                     .absolute()
-                    .top_0()
+                    .bottom_0()
                     .left_0()
                     .right_0()
                     .h(px(2.))
-                    .bg(top.opacity(if active { 1. } else { 0.75 })),
+                    .rounded_full()
+                    .when(active, |line| line.bg(ui.accent)),
             )
             .child(div().size(px(6.)).flex_none().rounded_full().bg(dot))
-            .child(icon("terminal", 14., ui.fg_muted))
             .child(match rename {
                 Some(rename) => div()
                     .id("rename")
                     .flex()
-                    .w(px(96.))
+                    .w(px(110.))
                     .px_1()
                     .py(px(1.))
-                    .rounded(px(2.))
+                    .rounded(px(3.))
                     .border_1()
                     .border_color(ui.accent)
                     .bg(ui.input)
+                    .font_weight(FontWeight::NORMAL)
                     .on_click(|_, _, cx| cx.stop_propagation())
                     .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
                         if event.keystroke.key == "escape" {
@@ -686,15 +633,11 @@ impl Workspace {
                 div()
                     .id("close")
                     .group("close")
-                    .ml_auto()
                     .p(px(2.))
                     .rounded(px(3.))
-                    .when(!active, |close| {
-                        close
-                            .invisible()
-                            .group_hover("tab", |style| style.visible())
-                    })
-                    .hover(|style| style.bg(ui.surface_hover))
+                    .invisible()
+                    .group_hover("tab", |style| style.visible())
+                    .hover(|style| style.bg(ui.fg.opacity(0.08)))
                     .child(ui::lit_icon("x", 12., "close", false))
                     .tip(self.tooltip("Close tab", "closeTab"))
                     .on_click(cx.listener(move |this, _, window, cx| {
@@ -714,7 +657,8 @@ impl Workspace {
             )
     }
 
-    pub fn render_tabs(&mut self, _: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    /// The workspace's name, where it is and what it is doing, its actions and its tabs.
+    pub fn render_header(&mut self, _: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let ui = theme::ui();
         let (count, active) = self
             .spaces
@@ -724,282 +668,171 @@ impl Workspace {
         let tabs: Vec<_> = (0..count)
             .map(|ix| self.render_tab(ix, ix == active && !git_open, cx))
             .collect();
-        let branch = self.current_branch().filter(|_| self.is_git());
-        let keys = shortcuts::format(&self.keybindings, "toggleGitPanel");
-        let action = if git_open {
-            "Back to terminal"
-        } else {
-            "Open Source Control & Diff view"
+        let git = self.is_git();
+        let emoji = self.current_project().and_then(|p| p.emoji.clone());
+        let name = self.current_name().unwrap_or_default();
+        let home = std::env::var("HOME").unwrap_or_default();
+        let place = match self.current.strip_prefix(&home) {
+            Some(rest) if !home.is_empty() => format!("~{rest}"),
+            _ => self.current.clone(),
         };
-        div()
-            .size_full()
+        let (color, status) = self.presence(cx);
+        let terminals = match count {
+            1 => "1 terminal".to_string(),
+            n => format!("{n} terminals"),
+        };
+        let dot = || div().flex_none().child("·");
+        let subtitle = div()
             .flex()
-            .bg(ui.tab_inactive)
-            .text_size(px(12.))
-            .child(
+            .min_w_0()
+            .items_center()
+            .gap(px(6.))
+            .h(px(18.))
+            .text_size(px(12.5))
+            .line_height(px(18.))
+            .text_color(ui.fg_muted)
+            .children(self.current_branch().filter(|_| git).map(|branch| {
                 div()
-                    .id("tabs")
-                    .flex()
-                    .min_w_0()
-                    .h_full()
-                    .overflow_x_scroll()
-                    .track_scroll(&self.tabs_scroll)
-                    .children(tabs),
-            )
-            .child(
-                div()
-                    .id("new-tab")
-                    .group("new-tab")
-                    .relative()
                     .flex()
                     .flex_none()
-                    .w(px(32.))
                     .items_center()
-                    .justify_center()
-                    .cursor_pointer()
-                    .hover(|style| style.bg(ui.surface_hover))
-                    .child(line_below())
-                    .child(ui::lit_icon("plus", 14., "new-tab", false))
+                    .gap_1()
+                    .child(icon("git-branch", 12., ui.fg_muted))
+                    .child(branch)
+            }))
+            .when(git, |row| row.child(dot()))
+            .child(div().min_w_0().truncate().child(place))
+            .child(dot())
+            .child(div().flex_none().child(terminals))
+            .child(dot())
+            .child(div().flex_none().text_color(color).child(status));
+        let link = |id: &'static str, label: &'static str, framed: bool, on: bool| {
+            div()
+                .id(id)
+                .flex()
+                .flex_none()
+                .items_center()
+                .h(px(26.))
+                .px(px(8.))
+                .rounded(px(5.))
+                .border_1()
+                .cursor_pointer()
+                .text_size(px(13.))
+                .text_color(ui.accent_text)
+                .map(|link| match (on, framed) {
+                    (true, _) => link.border_color(ui.accent_ring).bg(ui.accent_soft),
+                    (_, true) => link
+                        .border_color(ui.line)
+                        .hover(|style| style.bg(ui.fg.opacity(0.06))),
+                    _ => link
+                        .border_color(gpui::transparent_black())
+                        .hover(|style| style.bg(ui.fg.opacity(0.06))),
+                })
+                .child(label)
+        };
+        let actions = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap_2()
+            .child(
+                link("header-new-tab", "New Terminal", true, false)
                     .tip(self.tooltip("New terminal tab", "newTab"))
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.hint("newTab", cx);
                         this.open_tab(window, cx);
                     })),
             )
-            .child(div().relative().flex_1().h_full().child(line_below()))
-            .children(branch.map(|branch| {
-                div()
-                    .relative()
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .px_2()
-                    .child(line_below())
-                    .child(
-                        div()
-                            .id("branch")
-                            .flex()
-                            .h(px(26.))
-                            .max_w(px(260.))
-                            .items_center()
-                            .gap(px(6.))
-                            .px_2()
-                            .rounded(px(3.))
-                            .cursor_pointer()
-                            .text_size(px(11.5))
-                            .font_family(self.family.clone())
-                            .map(|button| {
-                                if git_open {
-                                    button.bg(ui.accent_soft).text_color(ui.accent_text)
-                                } else {
-                                    button
-                                        .text_color(ui.fg_secondary)
-                                        .hover(|style| style.bg(ui.surface_hover).text_color(ui.fg))
-                                }
-                            })
-                            .child(icon("git-branch", 14., ui.accent_icon))
-                            .child(div().min_w_0().truncate().child(branch))
-                            .children(keys.map(|keys| ui::kbd(keys, &self.family)))
-                            .tip(self.tooltip(action, "toggleGitPanel"))
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.click_git(window, cx)),
-                            ),
-                    )
-            }))
-            .into_any_element()
-    }
-
-    /// What the agents are doing everywhere, or a way to set their hooks up.
-    fn status_agents(&self, item: Stateful<Div>, cx: &App) -> Stateful<Div> {
-        let ui = theme::ui();
-        let Some(summary) = self.overall(cx) else {
-            return item
-                .gap_1()
-                .text_color(ui.fg_muted)
-                .child(icon("bot", 12., ui.fg_muted))
-                .child("Hooks")
-                .tip("Configure Agent Status Hooks");
-        };
-        let (count, color) = (summary.count, status_color(summary.state.status));
-        let (mark, label, tip) = match summary.state.status {
-            AgentStatus::Waiting => (
-                div()
-                    .size(px(6.))
-                    .rounded_full()
-                    .bg(color)
-                    .into_any_element(),
-                "waiting",
-                "Agents waiting for your reply — click to configure hooks",
-            ),
-            AgentStatus::Working => (
-                ui::spinner(12., color).into_any_element(),
-                "working",
-                "Agents currently working — click to configure hooks",
-            ),
-            _ => (
-                icon("check", 12., color).into_any_element(),
-                "done",
-                "Agents finished — click to configure hooks",
-            ),
-        };
-        item.text_color(color)
-            .child(mark)
-            .child(format!("{count} {label}"))
-            .tip(tip)
-    }
-
-    pub fn render_status(&mut self, _: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let ui = theme::ui();
-        let item = |id: &'static str| {
-            let lit = match id {
-                "status-workspace" => ui.badge_hover,
-                _ => ui.surface_hover,
-            };
-            div()
-                .id(id)
-                .flex()
-                .flex_none()
-                .h_full()
-                .items_center()
-                .gap(px(6.))
-                .px(px(10.))
-                .cursor_pointer()
-                .hover(|style| style.bg(lit))
-        };
-        let name = self.current_name();
-        let workspace_tip = match &name {
-            Some(name) => format!("Active workspace: {name} — click to open another folder"),
-            None => "Open Project Folder".into(),
-        };
-        let pair = shortcuts::format_pair(&self.keybindings, "zoomIn", "zoomOut");
-        let reset = shortcuts::format(&self.keybindings, "zoomReset");
-        let zoom_tip = [
-            pair.map(|keys| format!("{keys} to zoom")),
-            Some(match reset {
-                Some(keys) => format!("click or {keys} to reset"),
-                None => "click to reset".into(),
-            }),
-        ];
-        let zoom_tip: Vec<_> = zoom_tip.into_iter().flatten().collect();
-        let tabs = self.spaces.get(&self.current).map_or(0, |s| s.tabs.len());
-        let exit = self.active_tab().and_then(|tab| tab.read(cx).exit);
-        let hint = self.shortcut_hint.as_ref().map(|(label, keys, _)| {
-            div()
-                .flex()
-                .min_w_0()
-                .items_center()
-                .gap_2()
-                .px(px(10.))
-                .text_color(ui.fg_secondary)
-                .child(icon("keyboard", 14., ui.accent_icon))
-                .child(*label)
-                .child(
-                    ui::kbd(keys.clone(), &self.family)
-                        .border_color(ui.line_strong)
-                        .text_color(ui.fg),
+            .when(git, |actions| {
+                let label = if git_open { "Changes: On" } else { "Changes" };
+                let tip = if git_open {
+                    "Back to terminal"
+                } else {
+                    "Open Source Control & Diff view"
+                };
+                actions.child(
+                    link("header-git", label, true, git_open)
+                        .tip(self.tooltip(tip, "toggleGitPanel"))
+                        .on_click(cx.listener(|this, _, window, cx| this.click_git(window, cx))),
                 )
-        });
-        let branch = self.current_branch().filter(|_| self.is_git());
-        let left = div()
-            .flex()
-            .h_full()
-            .min_w_0()
-            .items_center()
-            .child(
-                item("status-workspace")
-                    .px_3()
-                    .bg(ui.badge_bg)
-                    .text_color(ui.badge_fg)
-                    .font_weight(FontWeight::MEDIUM)
-                    .child(icon("terminal", 14., ui.badge_fg))
-                    .child(
-                        div()
-                            .max_w(px(140.))
-                            .truncate()
-                            .child(name.unwrap_or("Orca Lite".into())),
-                    )
-                    .tip(self.tooltip(&workspace_tip, "addProject"))
-                    .on_click(cx.listener(|this, _, window, cx| this.click_add(window, cx))),
-            )
-            .children(branch.map(|branch| {
-                let tip = "Toggle Source Control — Changes & History";
-                item("status-branch")
-                    .max_w(px(200.))
-                    .child(icon("git-branch", 14., ui.statusbar_fg))
-                    .child(
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .font_family(self.family.clone())
-                            .text_size(px(11.))
-                            .child(branch),
-                    )
-                    .tip(self.tooltip(tip, "toggleGitPanel"))
-                    .on_click(cx.listener(|this, _, window, cx| this.click_git(window, cx)))
-            }))
-            .child(
-                self.status_agents(item("status-agents"), cx)
-                    .on_click(cx.listener(|this, _, window, cx| this.show_hooks(window, cx))),
-            );
-        let right = div()
-            .flex()
-            .flex_none()
-            .h_full()
-            .items_center()
-            .map(|right| match exit {
-                Some(code) => right.child(
-                    item("restart")
-                        .text_color(rgb(theme::AMBER))
-                        .child(icon("rotate-cw", 12., rgb(theme::AMBER)))
-                        .child(code.map_or("Exited".into(), |code| format!("Exited ({code})")))
-                        .tip("Shell exited — click to restart terminal")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            if let Some(tab) = this.active_tab().cloned() {
-                                tab.update(cx, |tab, cx| tab.restart(cx));
-                                cx.notify();
-                            }
-                        })),
-                ),
-                None if tabs > 0 => {
-                    let text = match tabs {
-                        1 => "1 Terminal".into(),
-                        _ => format!("{tabs} Terminals"),
-                    };
-                    right.child(div().px_2().text_color(ui.fg_muted).child(text))
-                }
-                None => right,
             })
-            .child(
-                item("zoom")
-                    .font_family(self.family.clone())
-                    .text_size(px(11.))
-                    .child(format!("{}px", self.font_size))
-                    .tip(format!("Terminal font size ({})", zoom_tip.join(", ")))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.hint("zoomReset", cx);
-                        this.zoom(DEFAULT_FONT_SIZE, cx);
-                    })),
-            )
-            .child(
-                item("status-theme")
-                    .child(icon("palette", 14., ui.statusbar_fg))
-                    .child(theme::active().name)
-                    .tip("Change Color Theme")
-                    .on_click(cx.listener(|this, _, window, cx| this.show_themes(window, cx))),
+            .when_some(
+                self.current_project().map(|p| p.id.clone()),
+                |actions, id| {
+                    actions.child(
+                        link("header-options", "Options", false, false)
+                            .tip("Project options")
+                            .on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
+                                let at = event.position() + gpui::point(px(8.), px(14.));
+                                this.project_menu = Some((id.clone(), at));
+                                cx.notify();
+                            })),
+                    )
+                },
             );
+        let title = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .h(px(26.))
+            .text_size(px(19.))
+            .line_height(px(26.))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(ui.fg)
+            .children(emoji)
+            .child(div().min_w_0().truncate().child(name));
         div()
             .size_full()
             .flex()
-            .items_center()
-            .justify_between()
-            .bg(ui.statusbar)
-            .border_t_1()
-            .border_color(ui.line_subtle)
-            .text_size(px(12.))
-            .text_color(ui.statusbar_fg)
-            .child(left)
-            .children(hint)
-            .child(right)
+            .flex_col()
+            .px(px(CARD_MARGIN + 6.))
+            .pt(px(16.))
+            .child(
+                div()
+                    .flex()
+                    .items_start()
+                    .gap_4()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(2.))
+                            .child(title)
+                            .child(subtitle),
+                    )
+                    .child(actions),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .h(px(32.))
+                    .mt(px(8.))
+                    .items_center()
+                    .gap(px(8.))
+                    .text_size(px(13.))
+                    .child(
+                        div()
+                            .id("tabs")
+                            .flex()
+                            .min_w_0()
+                            .h_full()
+                            .gap(px(18.))
+                            .overflow_x_scroll()
+                            .track_scroll(&self.tabs_scroll)
+                            .children(tabs),
+                    )
+                    .child(
+                        ui::icon_button("new-tab", "plus", 24., false)
+                            .tip(self.tooltip("New terminal tab", "newTab"))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.hint("newTab", cx);
+                                this.open_tab(window, cx);
+                            })),
+                    ),
+            )
             .into_any_element()
     }
 
@@ -1297,15 +1130,4 @@ impl Workspace {
             );
         Some(deferred(popup).with_priority(1).into_any_element())
     }
-}
-
-/// The edge of the tab strip, which the active tab interrupts.
-fn line_below() -> Div {
-    div()
-        .absolute()
-        .bottom_0()
-        .left_0()
-        .right_0()
-        .h(px(1.))
-        .bg(theme::ui().line_subtle)
 }

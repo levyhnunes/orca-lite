@@ -4,6 +4,7 @@ use crate::{
     agent::{AgentState, AgentStatus, AgentStatusReason},
     git::WorktreeInfo,
     icons::icon,
+    shortcuts,
     store::Project,
     theme,
     ui::{self, Tip},
@@ -112,18 +113,20 @@ impl Workspace {
         let ui = theme::ui();
         (tabs > 0).then(|| {
             div()
+                .id("tab-count")
                 .flex_none()
-                .px_1()
-                .rounded(px(2.))
-                .bg(ui.badge)
                 .text_color(ui.fg_muted)
-                .font_family(self.family.clone())
-                .text_size(px(10.))
+                .text_size(px(11.5))
                 .child(tabs.to_string())
+                .tip(match tabs {
+                    1 => "1 terminal open".to_string(),
+                    _ => format!("{tabs} terminals open"),
+                })
                 .into_any_element()
         })
     }
 
+    /// A rounded row inset from the edges; the current one is filled.
     fn tree_row(&self, id: SharedString, active: bool) -> Stateful<Div> {
         let ui = theme::ui();
         div()
@@ -133,32 +136,26 @@ impl Workspace {
             .flex()
             .flex_none()
             .items_center()
-            .gap(px(if self.comfortable { 8. } else { 6. }))
-            .h(px(if self.comfortable { 28. } else { 24. }))
-            .pr_2()
-            .text_size(px(12.))
+            .gap(px(9.))
+            .mx_2()
+            .h(px(if self.comfortable { 32. } else { 28. }))
+            .px(px(9.))
+            .rounded(px(6.))
+            .text_size(px(13.))
             .cursor_pointer()
             .map(|row| {
                 if active {
-                    row.bg(ui.list_active).text_color(ui.list_active_fg)
+                    row.bg(ui.fg.opacity(0.12)).text_color(ui.fg)
                 } else {
                     row.text_color(ui.fg_secondary)
-                        .hover(|style| style.bg(ui.surface_hover).text_color(ui.fg))
+                        .hover(|style| style.bg(ui.fg.opacity(0.06)).text_color(ui.fg))
                 }
             })
     }
 
-    /// A row below a project, with the tree's vertical guide.
+    /// A row below a project, its icon under the project's name.
     fn nested_row(&self, id: SharedString, active: bool) -> Stateful<Div> {
-        self.tree_row(id, active).pl(px(28.)).child(
-            div()
-                .absolute()
-                .top_0()
-                .bottom_0()
-                .left(px(15.))
-                .w(px(1.))
-                .bg(theme::ui().line_subtle),
-        )
+        self.tree_row(id, active).pl(px(34.))
     }
 
     /// The row of a worktree, or of the project's own folder when `extra` is `None`.
@@ -172,8 +169,8 @@ impl Workspace {
         let path = extra.map_or(&project.path, |w| &w.path).clone();
         let active = self.current == path;
         let group = SharedString::from(format!("wt:{path}"));
-        let (name, color, label) = match extra {
-            Some(worktree) => ("git-fork", ui.worktree_icon, worktree_label(worktree)),
+        let (name, label) = match extra {
+            Some(worktree) => ("git-fork", worktree_label(worktree)),
             None => {
                 let repo = self.repos.get(&project.id);
                 let main = repo.and_then(|repo| {
@@ -185,39 +182,14 @@ impl Workspace {
                 let label = branch
                     .or_else(|| repo.and_then(|repo| repo.current_branch.clone()))
                     .or_else(|| main.filter(|w| w.is_detached).map(worktree_label));
-                ("git-branch", ui.accent_icon, label.unwrap_or("HEAD".into()))
+                ("git-branch", label.unwrap_or("HEAD".into()))
             }
         };
-        let color = if active { ui.list_active_fg } else { color };
+        let color = if active { ui.fg } else { ui.fg_muted };
         self.nested_row(group.clone(), active)
-            .child(icon(name, 12., color))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .font_family(self.family.clone())
-                    .text_size(px(if self.comfortable { 12. } else { 11.5 }))
-                    .child(label),
-            )
-            .when(extra.is_none(), |row| {
-                let (background, color) = if active {
-                    (theme::tint(0xffffff, 0x26), ui.list_active_fg)
-                } else {
-                    (ui.badge, ui.fg_muted)
-                };
-                row.child(
-                    div()
-                        .flex_none()
-                        .px_1()
-                        .rounded(px(2.))
-                        .bg(background)
-                        .text_color(color)
-                        .text_size(px(9.))
-                        .font_weight(FontWeight::MEDIUM)
-                        .child("root"),
-                )
-            })
+            .when(active, |row| row.font_weight(FontWeight::MEDIUM))
+            .child(icon(name, 14., color))
+            .child(div().flex_1().min_w_0().truncate().child(label))
             .children(self.status_slot(&[&path], cx).map(|slot| {
                 // The trash icon takes its place under the pointer.
                 div().child(slot).when(extra.is_some(), |slot| {
@@ -230,13 +202,13 @@ impl Workspace {
                     div()
                         .id("remove")
                         .absolute()
-                        .right_2()
+                        .right(px(6.))
                         .p(px(2.))
                         .rounded(px(3.))
                         .invisible()
                         .group_hover(group, |style| style.visible())
                         .hover(|style| style.bg(ui.danger_soft))
-                        .child(icon("trash-2", 12., color))
+                        .child(icon("trash-2", 13., ui.fg_muted))
                         .tip("Remove worktree")
                         .on_click(cx.listener(move |this, _, window, cx| {
                             cx.stop_propagation();
@@ -274,7 +246,7 @@ impl Workspace {
                 .flex_none()
                 .p(px(2.))
                 .rounded(px(3.))
-                .hover(|style| style.bg(ui.badge))
+                .hover(|style| style.bg(ui.fg.opacity(0.1)))
                 .child(ui::lit_icon(name, 14., id, false))
         };
         let toggle = |this: &mut Self, id: &str, cx: &mut Context<Self>| {
@@ -284,36 +256,24 @@ impl Workspace {
             cx.notify();
         };
         let (id, path) = (project.id.clone(), project.path.clone());
+        let folder = if expanded { "folder-open" } else { "folder" };
         self.tree_row(group.clone(), active)
-            .pl_2()
-            .when(self.comfortable, |row| row.h(px(30.)).text_size(px(12.5)))
             .when(!active, |row| row.text_color(ui.fg))
-            .when(!active && menu_open, |row| row.bg(ui.surface_hover))
-            .child(div().size(px(16.)).flex_none().when(is_git, |slot| {
-                let chevron = if expanded {
-                    "chevron-down"
-                } else {
-                    "chevron-right"
-                };
-                slot.pt(px(1.)).child(icon(chevron, 14., ui.fg_muted))
-            }))
+            .when(!active && menu_open, |row| row.bg(ui.fg.opacity(0.06)))
             .child(
                 div()
                     .id("emoji")
                     .flex()
                     .flex_none()
-                    .size(px(17.))
+                    .size(px(18.))
                     .items_center()
                     .justify_center()
-                    .rounded(px(2.))
-                    .hover(|style| style.bg(ui.badge))
-                    .text_size(px(13.))
+                    .rounded(px(3.))
+                    .hover(|style| style.bg(ui.fg.opacity(0.1)))
+                    .text_size(px(14.))
                     .child(match &project.emoji {
                         Some(emoji) => emoji.clone().into_any_element(),
-                        None if is_git => {
-                            icon("folder-git-2", 14., ui.accent_icon).into_any_element()
-                        }
-                        None => icon("folder-open", 14., ui.fg_muted).into_any_element(),
+                        None => icon(folder, 16., ui.fg_secondary).into_any_element(),
                     })
                     .tip(match project.emoji {
                         Some(_) => "Change project emoji",
@@ -347,6 +307,14 @@ impl Workspace {
                     .right(px(6.))
                     .flex()
                     .gap(px(2.))
+                    .when(is_git, |actions| {
+                        let chevron = if expanded {
+                            "chevron-down"
+                        } else {
+                            "chevron-right"
+                        };
+                        actions.child(div().p(px(2.)).child(icon(chevron, 14., ui.fg_muted)))
+                    })
                     .when(!menu_open, |actions| {
                         actions
                             .invisible()
@@ -397,7 +365,9 @@ impl Workspace {
             let extra = self.extra_worktrees(project);
             let first = rows.is_empty();
             let header = self.project_header(project, is_git, expanded, cx);
-            rows.push(header.when(self.comfortable && !first, |row| row.mt(px(6.))));
+            rows.push(header.when(!first, |row| {
+                row.mt(px(if self.comfortable { 8. } else { 4. }))
+            }));
             let at = std::iter::once(&project.path)
                 .chain(extra.iter().map(|w| &w.path))
                 .position(|path| *path == self.current);
@@ -416,10 +386,8 @@ impl Workspace {
             let id = project.id.clone();
             rows.push(
                 self.nested_row(format!("new:{id}").into(), false)
-                    .h(px(if self.comfortable { 26. } else { 22. }))
-                    .text_size(px(if self.comfortable { 11.5 } else { 11. }))
                     .text_color(ui.fg_muted)
-                    .child(icon("git-branch-plus", 12., ui.fg_muted))
+                    .child(icon("plus", 14., ui.fg_muted))
                     .child("New worktree...")
                     .on_click(
                         cx.listener(move |this, _, window, cx| this.new_worktree(&id, window, cx)),
@@ -431,117 +399,80 @@ impl Workspace {
 
     pub fn render_sidebar(&mut self, _: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let ui = theme::ui();
-        let (density, spacing) = if self.comfortable {
-            (
-                "rows-2",
-                "Explorer spacing: Comfortable (switch to Compact)",
-            )
-        } else {
-            (
-                "rows-3",
-                "Explorer spacing: Compact (switch to Comfortable)",
-            )
-        };
         let filtered = self.filter.len();
-        let filter_color = if filtered > 0 {
-            ui.accent_text
-        } else {
-            ui.fg_muted
-        };
         let total = self.projects.len();
-        let count = match (total, filtered) {
-            (0, _) => None,
-            (_, 0) => Some(total.to_string()),
-            _ => Some(format!("{}/{total}", self.visible_projects().len())),
+        let keys = |id| shortcuts::format(&self.keybindings, id);
+        let action = |id: &'static str, name: &'static str, label: &'static str| {
+            div()
+                .id(id)
+                .group(id)
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(px(9.))
+                .mx_2()
+                .h(px(30.))
+                .px(px(9.))
+                .rounded(px(6.))
+                .cursor_pointer()
+                .text_size(px(13.))
+                .text_color(ui.fg_secondary)
+                .hover(|style| style.bg(ui.fg.opacity(0.06)).text_color(ui.fg))
+                .child(ui::lit_icon(name, 16., id, false))
+                .child(div().flex_1().child(label))
         };
-        let header = div()
-            .flex()
-            .flex_none()
-            .h(px(38.))
-            .items_center()
-            .gap_1()
-            .pl_4()
-            .pr_2()
-            .text_size(px(11.))
-            .text_color(ui.fg_secondary)
-            .child(div().flex_1().child("EXPLORER"))
-            .child(
-                ui::icon_button("density", density, 28., self.comfortable)
-                    .tip(spacing)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.comfortable = !this.comfortable;
-                        cx.notify();
-                    })),
-            )
-            .child(
+        let shortcut = |id: &'static str, keys: Option<String>| {
+            keys.map(|keys| {
                 div()
-                    .id("filter-projects")
-                    .flex()
-                    .flex_none()
-                    .h(px(28.))
-                    .items_center()
-                    .gap_1()
-                    .px(px(6.))
-                    .rounded(px(4.))
-                    .cursor_pointer()
-                    .hover(|style| style.bg(ui.surface_hover))
-                    .text_color(filter_color)
-                    .child(icon("list-filter", 17., filter_color))
-                    .when(filtered > 0, |button| button.child(filtered.to_string()))
+                    .invisible()
+                    .group_hover(id, |style| style.visible())
+                    .text_size(px(11.))
+                    .text_color(ui.fg_muted)
+                    .child(keys)
+            })
+        };
+        let top = div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .pt(px(8.))
+            .pb(px(10.))
+            .when(!self.current.is_empty(), |top| {
+                top.child(
+                    action("sidebar-new-tab", "plus", "New Terminal")
+                        .children(shortcut("sidebar-new-tab", keys("newTab")))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.hint("newTab", cx);
+                            this.open_tab(window, cx);
+                        })),
+                )
+            })
+            .child(
+                action("filter-projects", "search", "Search")
+                    .map(|row| match filtered {
+                        0 => row.children(shortcut("filter-projects", keys("openProjectFilter"))),
+                        _ => row.child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(ui.accent_text)
+                                .child(format!("{}/{total}", self.visible_projects().len())),
+                        ),
+                    })
                     .tip(self.tooltip("Filter projects", "openProjectFilter"))
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.hint("openProjectFilter", cx);
                         this.show_filter(window, cx);
                     })),
-            )
-            .child(
-                ui::icon_button("add-project", "folder-plus", 28., false)
-                    .tip(self.tooltip("Open Project Folder", "addProject"))
-                    .on_click(cx.listener(|this, _, window, cx| this.click_add(window, cx))),
             );
-        let chevron = if self.section_open {
-            "chevron-down"
-        } else {
-            "chevron-right"
-        };
-        let section = div()
-            .id("section")
-            .flex()
-            .flex_none()
-            .h(px(22.))
-            .items_center()
-            .gap(px(2.))
-            .pl_1()
-            .pr_2()
-            .border_t_1()
-            .border_color(ui.line_subtle)
-            .cursor_pointer()
-            .text_size(px(11.))
-            .font_weight(FontWeight::BOLD)
-            .text_color(ui.fg)
-            .child(icon(chevron, 14., ui.fg))
-            .child("WORKSPACES")
-            .children(count.map(|count| {
-                div()
-                    .ml(px(6.))
-                    .font_family(self.family.clone())
-                    .font_weight(FontWeight::NORMAL)
-                    .text_size(px(10.))
-                    .text_color(ui.fg_muted)
-                    .child(count)
-            }))
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.section_open = !this.section_open;
-                this.reveal = true;
-                cx.notify();
-            }));
         let content = if total == 0 {
             div()
                 .flex()
                 .flex_col()
+                .flex_1()
                 .gap_3()
-                .p_4()
-                .text_size(px(12.))
+                .px_4()
+                .py_2()
+                .text_size(px(12.5))
                 .text_color(ui.fg_muted)
                 .child("You have not yet opened a project folder.")
                 .child(
@@ -562,12 +493,72 @@ impl Workspace {
                 .min_h_0()
                 .flex()
                 .flex_col()
-                .py(px(if self.comfortable { 6. } else { 2. }))
+                .pb_2()
                 .overflow_y_scroll()
                 .track_scroll(&self.sidebar_scroll)
                 .children(rows)
                 .into_any_element()
         };
+        let agents = self.overall(cx).map(|summary| {
+            div()
+                .absolute()
+                .top(px(3.))
+                .right(px(3.))
+                .size(px(7.))
+                .rounded_full()
+                .bg(status_color(summary.state.status))
+        });
+        let (density, spacing) = if self.comfortable {
+            (
+                "rows-2",
+                "Explorer spacing: Comfortable (switch to Compact)",
+            )
+        } else {
+            (
+                "rows-3",
+                "Explorer spacing: Compact (switch to Comfortable)",
+            )
+        };
+        let footer = div()
+            .flex()
+            .flex_none()
+            .h(px(44.))
+            .items_center()
+            .gap_1()
+            .px_3()
+            .border_t_1()
+            .border_color(ui.line_subtle)
+            .child(
+                ui::icon_button("add-project", "folder-plus", 28., false)
+                    .tip(self.tooltip("Open Project Folder", "addProject"))
+                    .on_click(cx.listener(|this, _, window, cx| this.click_add(window, cx))),
+            )
+            .child(
+                ui::icon_button("density", density, 28., false)
+                    .tip(spacing)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.comfortable = !this.comfortable;
+                        cx.notify();
+                    })),
+            )
+            .child(div().flex_1())
+            .child(
+                ui::icon_button("agents", "bot", 28., false)
+                    .relative()
+                    .children(agents)
+                    .tip("Agent Status & Hooks")
+                    .on_click(cx.listener(|this, _, window, cx| this.show_hooks(window, cx))),
+            )
+            .child(
+                ui::icon_button("shortcuts", "keyboard", 28., false)
+                    .tip(self.tooltip("Keyboard Shortcuts", "openShortcuts"))
+                    .on_click(cx.listener(|this, _, window, cx| this.click_shortcuts(window, cx))),
+            )
+            .child(
+                ui::icon_button("themes", "palette", 28., false)
+                    .tip("Color Theme & Appearance")
+                    .on_click(cx.listener(|this, _, window, cx| this.show_themes(window, cx))),
+            );
         div()
             .relative()
             .size_full()
@@ -576,9 +567,9 @@ impl Workspace {
             .bg(ui.sidebar)
             .border_r_1()
             .border_color(ui.line_subtle)
-            .child(header)
-            .child(section)
-            .when(self.section_open, |sidebar| sidebar.child(content))
+            .child(top)
+            .child(content)
+            .child(footer)
             .child(
                 div()
                     .id("edge")

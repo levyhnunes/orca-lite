@@ -14,9 +14,9 @@ macro_rules! icons {
 }
 
 icons! {
-    "arrow-down-to-line" "ban" "bell" "bell-off" "bot" "check" "chevron-down" "chevron-right"
+    "arrow-down-to-line" "ban" "bell" "bell-off" "bot" "check" "chevron-down" "chevron-left" "chevron-right"
     "circle-check" "cloud" "copy" "ellipsis" "file-code-2" "file-warning" "files" "fold-vertical"
-    "folder-git-2" "folder-open" "folder-plus" "git-branch" "git-branch-plus"
+    "folder" "folder-git-2" "folder-open" "folder-plus" "git-branch" "git-branch-plus"
     "git-commit-horizontal" "git-fork" "history" "info" "keyboard" "list-filter" "loader-circle"
     "palette" "panel-left" "panel-right" "plug" "plus" "refresh-cw" "rotate-ccw" "rotate-cw"
     "rows-2" "rows-3" "search" "smile" "smile-plus" "terminal" "trash-2" "triangle-alert"
