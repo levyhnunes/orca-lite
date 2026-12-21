@@ -23,7 +23,7 @@ use crate::{
 };
 use futures::{channel::mpsc::UnboundedReceiver, StreamExt};
 use gpui::{
-    deferred, div, prelude::*, px, rgb, AnyElement, App, Context, Div, DragMoveEvent, Entity,
+    deferred, div, prelude::*, px, AnyElement, App, Context, Div, DragMoveEvent, Entity,
     FocusHandle, Focusable, KeyDownEvent, PathPromptOptions, Pixels, Point, ScrollHandle,
     SharedString, Stateful, StyleRefinement, Subscription, SystemNotification, Task, WeakEntity,
     Window,
@@ -41,10 +41,7 @@ use std::{
 pub const DEFAULT_FONT_SIZE: f32 = 13.;
 pub const DEFAULT_SIDEBAR: f32 = 256.;
 const SIDEBAR_RANGE: (f32, f32) = (210., 520.);
-/// Space around the card that holds the terminal or the Git panel.
-pub const CARD_MARGIN: f32 = 16.;
-pub const TITLE_BAR: f32 = 40.;
-pub const HEADER: f32 = 106.;
+const ACTIVITY_BAR: f32 = 48.;
 /// Workspaces the back button remembers.
 const HISTORY: usize = 50;
 const TOAST: Duration = Duration::from_millis(3500);
@@ -109,8 +106,10 @@ impl Render for Pane {
 
 struct Panes {
     title: Entity<Pane>,
+    activity: Entity<Pane>,
     sidebar: Entity<Pane>,
-    header: Entity<Pane>,
+    tabs: Entity<Pane>,
+    status: Entity<Pane>,
 }
 
 pub struct Workspace {
@@ -128,7 +127,7 @@ pub struct Workspace {
     pub spaces: HashMap<String, Space>,
     /// Worktrees the app itself is removing, so the watcher's news of it is not news.
     removing: HashSet<String>,
-    /// The Git panel, which takes the whole window below the title bar to review changes.
+    /// The Git panel, which takes the place of the terminal to review changes.
     pub git: Option<Entity<GitPanel>>,
     /// Files marked as reviewed, by repository and path, with the changes they had then
     /// once those were read.
@@ -152,6 +151,7 @@ pub struct Workspace {
     pub font_size: f32,
     pub sidebar_open: bool,
     sidebar_width: f32,
+    pub section_open: bool,
     pub comfortable: bool,
     /// Workspaces shown before and after the current one, for back and forward.
     back: Vec<String>,
@@ -210,8 +210,10 @@ impl Workspace {
         };
         let panes = Panes {
             title: pane(Self::render_title),
+            activity: pane(Self::render_activity),
             sidebar: pane(Self::render_sidebar),
-            header: pane(Self::render_header),
+            tabs: pane(Self::render_tabs),
+            status: pane(Self::render_status),
         };
         let mut filter = state.project_filter_ids;
         filter.retain(|id| state.projects.iter().any(|project| project.id == *id));
@@ -248,6 +250,7 @@ impl Workspace {
             ),
             sidebar_open: !state.sidebar_collapsed,
             sidebar_width: clamp_sidebar(state.sidebar_width.map_or(DEFAULT_SIDEBAR, f32::from)),
+            section_open: true,
             back: Vec::new(),
             forward: Vec::new(),
             navigating: false,
@@ -660,7 +663,7 @@ impl Workspace {
             cx.background_executor().timer(ui::SPIN_EVERY).await;
             let spinning = this.update(cx, |this, cx| {
                 this.spinning = this.should_spin(cx);
-                for pane in [&this.panes.title, &this.panes.sidebar, &this.panes.header] {
+                for pane in [&this.panes.sidebar, &this.panes.tabs, &this.panes.status] {
                     pane.update(cx, |_, cx| cx.notify());
                 }
                 this.spinning
@@ -1461,40 +1464,16 @@ impl Render for Workspace {
                 .flex_none()
         };
         let column = |width: f32| StyleRefinement::default().h_full().w(px(width)).flex_none();
-        let opened = !self.current.is_empty();
-        let reviewing = self.git.is_some();
         let content = match (&self.git, self.active_tab()) {
             (Some(panel), _) => panel.clone().into_any_element(),
             (None, Some(tab)) => tab.clone().into_any_element(),
             (None, None) => self.render_empty(cx),
         };
-        // A rounded card when a workspace is open. Its children paint square corners, so a
-        // small inset keeps them inside the curve.
-        let content = div()
-            .flex_1()
-            .min_h_0()
-            .when(reviewing, |review| {
-                review.border_t_1().border_color(ui.line_subtle)
-            })
-            .when(opened && !reviewing, |card| {
-                card.mx(px(CARD_MARGIN))
-                    .mb(px(CARD_MARGIN))
-                    .p(px(2.))
-                    .rounded(px(8.))
-                    .border_1()
-                    .border_color(ui.line_subtle)
-                    .bg(rgb(theme::term().background))
-                    .overflow_hidden()
-            })
-            .child(content);
+        let opened = !self.current.is_empty();
         let width = f32::from(window.viewport_size().width);
         let sidebar = self.sidebar_width.min((width * 0.48).round());
-        let beside = self.sidebar_open && !reviewing;
-        self.content_width = match (reviewing, beside) {
-            (true, _) => width,
-            (_, true) => width - sidebar - 2. * CARD_MARGIN,
-            _ => width - 2. * CARD_MARGIN,
-        };
+        let beside = if self.sidebar_open { sidebar } else { 0. };
+        self.content_width = width - ACTIVITY_BAR - beside;
         let panes = &self.panes;
         self.with_commands(div().id("workspace"), cx)
             .size_full()
@@ -1505,17 +1484,18 @@ impl Render for Workspace {
             .track_focus(&self.focus)
             .on_drag_move(
                 cx.listener(|this, drag: &DragMoveEvent<SidebarEdge>, _, cx| {
-                    let width = f32::from(drag.event.position.x);
+                    let width = f32::from(drag.event.position.x) - ACTIVITY_BAR;
                     this.set_sidebar_width(width, cx);
                 }),
             )
-            .child(panes.title.clone().cached(row(TITLE_BAR)))
+            .child(panes.title.clone().cached(row(35.)))
             .child(
                 div()
                     .flex()
                     .flex_1()
                     .min_h_0()
-                    .when(beside, |body| {
+                    .child(panes.activity.clone().cached(column(ACTIVITY_BAR)))
+                    .when(self.sidebar_open, |body| {
                         body.child(panes.sidebar.clone().cached(column(sidebar)))
                     })
                     .child(
@@ -1525,13 +1505,14 @@ impl Render for Workspace {
                             .flex_col()
                             .flex_1()
                             .min_w_0()
-                            .when(opened && !reviewing, |main| {
-                                main.child(panes.header.clone().cached(row(HEADER)))
+                            .when(opened, |main| {
+                                main.child(panes.tabs.clone().cached(row(35.)))
                             })
-                            .child(content)
+                            .child(div().flex_1().min_h_0().child(content))
                             .children(self.render_toast()),
                     ),
             )
+            .child(panes.status.clone().cached(row(30.)))
             .children(self.render_popups(cx))
             .children(self.modal.as_ref().map(|modal| {
                 let escape = cx.listener(|this, event: &KeyDownEvent, window, cx| {

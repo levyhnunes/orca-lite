@@ -12,23 +12,17 @@ cargo test                               # unitários + testes na janela (macOS)
 
 ## Interface
 
-As funções são as do app, mas o layout é outro: sem barra de atividades nem barra de status.
+O visual é o do app: barra de título, barra de atividades, explorador, abas e barra de status.
+Por cima dele há o que o app não tem:
 
-- Barra de título: mostrar ou esconder a barra lateral, voltar e avançar entre os workspaces
-  abertos, e uma pílula com o workspace e o estado da aba visível, que abre o filtro de projetos.
-  À direita aparecem as dicas de atalho ou o resumo dos agentes.
-- Barra lateral: "New Terminal" e "Search" no topo, projetos como pastas com os worktrees
-  abaixo, e no rodapé os botões de abrir pasta, densidade, hooks, atalhos e temas.
-- Cabeçalho do worktree: "projeto / branch", pasta, número de terminais e estado. As ações
-  ficam à vista num grupo discreto ("Review", "Finder"), e as abas são texto sublinhado. As ações
-  do projeto, como criar worktree, ficam na barra lateral.
-- O terminal fica num cartão de cantos arredondados.
-- Revisão em tela cheia (⇧⌘G ou "Review"): ocupa a janela abaixo da barra de título, e Esc volta
-  ao terminal. À esquerda ficam os arquivos alterados, cada um com um círculo de "revisado". À
-  direita fica o diff, lado a lado ou unificado. R marca o arquivo e passa ao próximo. A marca
-  cai sozinha quando o arquivo muda depois de revisado. O relógio troca para o histórico de
-  commits. Arquivos só com linhas novas, ou só com removidas, ficam em uma coluna. Não há stage
-  nem descarte: o app também não tem.
+- Voltar e avançar entre os workspaces abertos, nas setas à esquerda da busca da barra de título.
+- Na barra de abas, um botão de pasta mostra a pasta do workspace no Finder.
+- Revisão das mudanças (⇧⌘G, ou o botão da branch na barra de abas): toma o lugar do
+  terminal, e Esc volta a ele. À esquerda ficam os arquivos alterados, cada um com um círculo de
+  "revisado". À direita fica o diff, lado a lado (com espaço) ou unificado. R marca o arquivo e
+  passa ao próximo. A marca cai sozinha quando o arquivo muda depois de revisado. O relógio troca
+  para o histórico de commits. Arquivos só com linhas novas, ou só com removidas, ficam em uma
+  coluna. Não há stage nem descarte: o app também não tem.
 - Comentários para o agente, como numa revisão de PR do GitHub: passe o mouse numa linha do
   diff e aperte o "+"; arraste para pegar várias, ou Shift+clique num "+" para estender. A caixa
   abre logo abaixo das linhas. Enter ("Start a review"/"Add to review") guarda o comentário, que
