@@ -118,7 +118,7 @@ Options:
 
 The target agent gets the message as a prompt when it is idle. If it is busy, the
 message waits until its turn ends. If the named agent is not open in this project,
-send opens it in a new tab (Claude Code, Codex CLI, Grok CLI; hooks must be installed).
+send opens it in a new tab (its Orca Lite hooks must be installed).
 If this command is not on PATH, run "$ORCA_LITE_MSG".
 USAGE
 }
@@ -317,6 +317,10 @@ impl AgentHookServer {
                 let _guard = sync_lock.lock().unwrap_or_else(PoisonError::into_inner);
                 let _ = ensure_hook_script(&sync_script_path);
                 let _ = ensure_msg_script(&sync_script_path);
+                // First prompts of agents that never started (app quit before the tab ran).
+                if let Some(dir) = sync_script_path.parent() {
+                    let _ = fs::remove_dir_all(dir.join(FIRST_PROMPT_DIR));
+                }
                 let Some(home) = sync_home else {
                     return;
                 };
@@ -399,7 +403,7 @@ EOF
 
 - The other agent does not see your conversation. Make the message self-contained: what you want, the files involved, and the form of the answer you expect.
 - If two tabs run the same agent, `send` fails and lists them: run `list` and use the tab id.
-- If the target is busy, the message waits until its turn ends. If the agent is not open, Orca Lite opens Claude Code, Codex CLI or Grok CLI in a new tab of the project; Antigravity CLI must be opened by the user.
+- If the target is busy, the message waits until its turn ends. If the agent is not open, Orca Lite opens it in a new tab of the project and the message reaches it when it is ready (Antigravity CLI gets it as its first prompt).
 - `send` returns at once with a message id. The answer arrives later as a new prompt in this terminal that starts with `[orca-lite] reply`. Do not sleep or poll for it: tell the user what you sent, end your turn, and continue when the reply arrives.
 
 ## Receiving
@@ -867,12 +871,22 @@ async fn handle_connection(mut stream: TcpStream, expected_token: &str, app: &Ap
         let worker_app = app.clone();
         // Checking which agents have hooks installed reads their config files.
         let reply = tauri::async_runtime::spawn_blocking(move || {
-            let home = worker_app.state::<AgentHookServer>().home_dir.clone();
+            let server = worker_app.state::<AgentHookServer>();
+            let home = server.home_dir.clone();
             let hooks_installed = |agent_id: &'static str| {
                 home.as_deref()
                     .is_some_and(|home| agent_hooks_installed(home, agent_id))
             };
-            handle_message_request(&req, &tab, &worker_app.state::<MessagingHub>(), &hooks_installed)
+            let mut reply = handle_message_request(
+                &req,
+                &tab,
+                &worker_app.state::<MessagingHub>(),
+                &hooks_installed,
+            );
+            if let (Some(launch), Some(dir)) = (reply.launch.as_mut(), server.script_path().parent()) {
+                prepare_first_prompt(launch, &dir.join(FIRST_PROMPT_DIR));
+            }
+            reply
         })
         .await;
         let Ok(reply) = reply else {
@@ -1145,13 +1159,16 @@ pub fn agent_display_name(agent_id: &str) -> &'static str {
     find_agent_spec(agent_id).map_or("Agent", |spec| spec.name)
 }
 
-/// Agents Orca Lite can open in a new tab for a message: those whose CLI reports
-/// `SessionStart`, so a fresh session is known to be ready. Their id is also the command.
+/// Agents Orca Lite can open in a new tab for a message.
 pub fn launchable_agent_ids() -> impl Iterator<Item = &'static str> {
     AGENT_SPECS
         .iter()
-        .filter(|spec| spec.events.iter().any(|e| e.name == "SessionStart"))
+        .filter(|spec| spec.launch.is_some())
         .map(|spec| spec.id)
+}
+
+pub fn agent_launch(agent_id: &str) -> Option<AgentLaunch> {
+    find_agent_spec(agent_id).and_then(|spec| spec.launch)
 }
 
 /// Whether the agent's own config file currently holds Orca Lite hooks. Reads the disk.
@@ -1340,6 +1357,22 @@ struct HookEventSpec {
     stdout: HookStdoutMode,
 }
 
+/// How the first message reaches an agent opened by `orca-lite-msg send`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FirstMessage {
+    /// Queued, and pasted once the agent's `SessionStart` hook reports it is idle.
+    AfterSessionStart,
+    /// Passed on the command line (`agy -i "<prompt>"`): the agent has no `SessionStart`.
+    AsInitialPrompt { flag: &'static str },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AgentLaunch {
+    /// What the user would type to start the agent (`agy`, not the id `antigravity`).
+    pub command: &'static str,
+    pub first_message: FirstMessage,
+}
+
 #[derive(Clone, Copy)]
 struct AgentIntegrationSpec {
     id: &'static str,
@@ -1354,6 +1387,8 @@ struct AgentIntegrationSpec {
     profile_markers: &'static [&'static str],
     /// Home-relative folder where the agent reads user skills; the `orca-lite` skill goes here.
     skills_dir_rel: &'static str,
+    /// How `orca-lite-msg send` opens this agent in a new tab, if it can.
+    launch: Option<AgentLaunch>,
     events: &'static [HookEventSpec],
     format: HookConfigFormat,
 }
@@ -1366,6 +1401,7 @@ const AGENT_SPECS: &[AgentIntegrationSpec] = &[
         detect_dirs_rel: &[".claude"],
         file_rel: ".claude/settings.json",
         skills_dir_rel: ".claude/skills",
+        launch: Some(AgentLaunch { command: "claude", first_message: FirstMessage::AfterSessionStart }),
         profile_dir_prefix: Some(".claude-"),
         profile_markers: &["settings.json", ".claude.json"],
         events: &[
@@ -1392,6 +1428,7 @@ const AGENT_SPECS: &[AgentIntegrationSpec] = &[
         detect_dirs_rel: &[".codex"],
         file_rel: ".codex/hooks.json",
         skills_dir_rel: ".agents/skills",
+        launch: Some(AgentLaunch { command: "codex", first_message: FirstMessage::AfterSessionStart }),
         profile_dir_prefix: None,
         profile_markers: &[],
         events: &[
@@ -1413,6 +1450,7 @@ const AGENT_SPECS: &[AgentIntegrationSpec] = &[
         detect_dirs_rel: &[".gemini/antigravity-cli", ".gemini/config"],
         file_rel: ".gemini/config/hooks.json",
         skills_dir_rel: ".gemini/config/skills",
+        launch: Some(AgentLaunch { command: "agy", first_message: FirstMessage::AsInitialPrompt { flag: "-i" } }),
         profile_dir_prefix: None,
         profile_markers: &[],
         events: &[
@@ -1435,6 +1473,7 @@ const AGENT_SPECS: &[AgentIntegrationSpec] = &[
         // Grok merges every `~/.grok/hooks/*.json`, so Orca Lite owns a file of its own.
         file_rel: ".grok/hooks/orca-lite.json",
         skills_dir_rel: ".grok/skills",
+        launch: Some(AgentLaunch { command: "grok", first_message: FirstMessage::AfterSessionStart }),
         profile_dir_prefix: None,
         profile_markers: &[],
         events: &[
@@ -1541,9 +1580,55 @@ fn find_target(home: &Path, target_id: &str) -> Result<IntegrationTarget, String
 }
 
 fn shell_quote(path: &Path) -> String {
-    let raw = path.to_string_lossy();
+    shell_quote_str(&path.to_string_lossy())
+}
+
+fn shell_quote_str(raw: &str) -> String {
     let escaped = raw.replace('\'', "'\\''");
     format!("'{escaped}'")
+}
+
+/// Folder, next to the scripts, for first prompts of agents opened with one (`agy -i`).
+const FIRST_PROMPT_DIR: &str = "messages";
+
+/// Makes `launch.command` pass its first prompt to the agent. The prompt goes through a
+/// private file read by command substitution, because the line is typed before the login
+/// shell starts, in canonical mode, where macOS cuts a line at 1024 bytes (`MAX_CANON`).
+/// Inside double quotes the file's text is never expanded again by the shell.
+fn prepare_first_prompt(launch: &mut messaging::LaunchRequest, dir: &Path) {
+    let Some(first) = launch.first_prompt.take() else {
+        return;
+    };
+    let path = dir.join(format!("{}.txt", first.message_id));
+    launch.command = match write_private_file(&path, &first.text) {
+        Ok(()) => {
+            let q = shell_quote(&path);
+            format!("{} {} \"$(cat {q} && rm -f {q})\"", launch.command, first.flag)
+        }
+        Err(err) => {
+            eprintln!("Orca Lite: could not write the first prompt file, typing it inline: {err}");
+            format!("{} {} {}", launch.command, first.flag, shell_quote_str(&first.text))
+        }
+    };
+}
+
+/// Writes `content` readable only by the user (folder `0700`, file `0600` on unix).
+fn write_private_file(path: &Path, content: &str) -> Result<(), String> {
+    use std::io::Write;
+    let dir = path.parent().ok_or_else(|| "Invalid file path".to_string())?;
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+        builder.mode(0o700);
+        options.mode(0o600);
+    }
+    builder.create(dir).map_err(|e| e.to_string())?;
+    let mut file = options.open(path).map_err(|e| e.to_string())?;
+    file.write_all(content.as_bytes()).map_err(|e| e.to_string())
 }
 
 fn build_hook_command(
@@ -2856,6 +2941,43 @@ mod tests {
         assert!(!home.join(".agents/skills/orca-lite").exists());
 
         let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn first_prompt_goes_through_a_private_file_and_a_short_line() {
+        let dir = std::env::temp_dir().join(format!("orca-lite-first-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let text = format!("[orca-lite] message m_7 from Claude Code:\nit's $(rm -rf ~) `x`\n{}", "y".repeat(10_000));
+        let mut launch = messaging::LaunchRequest {
+            tab_id: "term_agent".into(),
+            workspace_path: "/repo".into(),
+            agent_name: "Antigravity CLI",
+            command: "agy".into(),
+            sender: "Claude Code".into(),
+            first_prompt: Some(messaging::FirstPrompt { message_id: "m_7".into(), text: text.clone(), flag: "-i" }),
+        };
+        prepare_first_prompt(&mut launch, &dir);
+        let file = dir.join("m_7.txt");
+        assert_eq!(launch.first_prompt, None);
+        assert!(launch.command.len() < 1024, "typed line stays under MAX_CANON");
+        assert!(launch.command.starts_with("agy -i \"$(cat '"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
+            assert_eq!(fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
+        }
+
+        // The shell hands the whole text to the agent as one argument, unexpanded, and
+        // deletes the file.
+        let shown = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(launch.command.replacen("agy -i", "printf '%s'", 1))
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8(shown.stdout).unwrap(), text);
+        assert!(!file.exists());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

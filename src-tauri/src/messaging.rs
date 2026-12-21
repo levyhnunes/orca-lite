@@ -6,7 +6,8 @@
 //! hub lock is released. Delivery only happens while the target agent is idle or done.
 
 use crate::agent_hooks::{
-    agent_display_name, agent_matches, canonical_agent_id, launchable_agent_ids, AgentStatus,
+    agent_display_name, agent_launch, agent_matches, canonical_agent_id, launchable_agent_ids,
+    AgentStatus, FirstMessage,
 };
 use crate::pty::PtyManager;
 use serde::Serialize;
@@ -49,8 +50,22 @@ pub struct LaunchRequest {
     pub tab_id: String,
     pub workspace_path: String,
     pub agent_name: &'static str,
-    pub command: &'static str,
+    /// The line typed into the new tab's shell (without Enter). Starts as the agent's
+    /// command; the hook server appends the first prompt when there is one.
+    pub command: String,
     pub sender: String,
+    /// For agents started with their first message as a prompt (`agy -i`): that message,
+    /// which was not queued.
+    #[serde(skip)]
+    pub first_prompt: Option<FirstPrompt>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FirstPrompt {
+    pub message_id: String,
+    /// Header, body and reply hint, without paste markers or Enter.
+    pub text: String,
+    pub flag: &'static str,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -66,7 +81,6 @@ pub enum MsgError {
     OriginalSenderGone { id: String },
     ThreadLimit,
     QueueFull,
-    CannotOpen { agent: &'static str },
     HooksNotInstalled { agent: &'static str },
 }
 
@@ -81,7 +95,7 @@ impl MsgError {
             | MsgError::NotRecipient { .. }
             | MsgError::OriginalSenderGone { .. } => "409 Conflict",
             MsgError::ThreadLimit | MsgError::QueueFull => "429 Too Many Requests",
-            MsgError::CannotOpen { .. } | MsgError::HooksNotInstalled { .. } => "409 Conflict",
+            MsgError::HooksNotInstalled { .. } => "409 Conflict",
         }
     }
 
@@ -117,9 +131,6 @@ impl MsgError {
             ),
             MsgError::QueueFull => format!(
                 "the target already has {MAX_QUEUE_PER_TAB} messages waiting; try again later"
-            ),
-            MsgError::CannotOpen { agent } => format!(
-                "{agent} is not open in this project and cannot be opened automatically; ask the user to start it in a tab of this project and let it answer once"
             ),
             MsgError::HooksNotInstalled { agent } => format!(
                 "{agent} is not open in this project, and it cannot be opened until its Orca Lite hooks are installed (Agent hooks window in Orca Lite)"
@@ -242,10 +253,12 @@ fn parse_message_id(raw: &str) -> Option<u64> {
     raw.trim().strip_prefix("m_")?.parse().ok()
 }
 
+fn frame_text(header: &str, body: &str, message_id: &str) -> String {
+    format!("{header}\n{body}\nReply with: orca-lite-msg reply {message_id} \"<your reply>\"")
+}
+
 fn frame(header: String, body: &str, message_id: &str) -> Vec<u8> {
-    let text = format!(
-        "{header}\n{body}\nReply with: orca-lite-msg reply {message_id} \"<your reply>\""
-    );
+    let text = frame_text(&header, body, message_id);
     let mut data = Vec::with_capacity(PASTE_START.len() + text.len() + PASTE_END_AND_SUBMIT.len());
     data.extend_from_slice(PASTE_START);
     data.extend_from_slice(text.as_bytes());
@@ -377,9 +390,12 @@ impl HubState {
             candidates: Vec::new(),
         })?;
         let agent_name = agent_display_name(agent_id);
-        if !launchable_agent_ids().any(|id| id == agent_id) {
-            return Err(MsgError::CannotOpen { agent: agent_name });
-        }
+        let Some(launch) = agent_launch(agent_id) else {
+            return Err(MsgError::NoMatch {
+                target: target.to_string(),
+                candidates: Vec::new(),
+            });
+        };
         if !hooks_installed(agent_id) {
             return Err(MsgError::HooksNotInstalled { agent: agent_name });
         }
@@ -404,8 +420,17 @@ impl HubState {
             tab_id,
             workspace_path: workspace.to_string(),
             agent_name,
-            command: agent_id,
+            command: launch.command.to_string(),
             sender: sender_name,
+            first_prompt: match launch.first_message {
+                FirstMessage::AfterSessionStart => None,
+                // Filled in by `send` once the message has an id.
+                FirstMessage::AsInitialPrompt { flag } => Some(FirstPrompt {
+                    message_id: String::new(),
+                    text: String::new(),
+                    flag,
+                }),
+            },
         })
     }
 
@@ -596,7 +621,14 @@ impl MessagingHub {
             "[orca-lite] message {message_id} from {}:",
             sender_label(&state, sender)
         );
-        state.enqueue(&to_tab, frame(header, &body, &message_id));
+        match launch.as_mut().and_then(|l| l.first_prompt.as_mut()) {
+            // The new session starts with this message as its prompt; later ones queue.
+            Some(first) => {
+                first.message_id = message_id.clone();
+                first.text = frame_text(&header, &body, &message_id);
+            }
+            None => state.enqueue(&to_tab, frame(header, &body, &message_id)),
+        }
         let delivery = state.try_deliver(&to_tab);
         Ok(Accepted {
             message_id,
@@ -948,12 +980,12 @@ mod tests {
     }
 
     #[test]
-    fn send_refuses_to_open_antigravity_or_agents_without_hooks() {
+    fn send_refuses_to_open_agents_without_hooks() {
         let hub = MessagingHub::default();
         tab(&hub, "a", "Terminal 1", Some("claude"), AgentStatus::Working);
         assert_eq!(
-            hub.send("a", "agy", b"x", &all_hooks),
-            Err(MsgError::CannotOpen { agent: "Antigravity CLI" })
+            hub.send("a", "agy", b"x", &no_hooks),
+            Err(MsgError::HooksNotInstalled { agent: "Antigravity CLI" })
         );
         assert_eq!(
             hub.send("a", "grok", b"x", &no_hooks),
@@ -973,7 +1005,41 @@ mod tests {
         assert_eq!(listing.can_open, vec!["grok"]);
         // Claude is open (the sender itself counts): not offered.
         let listing = hub.list("a", &all_hooks).unwrap();
-        assert_eq!(listing.can_open, vec!["codex", "grok"]);
+        assert_eq!(listing.can_open, vec!["codex", "antigravity", "grok"]);
+    }
+
+    #[test]
+    fn antigravity_opens_with_the_message_as_its_first_prompt() {
+        let hub = MessagingHub::default();
+        tab(&hub, "a", "Terminal 1", Some("claude"), AgentStatus::Working);
+
+        let first = hub.send("a", "agy", b"review pty.rs", &all_hooks).unwrap();
+        assert_eq!(first.delivery, None);
+        let launch = first.launch.expect("antigravity is opened");
+        assert_eq!(launch.command, "agy", "its command, not its id");
+        assert_eq!(launch.agent_name, "Antigravity CLI");
+        let prompt = launch.first_prompt.clone().expect("message rides on the command line");
+        assert_eq!(prompt.flag, "-i");
+        assert_eq!(prompt.message_id, first.message_id);
+        assert_eq!(
+            prompt.text,
+            "[orca-lite] message m_1 from Claude Code (tab \"Terminal 1\"):\nreview pty.rs\nReply with: orca-lite-msg reply m_1 \"<your reply>\""
+        );
+
+        // A second message reuses the tab and waits for the first turn to end.
+        let second = hub.send("a", "antigravity", b"and git.rs", &all_hooks).unwrap();
+        assert_eq!(second.launch, None);
+        hub.register_pty(&launch.tab_id, "pty_agy", WS, Some("Antigravity CLI"));
+        assert_eq!(
+            hub.on_status(&launch.tab_id, Some("pty_agy"), Some("antigravity"), AgentStatus::Working, false),
+            None
+        );
+        let d = hub
+            .on_status(&launch.tab_id, None, None, AgentStatus::Done, false)
+            .expect("queued message after the first turn");
+        let text = String::from_utf8(d.data).unwrap();
+        assert!(text.contains("and git.rs") && !text.contains("review pty.rs"));
+        assert_eq!(hub.on_status(&launch.tab_id, None, None, AgentStatus::Done, false), None);
     }
 
     #[test]
