@@ -18,6 +18,7 @@ pub const AGENT_STATUS_EVENT_NAME: &str = "agent-status";
 pub const AGENT_LAUNCH_EVENT_NAME: &str = "agent-launch-requested";
 const HOOK_SCRIPT_FILENAME: &str = "orca-hook.sh";
 /// Agent messaging command, written next to the hook script; its folder joins `PATH`.
+#[cfg(unix)]
 pub const MSG_SCRIPT_FILENAME: &str = "orca-lite-msg";
 const MAX_HTTP_BYTES: usize = 81_920;
 const MAX_BODY_BYTES: usize = 65_536;
@@ -96,6 +97,7 @@ fi
 exit 0
 "#;
 
+#[cfg(unix)]
 const MSG_SCRIPT_CONTENT: &str = r##"#!/bin/sh
 # Orca Lite agent messaging command (auto-managed)
 PATH="${PATH:-/usr/bin:/bin}:/usr/bin"
@@ -376,6 +378,8 @@ impl AgentHookServer {
 pub const SKILL_NAME: &str = "orca-lite";
 /// Line that marks a `SKILL.md` as written by Orca Lite; without it the file is the user's.
 const SKILL_MARKER: &str = "<!-- Managed by Orca Lite";
+// Installed with the hooks, which Orca Lite installs on Unix only.
+#[cfg(any(unix, test))]
 const SKILL_CONTENT: &str = r##"---
 name: orca-lite
 description: "Message other AI agents (Claude Code, Codex CLI, Grok CLI, Antigravity CLI) running in Orca Lite terminal tabs of this project, with the orca-lite-msg command. Use when the user mentions Orca Lite, asks to send something to, ask, delegate to, or get a review or second opinion from another agent or tab, or when a prompt starts with [orca-lite] (a message from another agent that expects a reply)."
@@ -433,6 +437,7 @@ fn skill_path(skills_dir: &Path) -> PathBuf {
 
 /// Writes the `orca-lite` skill into an agent's skills folder, unless a skill with that
 /// name exists that Orca Lite did not write.
+#[cfg(any(unix, test))]
 fn install_skill(skills_dir: &Path) -> Result<(), String> {
     let path = skill_path(skills_dir);
     match fs::read_to_string(&path) {
@@ -553,6 +558,7 @@ fn ensure_hook_script(path: &Path) -> Result<(), String> {
 }
 
 /// Writes `orca-lite-msg` into the folder of the hook script.
+#[cfg(unix)]
 fn ensure_msg_script(hook_script_path: &Path) -> Result<(), String> {
     let dir = hook_script_path
         .parent()
@@ -560,6 +566,7 @@ fn ensure_msg_script(hook_script_path: &Path) -> Result<(), String> {
     ensure_script(&dir.join(MSG_SCRIPT_FILENAME), MSG_SCRIPT_CONTENT)
 }
 
+#[cfg(unix)]
 fn ensure_script(path: &Path, content: &str) -> Result<(), String> {
     let needs_write = match fs::read_to_string(path) {
         Ok(existing) => existing != content,
@@ -2715,6 +2722,8 @@ mod tests {
         });
     }
 
+    // Runs `sh`, which Windows does not have.
+    #[cfg(unix)]
     #[test]
     fn hook_script_inside_grok_reports_only_grok_entries() {
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -2947,6 +2956,8 @@ mod tests {
         let _ = fs::remove_dir_all(&home);
     }
 
+    // Runs `sh`, which Windows does not have.
+    #[cfg(unix)]
     #[test]
     fn first_prompt_goes_through_a_private_file_and_a_short_line() {
         let dir = std::env::temp_dir().join(format!("orca-lite-first-{}", std::process::id()));
@@ -3041,6 +3052,8 @@ mod tests {
         });
     }
 
+    // Runs `sh`, which Windows does not have.
+    #[cfg(unix)]
     #[test]
     fn msg_script_lists_sends_and_refuses_outside_orca_lite() {
         let rt = tokio::runtime::Builder::new_current_thread()
