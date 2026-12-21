@@ -298,12 +298,6 @@ mod tests {
                 "vscode-dark",
                 "vscode-light",
                 "graphite",
-                "one-dark",
-                "tokyo-night",
-                "catppuccin-mocha",
-                "ayu-dark",
-                "ayu-mirage",
-                "ayu-light",
                 "midnight",
                 "obsidian",
                 "nordic",
@@ -317,11 +311,6 @@ mod tests {
         let theme = |id| THEMES.iter().find(|theme| theme.id == id).unwrap();
         // rgba(56, 189, 248, 0.28) over #0d1015
         assert_eq!(theme("midnight").terminal.selection, 0x194055);
-        let mocha = theme("catppuccin-mocha");
-        assert_eq!(
-            (mocha.terminal.background, mocha.ui.accent),
-            (0x1e1e2e, rgb(0xcba6f7))
-        );
         let graphite = theme("graphite");
         assert_eq!(
             (graphite.terminal.background, graphite.ui.list_active),

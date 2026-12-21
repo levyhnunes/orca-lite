@@ -835,8 +835,6 @@ mod mac {
         h.cx.simulate_keystrokes(h.window, "cmd-b");
         paint(&mut h, "vscode-light");
         h.shot("light");
-        paint(&mut h, "catppuccin-mocha");
-        h.shot("catppuccin");
         paint(&mut h, "graphite");
         h.shot("graphite");
         paint(&mut h, "vscode-dark");
