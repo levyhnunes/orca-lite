@@ -188,21 +188,31 @@ jobs:
           name: windows-msi
           path: release-artifacts
 
-      - name: Synchronize version manifests, commit, and tag
+      - name: Synchronize version manifests, Homebrew Cask, commit, and tag
         env:
           VERSION: ${{ needs.analyze.outputs.version }}
           TAG: ${{ needs.analyze.outputs.tag }}
         run: |
           set -euo pipefail
+          shopt -s nullglob
+
+          dmg_files=(release-artifacts/*.dmg)
+          msi_files=(release-artifacts/*.msi)
+
+          if [ "${#dmg_files[@]}" -ne 1 ] || [ "${#msi_files[@]}" -eq 0 ]; then
+            echo "Expected 1 .dmg and at least 1 .msi release artifact, found:" >&2
+            ls -la release-artifacts >&2
+            exit 1
+          fi
 
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
-          node .github/scripts/release-version.mjs apply "$VERSION"
+          node .github/scripts/release-version.mjs apply "$VERSION" --dmg-file "${dmg_files[0]}"
           cargo update --manifest-path src-tauri/Cargo.toml --workspace --offline \
             || cargo update --manifest-path src-tauri/Cargo.toml -p orca-lite
 
-          git add package.json src-tauri/tauri.conf.json src-tauri/Cargo.toml src-tauri/Cargo.lock
+          git add package.json src-tauri/tauri.conf.json src-tauri/Cargo.toml src-tauri/Cargo.lock Casks/orca-lite.rb
           git commit -m "chore(release): ${TAG}"
 
           if ! git push origin HEAD:main; then

@@ -28,7 +28,24 @@ Download the latest prebuilt installer from [GitHub Releases](https://github.com
 
 > **Note:** Prebuilt installers are currently **unsigned** (not notarized with an Apple Developer certificate or signed with a Windows Authenticode certificate).
 
-### macOS (Apple Silicon — `.dmg`)
+### macOS (Apple Silicon)
+
+**Option 1 — Homebrew (recommended):**
+
+The Homebrew Cask automatically clears macOS Gatekeeper quarantine on install and upgrade:
+
+```bash
+brew tap levyhnunes/orca-lite https://github.com/levyhnunes/orca-lite
+brew install --cask orca-lite
+```
+
+To upgrade later:
+
+```bash
+brew update && brew upgrade --cask orca-lite
+```
+
+**Option 2 — Manual `.dmg` download:**
 
 1. Download the `.dmg` from the latest release, open it, and drag **Orca Lite** into **Applications**.
 2. Because the app is unsigned, macOS Gatekeeper on Apple Silicon will typically report that **"Orca Lite.app" is damaged and can't be opened** for browser downloads. Clear the quarantine attribute once in Terminal before opening:

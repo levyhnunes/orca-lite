@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -11,10 +12,12 @@ import {
   applyVersion,
   buildReleaseNotes,
   bumpSemver,
+  computeFileSha256,
   determineBump,
   parseConventionalCommit,
   parseSemver,
   patchCargoTomlVersion,
+  patchHomebrewCask,
   patchJsonVersion,
 } from "./release-version.mjs";
 
@@ -27,6 +30,21 @@ function createTempRepo({ version = "0.1.0" } = {}) {
   execFileSync("git", ["config", "user.email", "bot@example.com"], { cwd: dir, stdio: "ignore" });
 
   mkdirSync(join(dir, "src-tauri"), { recursive: true });
+  mkdirSync(join(dir, "Casks"), { recursive: true });
+  writeFileSync(
+    join(dir, "Casks", "orca-lite.rb"),
+    [
+      'cask "orca-lite" do',
+      `  version "${version}"`,
+      `  sha256 "${"0".repeat(64)}"`,
+      "",
+      '  url "https://github.com/levyhnunes/orca-lite/releases/download/v#{version}/Orca.Lite_#{version}_aarch64.dmg"',
+      '  app "Orca Lite.app"',
+      "end",
+      "",
+    ].join("\n"),
+    "utf8"
+  );
   writeFileSync(
     join(dir, "package.json"),
     `${JSON.stringify({ name: "orca-lite", version }, null, 2)}\n`,
@@ -140,6 +158,8 @@ test("buildReleaseNotes groups commits and includes unsigned macOS and Windows i
   assert.match(notes, /### Fixes\n- resolve Windows path quoting \(`3333333`\)/);
   assert.match(notes, /### Other Changes\n- add setup notes \(`4444444`\)/);
   assert.doesNotMatch(notes, /chore\(release\)/);
+  assert.match(notes, /brew tap levyhnunes\/orca-lite https:\/\/github\.com\/levyhnunes\/orca-lite/);
+  assert.match(notes, /brew install --cask orca-lite/);
   assert.match(notes, /xattr -cr "\/Applications\/Orca Lite\.app"/);
   assert.match(notes, /Windows Defender SmartScreen/);
 });
@@ -176,7 +196,34 @@ test("patchJsonVersion updates version and preserves trailing newline behavior",
   assert.equal(JSON.parse(patchJsonVersion(withNewline, "1.2.3")).version, "1.2.3");
 });
 
-test("applyVersion updates package.json, tauri.conf.json, and Cargo.toml together", () => {
+test("patchHomebrewCask updates version and sha256 and validates inputs", () => {
+  const input = [
+    'cask "orca-lite" do',
+    '  version "0.1.1"',
+    `  sha256 "${"0".repeat(64)}"`,
+    "",
+    '  url "https://github.com/levyhnunes/orca-lite/releases/download/v#{version}/Orca.Lite_#{version}_aarch64.dmg"',
+    "end",
+    "",
+  ].join("\n");
+
+  const nextSha = "a1b2c3d4".repeat(8);
+  const output = patchHomebrewCask(input, { version: "0.2.0", sha256: nextSha.toUpperCase() });
+  assert.match(output, /  version "0\.2\.0"/);
+  assert.match(output, new RegExp(`  sha256 "${nextSha}"`));
+  assert.match(output, /Orca\.Lite_#\{version\}_aarch64\.dmg/);
+
+  assert.throws(
+    () => patchHomebrewCask(input, { version: "0.2.0", sha256: "not-a-sha" }),
+    /Invalid SHA-256 digest/
+  );
+  assert.throws(
+    () => patchHomebrewCask('cask "orca-lite" do\nend\n', { version: "0.2.0", sha256: nextSha }),
+    /Could not find version stanza/
+  );
+});
+
+test("applyVersion updates manifests and optionally updates Homebrew Cask from --dmg-file", () => {
   const dir = createTempRepo({ version: "0.1.0" });
   try {
     applyVersion("0.3.1", { cwd: dir });
@@ -189,6 +236,25 @@ test("applyVersion updates package.json, tauri.conf.json, and Cargo.toml togethe
     const cargoToml = readFileSync(join(dir, "src-tauri", "Cargo.toml"), "utf8");
     assert.match(cargoToml, /\[package\]\nname = "orca-lite"\nversion = "0\.3\.1"/);
     assert.match(cargoToml, /serde = \{ version = "1"/);
+    // Without dmgFile/dmgSha256, Cask stays untouched
+    assert.match(readFileSync(join(dir, "Casks", "orca-lite.rb"), "utf8"), /version "0\.1\.0"/);
+
+    // With CLI --dmg-file, Cask version and computed SHA-256 are updated
+    const fakeDmg = join(dir, "Orca Lite_0.4.0_aarch64.dmg");
+    const fakeBytes = Buffer.from("fake-dmg-contents-for-sha256-test");
+    writeFileSync(fakeDmg, fakeBytes);
+    const expectedSha = createHash("sha256").update(fakeBytes).digest("hex");
+    assert.equal(computeFileSha256(fakeDmg), expectedSha);
+
+    execFileSync(
+      process.execPath,
+      [SCRIPT_PATH, "apply", "0.4.0", "--cwd", dir, "--dmg-file", fakeDmg],
+      { encoding: "utf8" }
+    );
+
+    const updatedCask = readFileSync(join(dir, "Casks", "orca-lite.rb"), "utf8");
+    assert.match(updatedCask, /version "0\.4\.0"/);
+    assert.match(updatedCask, new RegExp(`sha256 "${expectedSha}"`));
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

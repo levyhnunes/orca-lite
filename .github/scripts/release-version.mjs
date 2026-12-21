@@ -1,12 +1,14 @@
 #!/usr/bin/env node
 
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const SEMVER_RE = /^(\d+)\.(\d+)\.(\d+)$/;
 const TAG_RE = /^v(\d+)\.(\d+)\.(\d+)$/;
+const SHA256_RE = /^[a-f0-9]{64}$/i;
 const CONVENTIONAL_HEADER_RE = /^([a-zA-Z0-9_-]+)(?:\(([^)]+)\))?(!)?:\s+(.+)$/;
 const BREAKING_FOOTER_RE = /^BREAKING[ -]CHANGE:\s*/m;
 const ALL_ZERO_SHA_RE = /^0+$/;
@@ -149,7 +151,16 @@ export function buildReleaseNotes({ version, parsedCommits, previousTag = null }
     "",
     "These installers are currently unsigned.",
     "",
-    "### macOS (Apple Silicon — `.dmg`)",
+    "### macOS (Apple Silicon)",
+    "",
+    "**Homebrew (recommended — clears Gatekeeper quarantine automatically):**",
+    "",
+    "```bash",
+    "brew tap levyhnunes/orca-lite https://github.com/levyhnunes/orca-lite",
+    "brew install --cask orca-lite",
+    "```",
+    "",
+    "**Manual `.dmg` install:**",
     "1. Open the `.dmg` and drag **Orca Lite** into **Applications**.",
     "2. If macOS Gatekeeper reports that the app is damaged or from an unidentified developer, clear the quarantine attribute once in Terminal before opening:",
     "",
@@ -303,7 +314,41 @@ export function patchCargoTomlVersion(content, version) {
   return lines.join(lineEnding);
 }
 
-export function applyVersion(version, { cwd = process.cwd() } = {}) {
+export function computeFileSha256(filePath) {
+  return createHash("sha256").update(readFileSync(filePath)).digest("hex");
+}
+
+export function patchHomebrewCask(content, { version, sha256 }) {
+  parseSemver(version);
+  const normalizedSha256 = String(sha256 ?? "").trim().toLowerCase();
+  if (!SHA256_RE.test(normalizedSha256)) {
+    throw new Error(`Invalid SHA-256 digest for Homebrew Cask: "${sha256}"`);
+  }
+
+  let versionUpdated = false;
+  let sha256Updated = false;
+
+  const updated = content
+    .replace(/^(\s*version\s+)"[^"]*"/m, (_, prefix) => {
+      versionUpdated = true;
+      return `${prefix}"${version}"`;
+    })
+    .replace(/^(\s*sha256\s+)"[^"]*"/m, (_, prefix) => {
+      sha256Updated = true;
+      return `${prefix}"${normalizedSha256}"`;
+    });
+
+  if (!versionUpdated) {
+    throw new Error("Could not find version stanza in Homebrew Cask");
+  }
+  if (!sha256Updated) {
+    throw new Error("Could not find sha256 stanza in Homebrew Cask");
+  }
+
+  return updated;
+}
+
+export function applyVersion(version, { cwd = process.cwd(), dmgFile = null, dmgSha256 = null } = {}) {
   parseSemver(version);
 
   const packageJsonPath = join(cwd, "package.json");
@@ -326,9 +371,27 @@ export function applyVersion(version, { cwd = process.cwd() } = {}) {
     "utf8"
   );
 
+  const files = [packageJsonPath, tauriConfPath, cargoTomlPath];
+
+  if (dmgFile || dmgSha256) {
+    const resolvedSha256 = dmgSha256
+      ? String(dmgSha256).trim().toLowerCase()
+      : computeFileSha256(resolve(cwd, dmgFile));
+    const caskPath = join(cwd, "Casks", "orca-lite.rb");
+    writeFileSync(
+      caskPath,
+      patchHomebrewCask(readFileSync(caskPath, "utf8"), {
+        version,
+        sha256: resolvedSha256,
+      }),
+      "utf8"
+    );
+    files.push(caskPath);
+  }
+
   return {
     version,
-    files: [packageJsonPath, tauriConfPath, cargoTomlPath],
+    files,
   };
 }
 
@@ -401,15 +464,21 @@ function main(argv) {
   if (command === "apply") {
     const version = rest[0];
     if (!version) {
-      throw new Error("Usage: release-version.mjs apply <MAJOR.MINOR.PATCH> [--cwd <dir>]");
+      throw new Error(
+        "Usage: release-version.mjs apply <MAJOR.MINOR.PATCH> [--cwd <dir>] [--dmg-file <path> | --dmg-sha256 <hex>]"
+      );
     }
-    const result = applyVersion(version, { cwd });
+    const result = applyVersion(version, {
+      cwd,
+      dmgFile: typeof flags["dmg-file"] === "string" ? resolve(flags["dmg-file"]) : null,
+      dmgSha256: typeof flags["dmg-sha256"] === "string" ? flags["dmg-sha256"] : null,
+    });
     process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
     return;
   }
 
   throw new Error(
-    "Usage: release-version.mjs <analyze [--before <sha>] [--head <ref>] [--notes-file <path>] [--github-output <path>] | apply <version>> [--cwd <dir>]"
+    "Usage: release-version.mjs <analyze [--before <sha>] [--head <ref>] [--notes-file <path>] [--github-output <path>] | apply <version> [--dmg-file <path> | --dmg-sha256 <hex>]> [--cwd <dir>]"
   );
 }
 
