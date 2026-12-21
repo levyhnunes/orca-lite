@@ -136,6 +136,61 @@ impl Anchor {
     }
 }
 
+/// One row of the side-by-side view: indexes into the lines, old on the left and new on
+/// the right. Context, hunk headers and notes have the same line on both sides.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Pair {
+    pub left: Option<usize>,
+    pub right: Option<usize>,
+}
+
+/// Each run of removed lines faces the run of added lines that follows it.
+pub fn pairs(lines: &[Line]) -> Vec<Pair> {
+    let mut rows = Vec::with_capacity(lines.len());
+    let mut ix = 0;
+    while ix < lines.len() {
+        if lines[ix].kind != Kind::Del && lines[ix].kind != Kind::Add {
+            rows.push(Pair {
+                left: Some(ix),
+                right: Some(ix),
+            });
+            ix += 1;
+            continue;
+        }
+        let run =
+            |from: usize, kind| from + lines[from..].iter().take_while(|l| l.kind == kind).count();
+        let dels = ix..run(ix, Kind::Del);
+        let adds = dels.end..run(dels.end, Kind::Add);
+        for n in 0..dels.len().max(adds.len()) {
+            rows.push(Pair {
+                left: (n < dels.len()).then(|| dels.start + n),
+                right: (n < adds.len()).then(|| adds.start + n),
+            });
+        }
+        ix = adds.end;
+    }
+    rows
+}
+
+/// Changes only: the same with or without the rest of the file around them.
+pub fn fingerprint(lines: &[Line]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    for line in lines
+        .iter()
+        .filter(|l| matches!(l.kind, Kind::Add | Kind::Del))
+    {
+        (
+            line.kind == Kind::Add,
+            line.old,
+            line.new,
+            line.text.as_ref(),
+        )
+            .hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
 fn local(secs: i64, zone: &TimeZone) -> Zoned {
     let time = Timestamp::from_second(secs).unwrap_or_default();
     time.to_zoned(zone.clone())
@@ -207,6 +262,35 @@ mod tests {
         assert_eq!(parse(DIFF, true)[0].kind, Kind::Context);
         let partial = DIFF.replace("-1,3 +1,3", "-9,3 +9,3");
         assert_eq!(parse(&partial, true)[0].kind, Kind::Hunk);
+    }
+
+    #[test]
+    fn side_by_side_faces_removals_with_additions() {
+        let raw = "@@ -1,5 +1,5 @@\n a\n-b\n-c\n+B\n d\n+e\n-f\n";
+        let lines = parse(raw, false);
+        let rows: Vec<_> = pairs(&lines).iter().map(|p| (p.left, p.right)).collect();
+        let (s, n) = (Some, None);
+        assert_eq!(
+            rows,
+            [
+                (s(0), s(0)),
+                (s(1), s(1)),
+                (s(2), s(4)),
+                (s(3), n),
+                (s(5), s(5)),
+                (n, s(6)),
+                (s(7), n),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_fingerprint_ignores_the_surroundings() {
+        let full = "@@ -1,4 +1,4 @@\n a\n-b\n+c\n d\n";
+        let hunk = "@@ -2,1 +2,1 @@\n-b\n+c\n";
+        let print = |raw, full| fingerprint(&parse(raw, full));
+        assert_eq!(print(full, true), print(hunk, false));
+        assert_ne!(print(hunk, false), print(&hunk.replace("+c", "+x"), false));
     }
 
     #[test]

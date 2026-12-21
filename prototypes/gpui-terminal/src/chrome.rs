@@ -671,6 +671,7 @@ impl Workspace {
         let git = self.is_git();
         let emoji = self.current_project().and_then(|p| p.emoji.clone());
         let name = self.current_name().unwrap_or_default();
+        let branch = self.current_branch().filter(|_| git);
         let home = std::env::var("HOME").unwrap_or_default();
         let place = match self.current.strip_prefix(&home) {
             Some(rest) if !home.is_empty() => format!("~{rest}"),
@@ -691,87 +692,68 @@ impl Workspace {
             .text_size(px(12.5))
             .line_height(px(18.))
             .text_color(ui.fg_muted)
-            .children(self.current_branch().filter(|_| git).map(|branch| {
-                div()
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .gap_1()
-                    .child(icon("git-branch", 12., ui.fg_muted))
-                    .child(branch)
-            }))
-            .when(git, |row| row.child(dot()))
             .child(div().min_w_0().truncate().child(place))
             .child(dot())
             .child(div().flex_none().child(terminals))
             .child(dot())
             .child(div().flex_none().text_color(color).child(status));
-        let link = |id: &'static str, label: &'static str, framed: bool, on: bool| {
+        // Quiet actions in one pill, on what is open: the project's own are in the explorer.
+        let action = |id: &'static str, mark: &'static str, label: &'static str| {
             div()
                 .id(id)
                 .flex()
-                .flex_none()
                 .items_center()
-                .h(px(26.))
-                .px(px(8.))
-                .rounded(px(5.))
-                .border_1()
+                .gap(px(7.))
+                .h(px(28.))
+                .px(px(10.))
+                .rounded(px(6.))
                 .cursor_pointer()
-                .text_size(px(13.))
-                .text_color(ui.accent_text)
-                .map(|link| match (on, framed) {
-                    (true, _) => link.border_color(ui.accent_ring).bg(ui.accent_soft),
-                    (_, true) => link
-                        .border_color(ui.line)
-                        .hover(|style| style.bg(ui.fg.opacity(0.06))),
-                    _ => link
-                        .border_color(gpui::transparent_black())
-                        .hover(|style| style.bg(ui.fg.opacity(0.06))),
-                })
+                .text_size(px(12.5))
+                .text_color(ui.fg_secondary)
+                .hover(|style| style.bg(ui.fg.opacity(0.06)).text_color(ui.fg))
+                .child(icon(mark, 14., ui.fg_muted))
                 .child(label)
         };
+        let review_keys = shortcuts::format(&self.keybindings, "toggleGitPanel");
+        let finder = if cfg!(target_os = "macos") {
+            "Finder"
+        } else {
+            "Files"
+        };
+        let folder = self.current.clone();
         let actions = div()
             .flex()
             .flex_none()
             .items_center()
-            .gap_2()
-            .child(
-                link("header-new-tab", "New Terminal", true, false)
-                    .tip(self.tooltip("New terminal tab", "newTab"))
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.hint("newTab", cx);
-                        this.open_tab(window, cx);
-                    })),
-            )
+            .gap(px(2.))
+            .p(px(3.))
+            .rounded(px(9.))
+            .border_1()
+            .border_color(ui.line_subtle)
+            .bg(ui.sidebar)
             .when(git, |actions| {
-                let label = if git_open { "Changes: On" } else { "Changes" };
-                let tip = if git_open {
-                    "Back to terminal"
-                } else {
-                    "Open Source Control & Diff view"
-                };
-                actions.child(
-                    link("header-git", label, true, git_open)
-                        .tip(self.tooltip(tip, "toggleGitPanel"))
-                        .on_click(cx.listener(|this, _, window, cx| this.click_git(window, cx))),
-                )
-            })
-            .when_some(
-                self.current_project().map(|p| p.id.clone()),
-                |actions, id| {
-                    actions.child(
-                        link("header-options", "Options", false, false)
-                            .tip("Project options")
-                            .on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
-                                let at = event.position() + gpui::point(px(8.), px(14.));
-                                this.project_menu = Some((id.clone(), at));
-                                cx.notify();
-                            })),
+                actions
+                    .child(
+                        action("header-review", "maximize-2", "Review")
+                            .children(review_keys.map(|keys| {
+                                div().text_size(px(11.)).text_color(ui.fg_muted).child(keys)
+                            }))
+                            .tip("Review the changes, full screen")
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.click_git(window, cx)),
+                            ),
                     )
-                },
+                    .child(div().w(px(1.)).h(px(16.)).mx(px(2.)).bg(ui.line_subtle))
+            })
+            .child(
+                action("header-folder", "folder", finder)
+                    .tip("Show this folder")
+                    .on_click(move |_, _, cx| cx.reveal_path(std::path::Path::new(&folder))),
             );
+        let project = branch.is_some().then_some(name.clone());
         let title = div()
             .flex()
+            .min_w_0()
             .items_center()
             .gap_2()
             .h(px(26.))
@@ -780,7 +762,18 @@ impl Workspace {
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(ui.fg)
             .children(emoji)
-            .child(div().min_w_0().truncate().child(name));
+            .children(project.map(|project| {
+                div()
+                    .flex()
+                    .flex_none()
+                    .gap_2()
+                    .font_weight(FontWeight::NORMAL)
+                    .text_size(px(17.))
+                    .text_color(ui.fg_muted)
+                    .child(project)
+                    .child(div().text_color(ui.line).child("/"))
+            }))
+            .child(div().min_w_0().truncate().child(branch.unwrap_or(name)));
         div()
             .size_full()
             .flex()
@@ -790,7 +783,7 @@ impl Workspace {
             .child(
                 div()
                     .flex()
-                    .items_start()
+                    .items_center()
                     .gap_4()
                     .child(
                         div()

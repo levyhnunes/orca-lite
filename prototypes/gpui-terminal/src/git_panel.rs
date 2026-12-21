@@ -1,7 +1,7 @@
 //! Source control: pending changes, commit history and a virtualized diff.
 
 use crate::{
-    diff::{self, Anchor, Kind, Line},
+    diff::{self, Anchor, Kind, Line, Pair},
     git::{self, GitCommitDetail, GitCommitSummary, GitDiffResult, GitFileChange},
     icons::icon,
     theme,
@@ -9,14 +9,14 @@ use crate::{
     workspace::Workspace,
 };
 use gpui::{
-    div, list, prelude::*, px, rgb, uniform_list, AnyElement, ClipboardItem, Context, Div,
+    div, list, prelude::*, px, rgb, uniform_list, AnyElement, App, ClipboardItem, Context, Div,
     EventEmitter, FocusHandle, FontWeight, KeyDownEvent, ListAlignment, ListOffset, ListState,
     ScrollStrategy, SharedString, Stateful, Svg, Task, UniformListScrollHandle, WeakEntity, Window,
 };
 use jiff::tz::TimeZone;
 use std::{
     cell::RefCell,
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     future::Future,
     ops::Range,
     rc::Rc,
@@ -25,8 +25,11 @@ use std::{
 
 /// Below this width the history's two lists are stacked.
 const STACKED: f32 = 660.;
-/// Narrower windows leave the branch name out.
-const BRANCH_LABEL: f32 = 1024.;
+/// Narrower than this, diffs stay in one column.
+const SPLIT_MIN: f32 = 900.;
+/// The file list, and the bars above it and above the diff.
+const LIST: f32 = 272.;
+const BAR: f32 = 52.;
 const COPIED: Duration = Duration::from_millis(1600);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -78,16 +81,27 @@ struct Diff {
     truncated: bool,
     additions: u32,
     deletions: u32,
+    /// The rows of the side-by-side view.
+    pairs: Vec<Pair>,
+    /// Removes and adds lines: one side alone reads better in one column.
+    two_sided: bool,
+    fingerprint: u64,
 }
 
 impl Diff {
     fn new(result: GitDiffResult, full: bool) -> Self {
+        let lines = if result.is_binary {
+            Vec::new()
+        } else {
+            diff::parse(&result.diff, full)
+        };
         Self {
-            lines: if result.is_binary {
-                Vec::new()
-            } else {
-                diff::parse(&result.diff, full)
-            },
+            pairs: diff::pairs(&lines),
+            two_sided: [Kind::Add, Kind::Del]
+                .iter()
+                .all(|&kind| lines.iter().any(|line| line.kind == kind)),
+            fingerprint: diff::fingerprint(&lines),
+            lines,
             full,
             binary: result.is_binary,
             truncated: result.truncated,
@@ -98,7 +112,32 @@ impl Diff {
 
     fn bytes(&self) -> usize {
         let text: usize = self.lines.iter().map(|line| line.text.len()).sum();
-        text + self.lines.len() * size_of::<Line>()
+        text + self.lines.len() * size_of::<Line>() + self.pairs.len() * size_of::<Pair>()
+    }
+
+    fn rows(&self, split: bool) -> usize {
+        if split {
+            self.pairs.len()
+        } else {
+            self.lines.len()
+        }
+    }
+
+    /// The first line on a row.
+    fn line_of(&self, split: bool, row: usize) -> usize {
+        match self.pairs.get(row) {
+            Some(pair) if split => pair.left.or(pair.right).unwrap_or(row),
+            _ => row,
+        }
+    }
+
+    /// The row a line is on.
+    fn row_of(&self, split: bool, line: usize) -> usize {
+        let on = |pair: &Pair| pair.left == Some(line) || pair.right == Some(line);
+        match split {
+            true => self.pairs.iter().position(on).unwrap_or(0),
+            false => line,
+        }
     }
 }
 
@@ -173,6 +212,8 @@ pub struct GitPanel {
     diff_list: ListState,
     diff_error: Option<SharedString>,
     full_file: bool,
+    /// Whether the diff list holds side-by-side rows.
+    split: bool,
     /// Where to scroll when the other version of the same diff arrives.
     anchor: Option<Anchor>,
     copied: Option<(String, Task<()>)>,
@@ -219,6 +260,7 @@ impl GitPanel {
             diff_list: ListState::new(0, ListAlignment::Top, px(200.)),
             diff_error: None,
             full_file: false,
+            split: false,
             anchor: None,
             copied: None,
             spinning: false,
@@ -301,6 +343,8 @@ impl GitPanel {
                 this.pending_task = None;
                 this.pending_error = files.as_ref().err().cloned();
                 this.pending.set(files.unwrap_or_default());
+                let paths: Vec<_> = this.pending.items.iter().map(|f| f.path.clone()).collect();
+                this.with_marks(cx, |marks| marks.retain(|path, _| paths.contains(path)));
                 if this.tab == Tab::Changes {
                     this.load_diff(cx);
                 }
@@ -473,7 +517,7 @@ impl GitPanel {
         };
         self.diff_task = self.fetch(
             work,
-            move |this, diff, _| {
+            move |this, diff, cx| {
                 this.diff_task = None;
                 match diff {
                     Ok(diff) => {
@@ -483,6 +527,7 @@ impl GitPanel {
                             DIFFS.with_borrow_mut(|cache| cache.put(key, bytes, diff));
                         }
                         this.show_diff(diff);
+                        this.check_mark(cx);
                     }
                     Err(error) => {
                         this.diff = None;
@@ -495,7 +540,9 @@ impl GitPanel {
     }
 
     fn show_diff(&mut self, diff: Rc<Diff>) {
+        let split = self.split;
         let anchored = self.anchor.take().and_then(|a| a.resolve(&diff.lines));
+        let anchored = anchored.map(|(line, below)| (diff.row_of(split, line), below));
         let reloaded = self.diff.as_ref().is_some_and(|old| old.full == diff.full);
         let top = match anchored {
             Some((row, below)) => {
@@ -510,9 +557,100 @@ impl GitPanel {
             None if reloaded => self.diff_list.logical_scroll_top(),
             None => ListOffset::default(),
         };
-        self.diff_list.reset(diff.lines.len());
+        self.diff_list.reset(diff.rows(split));
         self.diff_list.scroll_to(top);
         self.diff = Some(diff);
+    }
+
+    /// Switches between one column and two, keeping the same line at the top.
+    fn set_split(&mut self, split: bool) {
+        if self.split == split {
+            return;
+        }
+        let top = self.diff_list.logical_scroll_top();
+        let was = std::mem::replace(&mut self.split, split);
+        if let Some(diff) = &self.diff {
+            let row = diff.row_of(split, diff.line_of(was, top.item_ix));
+            self.diff_list.reset(diff.rows(split));
+            self.diff_list.scroll_to(ListOffset {
+                item_ix: row,
+                offset_in_item: top.offset_in_item,
+            });
+        }
+    }
+
+    fn with_marks<R>(
+        &self,
+        cx: &mut Context<Self>,
+        f: impl FnOnce(&mut HashMap<String, Option<u64>>) -> R,
+    ) -> Option<R> {
+        let repo = self.repo.clone();
+        let update =
+            |w: &mut Workspace, _: &mut Context<Workspace>| f(w.reviewed.entry(repo).or_default());
+        self.workspace.update(cx, update).ok()
+    }
+
+    fn is_reviewed(&self, path: &str, cx: &App) -> bool {
+        let workspace = self.workspace.upgrade();
+        let marks = workspace
+            .as_ref()
+            .and_then(|w| w.read(cx).reviewed.get(&self.repo));
+        marks.is_some_and(|marks| marks.contains_key(path))
+    }
+
+    /// The changes of the pending file on screen, once they are read.
+    fn shown_print(&self, path: &str) -> Option<u64> {
+        let shown = self.tab == Tab::Changes && self.diff_task.is_none();
+        let file = self
+            .pending
+            .file()
+            .filter(|file| shown && file.path == path);
+        file.and(self.diff.as_ref()).map(|diff| diff.fingerprint)
+    }
+
+    /// A file that changed after it was reviewed needs another look.
+    fn check_mark(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = self.pending.file().map(|f| f.path.clone()) else {
+            return;
+        };
+        let Some(print) = self.shown_print(&path) else {
+            return;
+        };
+        self.with_marks(cx, |marks| match marks.get(&path) {
+            Some(None) => _ = marks.insert(path, Some(print)),
+            Some(Some(old)) if *old != print => _ = marks.remove(&path),
+            _ => {}
+        });
+    }
+
+    pub fn toggle_reviewed(&mut self, ix: usize, cx: &mut Context<Self>) {
+        let Some(path) = self.pending.items.get(ix).map(|f| f.path.clone()) else {
+            return;
+        };
+        let print = self.shown_print(&path);
+        let marked = self.with_marks(cx, |marks| match marks.remove(&path) {
+            Some(_) => false,
+            None => {
+                marks.insert(path, print);
+                true
+            }
+        });
+        // Reviewing the file on screen moves on to the next one still to review.
+        if marked == Some(true) && self.pending.selected == ix && self.tab == Tab::Changes {
+            let count = self.pending.items.len();
+            let next = (1..count)
+                .map(|step| (ix + step) % count)
+                .find(|&at| !self.is_reviewed(&self.pending.items[at].path, cx));
+            if let Some(next) = next {
+                self.select(List::Pending, next, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn reviewed_count(&self, cx: &App) -> usize {
+        let files = self.pending.items.iter();
+        files.filter(|f| self.is_reviewed(&f.path, cx)).count()
     }
 
     pub fn toggle_full_file(&mut self, cx: &mut Context<Self>) {
@@ -525,10 +663,11 @@ impl GitPanel {
             if self.full_file && top.item_ix < 2 {
                 return Some(Anchor::FirstChange);
             }
-            let rows = diff.lines.iter().enumerate().skip(top.item_ix).take(30);
+            let first = diff.line_of(self.split, top.item_ix);
+            let rows = diff.lines.iter().enumerate().skip(first).take(30);
             let mut code = rows.filter(|(_, l)| !matches!(l.kind, Kind::Hunk | Kind::Meta));
             let (ix, line) = code.next()?;
-            let rows = (ix - top.item_ix) as f32;
+            let rows = (diff.row_of(self.split, ix) - top.item_ix) as f32;
             let below = rows * diff::ROW - f32::from(top.offset_in_item);
             Some(Anchor::Line {
                 old: line.old,
@@ -589,6 +728,7 @@ impl GitPanel {
         }
         match (key.key.as_str(), self.list) {
             ("escape", _) => cx.emit(PanelEvent::Close),
+            ("r", List::Pending) => self.toggle_reviewed(self.pending.selected, cx),
             ("up", _) => self.step(-1, cx),
             ("down", _) => self.step(1, cx),
             ("right", List::Pending) => self.show_tab(Tab::History, cx),
@@ -638,6 +778,7 @@ impl GitPanel {
         uniform_list(id, files.items.len(), rows)
             .track_scroll(&files.scroll)
             .flex_1()
+            .px_2()
             .py_1()
             .into_any_element()
     }
@@ -649,42 +790,75 @@ impl GitPanel {
             _ => &self.commit_files,
         };
         let file = &files.items[ix];
-        let active = files.selected == ix && self.list == list;
+        let selected = files.selected == ix;
         let (dir, name) = file.path.rsplit_once('/').unwrap_or(("", &file.path));
-        let (symbol, label, color) = match file.status.as_str() {
-            "added" => ("A", "Added", theme::EMERALD),
-            "untracked" => ("U", "Untracked", theme::EMERALD),
-            "deleted" => ("D", "Deleted", theme::RED),
-            "renamed" => ("R", "Renamed", theme::SKY),
-            "copied" => ("C", "Copied", theme::SKY),
-            "conflicted" => ("!", "Conflicted", theme::ORANGE),
-            _ => ("M", "Modified", theme::AMBER),
+        let label = match file.status.as_str() {
+            "added" => "Added",
+            "untracked" => "Untracked",
+            "deleted" => "Deleted",
+            "renamed" => "Renamed",
+            "copied" => "Copied",
+            "conflicted" => "Conflicted",
+            _ => "Modified",
         };
-        let (stage, staged) = match (file.staged, file.unstaged) {
-            (true, true) => (" (staged and modified)", "Partially staged"),
-            (true, false) => (" (staged)", "Staged for commit"),
-            _ => ("", ""),
+        let stage = match (file.staged, file.unstaged) {
+            (true, true) => ", partially staged",
+            (true, false) => ", staged",
+            _ => "",
         };
-        row(ix, files.selected == ix, active)
-            .h(px(24.))
+        let pending = list == List::Pending;
+        let done = pending && self.is_reviewed(&file.path, cx);
+        let gone = file.status == "deleted";
+        let mark = pending.then(|| {
+            div()
+                .id("mark")
+                .flex_none()
+                .p(px(2.))
+                .rounded_full()
+                .child(review_mark(done))
+                .tip(if done {
+                    "Reviewed"
+                } else {
+                    "Mark as reviewed (R)"
+                })
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.toggle_reviewed(ix, cx);
+                }))
+        });
+        div()
+            .id(ix)
             .flex()
             .items_center()
-            .gap_2()
-            .px(px(10.))
-            .text_size(px(12.))
+            .gap(px(8.))
+            .w_full()
+            .h(px(32.))
+            .px(px(8.))
+            .rounded(px(6.))
+            .cursor_pointer()
+            .text_size(px(13.))
+            .text_color(if done || gone {
+                ui.fg_muted
+            } else {
+                ui.fg_secondary
+            })
+            .map(|row| match selected {
+                true => row.bg(ui.fg.opacity(0.12)).text_color(ui.fg),
+                false => row.hover(|style| style.bg(ui.fg.opacity(0.06))),
+            })
+            .children(mark)
             .child(
                 div()
                     .flex()
                     .flex_1()
                     .min_w_0()
                     .items_baseline()
-                    .gap(px(6.))
+                    .gap(px(8.))
                     .child(
                         div()
                             .max_w_full()
                             .flex_none()
                             .truncate()
-                            .font_weight(FontWeight::MEDIUM)
                             .child(name.to_string()),
                     )
                     .child(
@@ -692,43 +866,11 @@ impl GitPanel {
                             .min_w_0()
                             .truncate()
                             .text_size(px(11.))
-                            .text_color(if active {
-                                ui.list_active_fg.opacity(0.7)
-                            } else {
-                                ui.fg_muted
-                            })
+                            .text_color(ui.fg_muted)
                             .child(dir.to_string()),
                     ),
             )
-            .when(file.staged, |row| {
-                row.child(
-                    div()
-                        .id("staged")
-                        .flex_none()
-                        .px_1()
-                        .rounded(px(2.))
-                        .bg(theme::tint(theme::EMERALD, 0x26))
-                        .font_family(self.mono.clone())
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(theme::EMERALD))
-                        .text_size(px(9.))
-                        .child("S")
-                        .tip(staged),
-                )
-            })
-            .child(
-                div()
-                    .id("status")
-                    .flex_none()
-                    .w(px(14.))
-                    .font_family(self.mono.clone())
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_size(px(11.))
-                    .text_color(rgb(color))
-                    .child(symbol)
-                    .tip(format!("{label}{stage}")),
-            )
-            .tip(describe(file))
+            .tip(format!("{}\n{label}{stage}", describe(file)))
             .on_click(cx.listener(move |this, _, _, cx| this.select(list, ix, cx)))
     }
 
@@ -748,23 +890,30 @@ impl GitPanel {
                 .child(button.on_click(cx.listener(|this, _, _, cx| this.load_more(cx))))
                 .into_any_element();
         };
-        let active = self.commit == ix && self.list == List::Commits;
         let now = SystemTime::now().duration_since(UNIX_EPOCH);
         let now = now.map_or(0, |now| now.as_secs() as i64);
         let when = diff::relative_time(commit.timestamp, now, &self.zone);
         let date = diff::absolute_time(commit.timestamp, &self.zone);
-        row(ix, self.commit == ix, active)
+        let selected = self.commit == ix;
+        let row = div()
+            .id(ix)
             .flex()
             .flex_col()
+            .w_full()
             .gap(px(2.))
             .px(px(10.))
-            .py(px(6.))
-            .border_b_1()
-            .border_color(ui.line_subtle.opacity(0.6))
+            .py(px(7.))
+            .rounded(px(6.))
+            .cursor_pointer()
+            .text_color(ui.fg_secondary)
+            .map(|row| match selected {
+                true => row.bg(ui.fg.opacity(0.12)).text_color(ui.fg),
+                false => row.hover(|style| style.bg(ui.fg.opacity(0.06))),
+            })
             .child(
                 div()
-                    .text_size(px(12.))
-                    .line_height(px(16.5))
+                    .text_size(px(13.))
+                    .line_height(px(18.))
                     .font_weight(FontWeight::MEDIUM)
                     .line_clamp(2)
                     .child(commit.subject.clone()),
@@ -772,17 +921,13 @@ impl GitPanel {
             .child(
                 div()
                     .truncate()
-                    .text_size(px(10.5))
-                    .text_color(if active {
-                        ui.list_active_fg.opacity(0.75)
-                    } else {
-                        ui.fg_muted
-                    })
+                    .text_size(px(11.5))
+                    .text_color(ui.fg_muted)
                     .child(format!("{} • {when}", commit.author)),
             )
             .tip(format!("{}\n{} • {date}", commit.subject, commit.author))
-            .on_click(cx.listener(move |this, _, _, cx| this.select(List::Commits, ix, cx)))
-            .into_any_element()
+            .on_click(cx.listener(move |this, _, _, cx| this.select(List::Commits, ix, cx)));
+        div().px_2().pb(px(2.)).child(row).into_any_element()
     }
 
     fn diff_row(&self, ix: usize) -> AnyElement {
@@ -861,7 +1006,77 @@ impl GitPanel {
             .into_any_element()
     }
 
-    fn render_diff(&self, cx: &mut Context<Self>) -> Div {
+    /// A row of the side-by-side view: what was on the left, what is now on the right.
+    fn split_row(&self, ix: usize) -> AnyElement {
+        let ui = theme::ui();
+        let Some(diff) = self.diff.as_ref() else {
+            return div().into_any_element();
+        };
+        let Some(&Pair { left, right }) = diff.pairs.get(ix) else {
+            return div().into_any_element();
+        };
+        if let Some(at) = left.filter(|&at| Some(at) == right) {
+            if matches!(diff.lines[at].kind, Kind::Hunk | Kind::Meta) {
+                return self.diff_row(at);
+            }
+        }
+        let half = |at: Option<usize>, old: bool| {
+            let Some(line) = at.map(|at| &diff.lines[at]) else {
+                return div().flex_1().min_w_0().bg(ui.fg.opacity(0.025));
+            };
+            let (background, gutter, accent) = match line.kind {
+                Kind::Add => (
+                    Some(ui.diff_add_bg),
+                    Some(ui.diff_add_gutter),
+                    ui.diff_add_text,
+                ),
+                Kind::Del => (
+                    Some(ui.diff_del_bg),
+                    Some(ui.diff_del_gutter),
+                    ui.diff_del_text,
+                ),
+                _ => (None, None, ui.fg_muted.opacity(0.7)),
+            };
+            div()
+                .flex()
+                .flex_1()
+                .min_w_0()
+                .when_some(background, |half, color| half.bg(color))
+                .child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .w(px(44.))
+                        .justify_end()
+                        .pr(px(10.))
+                        .text_size(px(10.5))
+                        .text_color(accent)
+                        .when_some(gutter, |cell, color| cell.bg(color))
+                        .children(if old { line.old } else { line.new }.map(|n| n.to_string())),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .whitespace_normal()
+                        .pl(px(10.))
+                        .pr_2()
+                        .text_color(ui.fg)
+                        .child(line.text.clone()),
+                )
+        };
+        div()
+            .flex()
+            .w_full()
+            .min_h(px(diff::ROW))
+            .child(half(left, true))
+            .child(div().w(px(1.)).flex_none().bg(ui.line_subtle))
+            .child(half(right, false))
+            .into_any_element()
+    }
+
+    /// `wide` when there is room for two columns.
+    fn render_diff(&self, wide: bool, cx: &mut Context<Self>) -> Div {
         let ui = theme::ui();
         let column = div().flex().flex_col().flex_1().min_w_0().bg(ui.app);
         let Some(file) = self.file() else {
@@ -888,25 +1103,29 @@ impl GitPanel {
             None => ("", file.path.as_str()),
         };
         let toggle = can_toggle.then(|| {
-            let color = if full { ui.accent_text } else { ui.fg_muted };
+            let color = if full {
+                ui.accent_text
+            } else {
+                ui.fg_secondary
+            };
             let mark = match (reloading, full) {
-                (true, _) => ui::spinner(12., color),
-                (_, true) => icon("fold-vertical", 12., color),
-                _ => icon("unfold-vertical", 12., color),
+                (true, _) => ui::spinner(13., color),
+                (_, true) => icon("fold-vertical", 13., color),
+                _ => icon("unfold-vertical", 13., color),
             };
             let button = div()
                 .id("full-file")
                 .flex()
                 .flex_none()
-                .h(px(18.))
+                .h(px(30.))
                 .items_center()
-                .gap_1()
-                .px(px(6.))
-                .rounded(px(3.))
+                .gap(px(6.))
+                .px(px(10.))
+                .rounded(px(6.))
                 .border_1()
                 .border_color(if full { ui.accent_ring } else { ui.line_subtle })
-                .bg(if full { ui.accent_soft } else { ui.surface })
-                .text_size(px(10.5))
+                .when(full, |button| button.bg(ui.accent_soft))
+                .text_size(px(12.5))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(color)
                 .when(!full, |button| {
@@ -935,39 +1154,141 @@ impl GitPanel {
                 .children(count(diff.additions, "+", ui.diff_add_text))
                 .children(count(diff.deletions, "−", ui.diff_del_text))
         });
-        let header = section()
-            .px_3()
-            .gap_2()
-            .bg(ui.header)
+        let split_on = self.split;
+        let segment = |id: &'static str, mark: &'static str, label: &'static str, on: bool| {
+            let color = if on { ui.accent_text } else { ui.fg_secondary };
+            div()
+                .id(id)
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .h(px(26.))
+                .px(px(9.))
+                .rounded(px(5.))
+                .cursor_pointer()
+                .text_color(color)
+                .map(|segment| match on {
+                    true => segment.bg(ui.accent_soft),
+                    false => segment.hover(|style| style.bg(ui.fg.opacity(0.06)).text_color(ui.fg)),
+                })
+                .child(icon(
+                    mark,
+                    13.,
+                    if on { ui.accent_text } else { ui.fg_muted },
+                ))
+                .child(label)
+        };
+        let layout = |split: bool| {
+            cx.listener(move |this: &mut Self, _: &gpui::ClickEvent, _, cx| {
+                let _ = this.workspace.update(cx, |w, _| w.split_diff = split);
+                cx.notify();
+            })
+        };
+        let switch = wide.then(|| {
+            div()
+                .flex()
+                .flex_none()
+                .gap(px(2.))
+                .p(px(2.))
+                .rounded(px(8.))
+                .border_1()
+                .border_color(ui.line_subtle)
+                .child(
+                    segment("split", "columns-2", "Split", split_on)
+                        .tip("Old and new side by side")
+                        .on_click(layout(true)),
+                )
+                .child(
+                    segment("unified", "rows-2", "Unified", !split_on)
+                        .tip("Old and new in one column")
+                        .on_click(layout(false)),
+                )
+        });
+        let pending = (self.tab == Tab::Changes).then_some(self.pending.selected);
+        let done = pending.is_some() && self.is_reviewed(&file.path, cx);
+        let reviewed = pending.map(|ix| {
+            div()
+                .id("reviewed")
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(px(8.))
+                .h(px(30.))
+                .px(px(11.))
+                .rounded(px(6.))
+                .border_1()
+                .cursor_pointer()
+                .text_size(px(12.5))
+                .map(|button| match done {
+                    true => button
+                        .border_color(theme::tint(theme::EMERALD, 0x66))
+                        .bg(theme::tint(theme::EMERALD, 0x1f))
+                        .text_color(rgb(theme::EMERALD)),
+                    false => button
+                        .border_color(ui.line_subtle)
+                        .text_color(ui.fg_secondary)
+                        .hover(|style| style.bg(ui.fg.opacity(0.06)).text_color(ui.fg)),
+                })
+                .child(review_mark(done))
+                .child("Reviewed")
+                .child(div().text_size(px(11.)).text_color(ui.fg_muted).child("R"))
+                .tip(if done {
+                    "Mark as not reviewed (R)"
+                } else {
+                    "Mark as reviewed and go to the next file (R)"
+                })
+                .on_click(cx.listener(move |this, _, _, cx| this.toggle_reviewed(ix, cx)))
+        });
+        let header = div()
+            .flex()
+            .flex_none()
+            .h(px(BAR))
+            .items_center()
+            .gap(px(10.))
+            .pl(px(18.))
+            .pr(px(12.))
+            .border_b_1()
+            .border_color(ui.line_subtle)
+            .bg(ui.sidebar)
             .child(
                 div()
                     .id("diff-path")
                     .flex()
                     .flex_1()
                     .min_w_0()
+                    .items_baseline()
+                    .gap(px(8.))
                     .overflow_hidden()
-                    .font_family(self.mono.clone())
-                    .text_size(px(11.5))
-                    .child(div().min_w_0().truncate().child(dir.to_string()))
                     .child(
                         div()
                             .flex_none()
-                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_size(px(13.5))
+                            .font_weight(FontWeight::MEDIUM)
                             .text_color(ui.fg)
                             .child(name.to_string()),
                     )
-                    .children(file.old_path.as_ref().map(|old| {
+                    .child(
                         div()
-                            .ml_2()
                             .min_w_0()
                             .truncate()
-                            .text_size(px(10.5))
+                            .text_size(px(12.))
+                            .text_color(ui.fg_muted)
+                            .child(dir.trim_end_matches('/').to_string()),
+                    )
+                    .children(file.old_path.as_ref().map(|old| {
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(11.5))
+                            .text_color(ui.fg_muted)
                             .child(format!("← {old}"))
                     }))
+                    .children(counts)
                     .tip(describe(file)),
             )
             .children(toggle)
-            .children(counts);
+            .children(switch)
+            .children(reviewed);
         let amber = rgb(theme::AMBER);
         let truncated = diff.filter(|diff| diff.truncated).map(|_| {
             div()
@@ -1025,7 +1346,10 @@ impl GitPanel {
                 message("No content changes to display.").into_any_element()
             }
             _ => {
-                let rows = cx.processor(|this, ix, _, _| this.diff_row(ix));
+                let rows = cx.processor(|this: &mut Self, ix, _, _| match this.split {
+                    true => this.split_row(ix),
+                    false => this.diff_row(ix),
+                });
                 div()
                     .flex_1()
                     .min_h_0()
@@ -1039,80 +1363,56 @@ impl GitPanel {
         column.child(header).children(truncated).child(content)
     }
 
-    fn render_changes(&self, cx: &mut Context<Self>) -> Div {
+    /// The pending files, or why there are none.
+    fn render_changes(&self, cx: &mut Context<Self>) -> AnyElement {
         let ui = theme::ui();
-        let loading = self.pending_task.is_some();
-        let count = self.pending.items.len();
-        let title = if loading {
-            "LOADING...".into()
-        } else {
-            count_files(count).to_uppercase()
-        };
-        let files = if let Some(error) = &self.pending_error {
-            failure(error).into_any_element()
-        } else if count > 0 {
-            self.file_list(List::Pending, cx)
-        } else if loading {
-            div().into_any_element()
-        } else {
-            notice(
-                icon("circle-check", 24., theme::tint(theme::EMERALD, 0xb3)),
-                div()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        div()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(ui.fg_secondary)
-                            .child("Clean working tree"),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(11.))
-                            .child("No pending changes on this branch."),
-                    ),
-            )
-            .into_any_element()
-        };
-        column()
-            .flex_none()
-            .w(px(288.))
-            .border_r_1()
-            .child(heading().child(title))
-            .child(files)
+        if let Some(error) = &self.pending_error {
+            return failure(error).into_any_element();
+        }
+        if !self.pending.items.is_empty() {
+            return self.file_list(List::Pending, cx);
+        }
+        if self.pending_task.is_some() {
+            return div().into_any_element();
+        }
+        notice(
+            icon("circle-check", 24., theme::tint(theme::EMERALD, 0xb3)),
+            div()
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(ui.fg_secondary)
+                        .child("Clean working tree"),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .child("No pending changes on this branch."),
+                ),
+        )
+        .into_any_element()
     }
 
-    fn render_commits(&self, cx: &mut Context<Self>) -> Div {
-        let count = self.commits.len();
-        let commits = if self.commits_task.is_some() {
-            loading("Loading...").into_any_element()
-        } else if let Some(error) = &self.commits_error {
-            failure(error).into_any_element()
-        } else if count == 0 {
-            message("No commits found on this branch.").into_any_element()
-        } else {
-            let rows = cx.processor(|this, ix, _, cx| this.commit_row(ix, cx));
-            div()
-                .flex_1()
-                .min_h_0()
-                .child(list(self.commits_list.clone(), rows).size_full())
-                .into_any_element()
-        };
-        let more = if self.has_more { "+" } else { "" };
-        let heading = heading()
-            .justify_between()
-            .child("COMMITS")
-            .when(count > 0, |heading| {
-                heading.child(
-                    div()
-                        .font_family(self.mono.clone())
-                        .text_size(px(10.))
-                        .child(format!("{count}{more}")),
-                )
-            });
-        column().child(heading).child(commits)
+    fn render_commits(&self, cx: &mut Context<Self>) -> AnyElement {
+        if self.commits_task.is_some() {
+            return loading("Loading...").into_any_element();
+        }
+        if let Some(error) = &self.commits_error {
+            return failure(error).into_any_element();
+        }
+        if self.commits.is_empty() {
+            return message("No commits found on this branch.").into_any_element();
+        }
+        let rows = cx.processor(|this, ix, _, cx| this.commit_row(ix, cx));
+        div()
+            .flex_1()
+            .min_h_0()
+            .child(list(self.commits_list.clone(), rows).size_full())
+            .into_any_element()
     }
 
     fn render_commit(&self, cx: &mut Context<Self>) -> Div {
@@ -1216,21 +1516,6 @@ fn describe(file: &GitFileChange) -> String {
     }
 }
 
-/// One selectable list row; `active` means the arrow keys are moving this list.
-fn row(ix: usize, selected: bool, active: bool) -> Stateful<Div> {
-    let ui = theme::ui();
-    div()
-        .id(ix)
-        .w_full()
-        .cursor_pointer()
-        .text_color(ui.fg_secondary)
-        .map(|row| match (selected, active) {
-            (true, true) => row.bg(ui.list_active).text_color(ui.list_active_fg),
-            (true, false) => row.bg(ui.surface_hover).text_color(ui.fg),
-            _ => row.hover(|style| style.bg(ui.surface_hover).text_color(ui.fg)),
-        })
-}
-
 fn column() -> Div {
     let ui = theme::ui();
     div()
@@ -1239,26 +1524,6 @@ fn column() -> Div {
         .min_h_0()
         .border_color(ui.line_subtle)
         .bg(ui.sidebar)
-}
-
-fn section() -> Div {
-    let ui = theme::ui();
-    div()
-        .flex()
-        .flex_none()
-        .h(px(26.))
-        .items_center()
-        .px(px(10.))
-        .border_b_1()
-        .border_color(ui.line_subtle)
-        .text_size(px(11.))
-        .text_color(ui.fg_muted)
-}
-
-fn heading() -> Div {
-    section()
-        .text_size(px(10.5))
-        .font_weight(FontWeight::SEMIBOLD)
 }
 
 fn message(content: impl IntoElement) -> Div {
@@ -1299,161 +1564,187 @@ fn count_files(n: usize) -> String {
 }
 
 impl Render for GitPanel {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let ui = theme::ui();
         let Some(workspace) = self.workspace.upgrade() else {
             return div();
         };
         let workspace = workspace.read(cx);
-        let stacked = workspace.content_width < STACKED;
-        let close_tip = workspace.tooltip("Close Source Control view", "toggleGitPanel");
-        let wide = f32::from(window.viewport_size().width) >= BRANCH_LABEL;
-        let branch = workspace.current_branch().filter(|_| wide);
-        let tab = |id: &'static str, tab: Tab, cx: &mut Context<Self>| {
-            let active = self.tab == tab;
-            div()
-                .id(id)
-                .flex()
-                .h_full()
-                .items_center()
-                .gap(px(6.))
-                .cursor_pointer()
-                .border_b_2()
-                .border_color(if active { ui.accent } else { ui.header })
-                .text_size(px(11.))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(if active { ui.fg } else { ui.fg_muted })
-                .hover(|style| style.text_color(ui.fg))
-                .on_click(cx.listener(move |this, _, _, cx| this.show_tab(tab, cx)))
-        };
-        let count = self.pending.items.len();
-        let lit = self.tab == Tab::Changes && count > 0;
-        let refreshing = self.pending_task.is_some() || self.commits_task.is_some();
-        let refresh = if refreshing {
-            ui::spinner(14., ui.fg_muted)
-        } else {
-            ui::lit_icon("refresh-cw", 14., "refresh", false)
-        };
-        let header = div()
+        let width = workspace.content_width;
+        let stacked = width < STACKED;
+        let wide = width >= SPLIT_MIN;
+        let split = wide && workspace.split_diff;
+        let back_tip = workspace.tooltip("Back to the terminal", "toggleGitPanel");
+        let two_sided = self.diff.as_ref().is_some_and(|diff| diff.two_sided);
+        self.set_split(split && two_sided);
+
+        let back = div()
+            .id("back")
             .flex()
-            .flex_none()
-            .h(px(35.))
             .items_center()
-            .gap_3()
-            .pl_3()
-            .pr_2()
-            .bg(ui.header)
-            .border_b_1()
-            .border_color(ui.line_subtle)
+            .gap(px(6.))
+            .h(px(30.))
+            .pl(px(6.))
+            .pr(px(10.))
+            .rounded(px(6.))
+            .cursor_pointer()
+            .text_size(px(13.))
+            .text_color(ui.fg_secondary)
+            .hover(|style| style.bg(ui.fg.opacity(0.06)).text_color(ui.fg))
+            .child(icon("chevron-left", 14., ui.fg_muted))
+            .child("Terminal")
             .child(
-                tab("tab-changes", Tab::Changes, cx).child("CHANGES").child(
-                    div()
-                        .px(px(6.))
-                        .rounded_full()
-                        .font_family(self.mono.clone())
-                        .text_size(px(10.))
-                        .map(|badge| {
-                            if lit {
-                                badge.bg(ui.accent).text_color(ui.accent_fg)
-                            } else {
-                                badge.bg(ui.badge).text_color(ui.fg_muted)
-                            }
-                        })
-                        .child(count.to_string()),
-                ),
-            )
-            .child(
-                tab("tab-history", Tab::History, cx)
-                    .child(icon("history", 12., ui.fg_muted))
-                    .child("HISTORY"),
-            )
-            .child(div().flex_1())
-            .children(branch.map(|branch| {
                 div()
-                    .id("panel-branch")
-                    .flex()
-                    .max_w(px(140.))
-                    .items_center()
-                    .gap_1()
-                    .font_family(self.mono.clone())
                     .text_size(px(11.))
                     .text_color(ui.fg_muted)
-                    .child(icon("git-branch", 12., ui.fg_muted))
-                    .child(div().min_w_0().truncate().child(branch.clone()))
-                    .tip(branch)
-            }))
+                    .child("Esc"),
+            )
+            .tip(back_tip)
+            .on_click(cx.listener(|this, _, _, cx| {
+                let _ = this
+                    .workspace
+                    .update(cx, |w, cx| w.hint("toggleGitPanel", cx));
+                cx.emit(PanelEvent::Close);
+            }));
+        let history_on = self.tab == Tab::History;
+        let history = ui::icon_button("history", "history", 28., history_on)
+            .tip(if history_on {
+                "Back to the changes"
+            } else {
+                "Commit history"
+            })
+            .on_click(cx.listener(move |this, _, _, cx| {
+                let tab = if history_on {
+                    Tab::Changes
+                } else {
+                    Tab::History
+                };
+                this.show_tab(tab, cx);
+            }));
+        let refreshing = self.pending_task.is_some() || self.commits_task.is_some();
+        let refresh = div()
+            .id("refresh")
+            .group("refresh")
+            .flex()
+            .size(px(28.))
+            .items_center()
+            .justify_center()
+            .rounded(px(4.))
+            .cursor_pointer()
+            .hover(|style| style.bg(ui.surface_hover))
+            .child(if refreshing {
+                ui::spinner(14., ui.fg_muted)
+            } else {
+                ui::lit_icon("refresh-cw", 14., "refresh", false)
+            })
+            .tip("Refresh changes and history")
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.refresh(cx);
+                cx.emit(PanelEvent::Refresh);
+            }));
+        let nav = div()
+            .flex()
+            .flex_none()
+            .h(px(BAR))
+            .items_center()
+            .gap(px(2.))
+            .px(px(10.))
+            .child(back)
+            .child(div().flex_1())
+            .child(history)
+            .child(refresh);
+
+        let count = self.pending.items.len();
+        let (title, note) = match self.tab {
+            Tab::Changes if count > 0 => {
+                ("Review", format!("{} of {count}", self.reviewed_count(cx)))
+            }
+            Tab::Changes => ("Review", String::new()),
+            Tab::History => {
+                let more = if self.has_more { "+" } else { "" };
+                let count = self.commits.len();
+                let note = match count {
+                    0 => String::new(),
+                    1 => "1 commit".into(),
+                    n => format!("{n}{more} commits"),
+                };
+                ("History", note)
+            }
+        };
+        let title = div()
+            .flex()
+            .flex_none()
+            .items_baseline()
+            .justify_between()
+            .px(px(18.))
+            .pb(px(10.))
             .child(
                 div()
-                    .flex()
-                    .gap(px(2.))
-                    .child(
-                        div()
-                            .id("refresh")
-                            .group("refresh")
-                            .flex()
-                            .size(px(24.))
-                            .items_center()
-                            .justify_center()
-                            .rounded(px(3.))
-                            .cursor_pointer()
-                            .hover(|style| style.bg(ui.surface_hover))
-                            .child(refresh)
-                            .tip("Refresh changes and history")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.refresh(cx);
-                                cx.emit(PanelEvent::Refresh);
-                            })),
-                    )
-                    .child(
-                        ui::icon_button("close-panel", "x", 24., false)
-                            .tip(close_tip)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                let _ = this
-                                    .workspace
-                                    .update(cx, |w, cx| w.hint("toggleGitPanel", cx));
-                                cx.emit(PanelEvent::Close);
-                            })),
-                    ),
+                    .text_size(px(16.))
+                    .line_height(px(22.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(ui.fg)
+                    .child(title),
+            )
+            .child(
+                div()
+                    .text_size(px(12.5))
+                    .text_color(ui.fg_muted)
+                    .child(note),
             );
-
-        let lists = match self.tab {
-            Tab::Changes => self.render_changes(cx),
+        let left = column()
+            .flex_none()
+            .w(px(LIST))
+            .border_r_1()
+            .child(nav)
+            .child(title);
+        let (left, commit) = match self.tab {
+            Tab::Changes => (left.child(self.render_changes(cx)), None),
+            Tab::History if stacked => {
+                let commits = div().flex().flex_col().flex_1().min_h_0().border_b_1();
+                let commits = commits.border_color(ui.line_subtle);
+                let commit = self.render_commit(cx).flex_1();
+                let left = left
+                    .child(commits.child(self.render_commits(cx)))
+                    .child(commit);
+                (left, None)
+            }
             Tab::History => {
-                let (commits, commit) = (self.render_commits(cx), self.render_commit(cx));
-                if stacked {
-                    column()
-                        .flex_none()
-                        .w(px(224.))
-                        .border_r_1()
-                        .child(commits.flex_1().border_b_1())
-                        .child(commit.flex_1())
-                } else {
-                    div()
-                        .flex()
-                        .flex_none()
-                        .child(commits.w(px(256.)).border_r_1())
-                        .child(commit.w(px(256.)).border_r_1())
-                }
+                let commit = self.render_commit(cx).flex_none().w(px(256.)).border_r_1();
+                (left.child(self.render_commits(cx)), Some(commit))
             }
         };
         div()
             .size_full()
             .flex()
-            .flex_col()
             .bg(ui.surface)
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::on_key_down))
             .text_size(px(12.))
             .text_color(ui.fg_secondary)
-            .child(header)
-            .child(
-                div()
-                    .flex()
-                    .flex_1()
-                    .min_h_0()
-                    .child(lists)
-                    .child(self.render_diff(cx)),
-            )
+            .child(left)
+            .children(commit)
+            .child(self.render_diff(wide && two_sided, cx))
+    }
+}
+
+/// The circle that a reviewed file fills.
+fn review_mark(on: bool) -> Div {
+    let ui = theme::ui();
+    let circle = div()
+        .flex()
+        .flex_none()
+        .size(px(14.))
+        .items_center()
+        .justify_center()
+        .rounded_full()
+        .border_1();
+    match on {
+        true => circle
+            .bg(rgb(theme::EMERALD))
+            .border_color(rgb(theme::EMERALD))
+            .child(icon("check", 10., ui.app)),
+        false => circle.border_color(ui.fg_muted.opacity(0.6)),
     }
 }
 

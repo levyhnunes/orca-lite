@@ -656,17 +656,41 @@ mod mac {
             })
         });
         h.shot("git-changes");
+        let split = |h: &mut Harness, on: bool| {
+            h.cx.update_entity(&h.workspace, |w, cx| {
+                w.split_diff = on;
+                w.git.as_ref().unwrap().update(cx, |_, cx| cx.notify());
+            });
+        };
+        split(&mut h, false);
+        h.shot("git-unified");
+        split(&mut h, true);
         let panel = h.cx.read(|cx| h.workspace.read(cx).git.clone().unwrap());
         h.cx.update_entity(&panel, |panel, cx| panel.toggle_full_file(cx));
         h.until("the whole file can be shown", |_, cx| {
             panel.read(cx).shown_diff().1.len() == 82
         });
         h.shot("git-full-file");
-        h.cx.simulate_keystrokes(h.window, "down");
-        h.until("arrows move between files", |w, cx| {
-            w.git.as_ref().unwrap().read(cx).shown_diff().0 == "novo.txt"
-        });
+        h.cx.simulate_keystrokes(h.window, "r");
+        h.until(
+            "r marks the file reviewed and moves to the next",
+            |_, cx| {
+                let panel = panel.read(cx);
+                panel.shown_diff().0 == "novo.txt" && panel.reviewed_count(cx) == 1
+            },
+        );
         h.shot("git-long-line");
+        std::fs::write(novo.join("app.rs"), code.replace("x40 = 40", "x40 = 42")).unwrap();
+        h.cx.simulate_keystrokes(h.window, "up");
+        h.until(
+            "a file that changed after its review needs another",
+            |_, cx| {
+                let panel = panel.read(cx);
+                let (path, lines) = panel.shown_diff();
+                let changed = lines.iter().any(|l| l.text.contains("x40 = 42"));
+                path == "app.rs" && changed && panel.reviewed_count(cx) == 0
+            },
+        );
         h.cx.simulate_keystrokes(h.window, "right");
         h.until("the history tab shows the commit and its diff", |w, cx| {
             let panel = w.git.as_ref().unwrap().read(cx);
@@ -674,9 +698,6 @@ mod mac {
             panel.subjects() == ["First commit"] && path == "app.rs" && lines.len() == 81
         });
         h.shot("git-history");
-        h.cx.update_entity(&h.workspace, |w, cx| w.set_sidebar_width(520., cx));
-        h.shot("git-stacked");
-        h.cx.update_entity(&h.workspace, |w, cx| w.set_sidebar_width(256., cx));
         h.cx.simulate_keystrokes(h.window, "escape");
         h.until("escape returns to the terminal", |w, _| w.git.is_none());
 

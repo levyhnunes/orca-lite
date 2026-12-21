@@ -127,7 +127,13 @@ pub struct Workspace {
     pub spaces: HashMap<String, Space>,
     /// Worktrees the app itself is removing, so the watcher's news of it is not news.
     removing: HashSet<String>,
+    /// The Git panel, which takes the whole window below the title bar to review changes.
     pub git: Option<Entity<GitPanel>>,
+    /// Files marked as reviewed, by repository and path, with the changes they had then
+    /// once those were read.
+    pub reviewed: HashMap<String, HashMap<String, Option<u64>>>,
+    /// Diffs side by side rather than in one column, where there is room.
+    pub split_diff: bool,
     pub modal: Option<Modal>,
     pub project_filter: Option<Entity<ProjectFilter>>,
     /// The "..." menu of a project, and where it was opened.
@@ -218,6 +224,8 @@ impl Workspace {
             spaces: HashMap::new(),
             removing: HashSet::new(),
             git: None,
+            reviewed: HashMap::new(),
+            split_diff: true,
             modal: None,
             project_filter: None,
             project_menu: None,
@@ -1396,6 +1404,7 @@ impl Render for Workspace {
         };
         let column = |width: f32| StyleRefinement::default().h_full().w(px(width)).flex_none();
         let opened = !self.current.is_empty();
+        let reviewing = self.git.is_some();
         let content = match (&self.git, self.active_tab()) {
             (Some(panel), _) => panel.clone().into_any_element(),
             (None, Some(tab)) => tab.clone().into_any_element(),
@@ -1406,7 +1415,10 @@ impl Render for Workspace {
         let content = div()
             .flex_1()
             .min_h_0()
-            .when(opened, |card| {
+            .when(reviewing, |review| {
+                review.border_t_1().border_color(ui.line_subtle)
+            })
+            .when(opened && !reviewing, |card| {
                 card.mx(px(CARD_MARGIN))
                     .mb(px(CARD_MARGIN))
                     .p(px(2.))
@@ -1419,8 +1431,12 @@ impl Render for Workspace {
             .child(content);
         let width = f32::from(window.viewport_size().width);
         let sidebar = self.sidebar_width.min((width * 0.48).round());
-        let beside = if self.sidebar_open { sidebar } else { 0. };
-        self.content_width = width - beside - 2. * CARD_MARGIN;
+        let beside = self.sidebar_open && !reviewing;
+        self.content_width = match (reviewing, beside) {
+            (true, _) => width,
+            (_, true) => width - sidebar - 2. * CARD_MARGIN,
+            _ => width - 2. * CARD_MARGIN,
+        };
         let panes = &self.panes;
         self.with_commands(div().id("workspace"), cx)
             .size_full()
@@ -1441,7 +1457,7 @@ impl Render for Workspace {
                     .flex()
                     .flex_1()
                     .min_h_0()
-                    .when(self.sidebar_open, |body| {
+                    .when(beside, |body| {
                         body.child(panes.sidebar.clone().cached(column(sidebar)))
                     })
                     .child(
@@ -1451,7 +1467,7 @@ impl Render for Workspace {
                             .flex_col()
                             .flex_1()
                             .min_w_0()
-                            .when(opened, |main| {
+                            .when(opened && !reviewing, |main| {
                                 main.child(panes.header.clone().cached(row(HEADER)))
                             })
                             .child(content)

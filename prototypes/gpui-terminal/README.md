@@ -19,9 +19,16 @@ As funções são as do app, mas o layout é outro: sem barra de atividades nem 
   À direita aparecem as dicas de atalho ou o resumo dos agentes.
 - Barra lateral: "New Terminal" e "Search" no topo, projetos como pastas com os worktrees
   abaixo, e no rodapé os botões de abrir pasta, densidade, hooks, atalhos e temas.
-- Cabeçalho do workspace: nome, branch, pasta, número de terminais e estado; ações em texto
-  ("New Terminal", "Changes", "Options"); e as abas como texto sublinhado.
-- O terminal e o painel Git ficam num cartão de cantos arredondados.
+- Cabeçalho do worktree: "projeto / branch", pasta, número de terminais e estado. As ações
+  ficam à vista num grupo discreto ("Review", "Finder"), e as abas são texto sublinhado. As ações
+  do projeto, como criar worktree, ficam na barra lateral.
+- O terminal fica num cartão de cantos arredondados.
+- Revisão em tela cheia (⇧⌘G ou "Review"): ocupa a janela abaixo da barra de título, e Esc volta
+  ao terminal. À esquerda ficam os arquivos alterados, cada um com um círculo de "revisado". À
+  direita fica o diff, lado a lado ou unificado. R marca o arquivo e passa ao próximo. A marca
+  cai sozinha quando o arquivo muda depois de revisado. O relógio troca para o histórico de
+  commits. Arquivos só com linhas novas, ou só com removidas, ficam em uma coluna. Não há stage
+  nem descarte: o app também não tem.
 
 ## O que vem do app Tauri
 
