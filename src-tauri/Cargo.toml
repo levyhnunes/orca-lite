@@ -1,6 +1,6 @@
 [package]
 name = "orca-lite"
-version = "0.2.1"
+version = "0.2.2"
 description = "Lightweight Rust + Tauri workspace & terminal manager with Git Worktree support"
 authors = ["levyhnunes"]
 edition = "2021"
