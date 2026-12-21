@@ -23,6 +23,7 @@ mod mac {
     use orca_lite_gpui_proto::{
         agent::AgentStatus,
         commands,
+        comments::Comment,
         diff::Kind,
         element::FRAMES,
         host::Services,
@@ -700,6 +701,85 @@ mod mac {
         h.shot("git-history");
         h.cx.simulate_keystrokes(h.window, "escape");
         h.until("escape returns to the terminal", |w, _| w.git.is_none());
+
+        // Lines picked in the review become comments that go to the agent's terminal.
+        h.cx.simulate_keystrokes(h.window, "cmd-shift-g");
+        h.until("the review opens on the changed file", |w, cx| {
+            w.git.as_ref().is_some_and(|panel| {
+                let (path, lines) = panel.read(cx).shown_diff();
+                path == "app.rs" && lines.iter().any(|l| l.text.contains("x40 = 42"))
+            })
+        });
+        let panel = h.cx.read(|cx| h.workspace.read(cx).git.clone().unwrap());
+        split(&mut h, false);
+        let (del, add) = h.cx.read(|cx| {
+            let lines = panel.read(cx).shown_diff().1;
+            let at = |kind, text: &str| {
+                lines
+                    .iter()
+                    .position(|l| l.kind == kind && l.text.contains(text))
+                    .unwrap()
+            };
+            (at(Kind::Del, "x40 = 40"), at(Kind::Add, "x40 = 42"))
+        });
+        h.cx.update_window(h.window, |_, window, cx| {
+            panel.update(cx, |panel, cx| {
+                panel.pick(del, false, cx);
+                panel.pick(add, true, cx);
+                window.focus(&panel.focus_now(), cx);
+            })
+        })
+        .unwrap();
+        assert_eq!(
+            h.cx.read(|cx| panel.read(cx).picked_lines()),
+            Some((del, add))
+        );
+        h.cx.simulate_input(h.window, "keep 40 here");
+        h.cx.update_entity(&h.workspace, |w, _| w.toast = None);
+        h.shot("git-comment");
+        h.cx.simulate_keystrokes(h.window, "enter");
+        h.until("enter queues the comment", |w, cx| {
+            let comments = &w.comments[&w.current];
+            comments.len() == 1
+                && comments[0].note == "keep 40 here"
+                && comments[0].lines == "line 40"
+                && panel.read(cx).picked_lines().is_none()
+        });
+        split(&mut h, true);
+        h.shot("git-comments");
+        h.cx.simulate_keystrokes(h.window, "cmd-enter");
+        h.until("cmd-enter types them into the terminal", |w, _| {
+            w.git.is_none() && !w.comments.contains_key(&w.current)
+        });
+        h.wait("zsh takes them as one paste, run by nobody", |s| {
+            s.contains("Comments from my review")
+                && s.contains("+let x40 = 42;")
+                && s.contains("keep 40 here")
+        });
+        h.shot("git-sent");
+        h.cx.simulate_keystrokes(h.window, "ctrl-c");
+        // `cat` would run each pasted line: it gets nothing.
+        h.cx.simulate_input(h.window, "cat");
+        h.cx.simulate_keystrokes(h.window, "enter");
+        h.wait("cat runs", |s| s.lines().any(|l| l.trim() == "$ cat"));
+        h.cx.update_entity(&h.workspace, |w, _| {
+            let comment = Comment::new("app.rs", None, &[], "later");
+            w.comments.insert(w.current.clone(), vec![comment]);
+        });
+        h.cx.simulate_keystrokes(h.window, "cmd-shift-g");
+        h.until("the review opens", |w, _| w.git.is_some());
+        h.cx.simulate_keystrokes(h.window, "cmd-enter");
+        h.until("a program without bracketed paste gets nothing", |w, _| {
+            w.git.is_some()
+                && w.comments[&w.current].len() == 1
+                && w.toast
+                    .as_ref()
+                    .is_some_and(|(text, _)| text.contains("each line"))
+        });
+        h.cx.simulate_keystrokes(h.window, "escape");
+        h.until("back to the terminal", |w, _| w.git.is_none());
+        h.cx.simulate_keystrokes(h.window, "ctrl-c");
+        h.cx.update_entity(&h.workspace, |w, _| w.comments.clear());
 
         // Rows are now demo, main, feat-a, feat/novo: its trash icon is at the right edge.
         let trash = 256. - 8. - 6. - 9.;

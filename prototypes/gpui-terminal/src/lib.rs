@@ -4,6 +4,7 @@ pub mod agent;
 pub mod boxes;
 pub mod chrome;
 pub mod commands;
+pub mod comments;
 pub mod diff;
 pub mod element;
 pub mod git_panel;

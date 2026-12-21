@@ -1,17 +1,20 @@
 //! Source control: pending changes, commit history and a virtualized diff.
 
 use crate::{
+    comments::{self, Comment},
     diff::{self, Anchor, Kind, Line, Pair},
     git::{self, GitCommitDetail, GitCommitSummary, GitDiffResult, GitFileChange},
     icons::icon,
+    text_field::{FieldEvent, TextField},
     theme,
     ui::{self, Tip},
     workspace::Workspace,
 };
 use gpui::{
     div, list, prelude::*, px, rgb, uniform_list, AnyElement, App, ClipboardItem, Context, Div,
-    EventEmitter, FocusHandle, FontWeight, KeyDownEvent, ListAlignment, ListOffset, ListState,
-    ScrollStrategy, SharedString, Stateful, Svg, Task, UniformListScrollHandle, WeakEntity, Window,
+    Entity, EventEmitter, FocusHandle, FontWeight, KeyDownEvent, ListAlignment, ListOffset,
+    ListState, MouseButton, MouseDownEvent, ScrollStrategy, SharedString, Stateful, Svg, Task,
+    UniformListScrollHandle, WeakEntity, Window,
 };
 use jiff::tz::TimeZone;
 use std::{
@@ -50,6 +53,16 @@ pub enum PanelEvent {
     Close,
     /// The button that reloads everything, the project's branches included.
     Refresh,
+    /// Focus should go where `focus_now` says.
+    Refocus,
+}
+
+/// Diff lines picked for a comment, as indexes into its lines, both ends included.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Pick {
+    /// The first row clicked, which Shift-clicks extend from.
+    anchor: (usize, usize),
+    range: (usize, usize),
 }
 
 #[derive(Default)]
@@ -216,6 +229,10 @@ pub struct GitPanel {
     split: bool,
     /// Where to scroll when the other version of the same diff arrives.
     anchor: Option<Anchor>,
+    pick: Option<Pick>,
+    /// What the user says about the picked lines.
+    note: Entity<TextField>,
+    note_focus: FocusHandle,
     copied: Option<(String, Task<()>)>,
     spinning: bool,
     // Each is there while it loads. Replacing one cancels it, so late results never land.
@@ -236,6 +253,14 @@ impl GitPanel {
         mono: SharedString,
         cx: &mut Context<Self>,
     ) -> Self {
+        let note = cx.new(|cx| TextField::new("Say what to change, or leave empty", cx));
+        let note_focus = note.read(cx).focus.clone();
+        cx.subscribe(&note, |this, _, event: &FieldEvent, cx| {
+            if matches!(event, FieldEvent::Submit) {
+                this.add_comment(cx);
+            }
+        })
+        .detach();
         let mut this = Self {
             workspace,
             repo,
@@ -262,6 +287,9 @@ impl GitPanel {
             full_file: false,
             split: false,
             anchor: None,
+            pick: None,
+            note,
+            note_focus,
             copied: None,
             spinning: false,
             pending_task: None,
@@ -288,6 +316,22 @@ impl GitPanel {
             (Some(file), Some(diff)) => (&file.path, &diff.lines),
             _ => ("", &[]),
         }
+    }
+
+    /// The comment field while lines are picked, else the panel.
+    pub fn focus_now(&self) -> FocusHandle {
+        match self.pick {
+            Some(_) => self.note_focus.clone(),
+            None => self.focus.clone(),
+        }
+    }
+
+    pub fn note(&self) -> &Entity<TextField> {
+        &self.note
+    }
+
+    pub fn picked_lines(&self) -> Option<(usize, usize)> {
+        self.pick.map(|pick| pick.range)
     }
 
     fn busy(&self) -> bool {
@@ -490,6 +534,7 @@ impl GitPanel {
             self.diff = None;
             self.full_file = false;
             self.anchor = None;
+            self.pick = None;
         }
         self.diff_task = None;
         self.diff_error = None;
@@ -559,7 +604,149 @@ impl GitPanel {
         };
         self.diff_list.reset(diff.rows(split));
         self.diff_list.scroll_to(top);
+        // Picked lines are indexes: they mean nothing in other lines.
+        if self.diff.as_ref().is_none_or(|old| old.lines != diff.lines) {
+            self.pick = None;
+        }
         self.diff = Some(diff);
+    }
+
+    /// The lines a click on a row picks: a hunk header takes its whole hunk.
+    fn row_lines(&self, row: usize) -> Option<(usize, usize)> {
+        let diff = self.diff.as_ref()?;
+        let (lo, hi) = match self.split {
+            true => {
+                let pair = diff.pairs.get(row)?;
+                let ends = [pair.left, pair.right];
+                let mut ends = ends.into_iter().flatten();
+                let first = ends.next()?;
+                ends.fold((first, first), |(lo, hi), at| (lo.min(at), hi.max(at)))
+            }
+            false => (row, row),
+        };
+        let line = diff.lines.get(lo)?;
+        Some(match line.kind {
+            Kind::Hunk => {
+                let rest = diff.lines.iter().enumerate().skip(lo + 1);
+                let mut next = rest.filter(|(_, line)| line.kind == Kind::Hunk);
+                let end = next.next().map_or(diff.lines.len(), |(at, _)| at);
+                (lo, end - 1)
+            }
+            _ => (lo, hi),
+        })
+    }
+
+    /// Picks the lines of a row, or with `extend` everything from the first row picked.
+    pub fn pick(&mut self, row: usize, extend: bool, cx: &mut Context<Self>) {
+        let Some((lo, hi)) = self.row_lines(row) else {
+            return;
+        };
+        self.pick = Some(match self.pick {
+            Some(Pick { anchor, .. }) if extend => Pick {
+                anchor,
+                range: (anchor.0.min(lo), anchor.1.max(hi)),
+            },
+            _ => Pick {
+                anchor: (lo, hi),
+                range: (lo, hi),
+            },
+        });
+        cx.notify();
+    }
+
+    fn on_row_down(
+        &mut self,
+        row: usize,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.pick(row, event.modifiers.shift, cx);
+        if self.pick.is_some() {
+            window.focus(&self.note_focus, cx);
+        }
+    }
+
+    fn cancel_pick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.pick = None;
+        self.note.update(cx, |note, cx| note.set_text("", cx));
+        window.focus(&self.focus, cx);
+        cx.notify();
+    }
+
+    /// Where comments made here point to: the file, and the commit in the history.
+    fn comment_place(&self) -> Option<(String, Option<String>)> {
+        let file = self.file()?;
+        let commit = match self.tab {
+            Tab::Changes => None,
+            Tab::History => Some(self.commits.get(self.commit)?.hash.clone()),
+        };
+        Some((file.path.clone(), commit))
+    }
+
+    /// Queues a comment on the picked lines.
+    pub fn add_comment(&mut self, cx: &mut Context<Self>) {
+        let (Some(pick), Some(diff)) = (self.pick, self.diff.as_ref()) else {
+            return;
+        };
+        let Some((path, commit)) = self.comment_place() else {
+            return;
+        };
+        let (lo, hi) = pick.range;
+        let lines = &diff.lines[lo..=hi.min(diff.lines.len() - 1)];
+        let note = self.note.read(cx).text().to_string();
+        let comment = Comment::new(&path, commit.as_deref(), lines, &note);
+        let repo = self.repo.clone();
+        let _ = self.workspace.update(cx, |w, _| {
+            w.comments.entry(repo).or_default().push(comment);
+        });
+        self.pick = None;
+        self.note.update(cx, |note, cx| note.set_text("", cx));
+        cx.emit(PanelEvent::Refocus);
+        cx.notify();
+    }
+
+    pub fn comments<'a>(&self, cx: &'a App) -> &'a [Comment] {
+        let workspace = self.workspace.upgrade();
+        let comments = workspace.map(|w| w.read(cx).comments.get(&self.repo));
+        comments.flatten().map_or(&[], Vec::as_slice)
+    }
+
+    fn remove_comment(&mut self, ix: usize, cx: &mut Context<Self>) {
+        let repo = self.repo.clone();
+        let _ = self.workspace.update(cx, |w, _| {
+            if let Some(comments) = w.comments.get_mut(&repo) {
+                if ix < comments.len() {
+                    comments.remove(ix);
+                }
+            }
+        });
+        cx.notify();
+    }
+
+    /// Types every queued comment into the agent's tab and shows it.
+    pub fn send_comments(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.pick.is_some() {
+            self.add_comment(cx);
+        }
+        let repo = self.repo.clone();
+        let _ = self.workspace.update(cx, |w, cx| {
+            let Some(comments) = w.comments.get(&repo).filter(|c| !c.is_empty()) else {
+                return;
+            };
+            let (text, count) = (comments::prompt(comments), comments.len());
+            match w.send_to_agent(&text, window, cx) {
+                Ok(into) => {
+                    w.comments.remove(&repo);
+                    let what = match count {
+                        1 => "1 comment".to_string(),
+                        n => format!("{n} comments"),
+                    };
+                    w.show_toast(format!("{what} typed {into}"), cx);
+                }
+                Err(why) => w.show_toast(why, cx),
+            }
+        });
     }
 
     /// Switches between one column and two, keeping the same line at the top.
@@ -721,9 +908,37 @@ impl GitPanel {
         }
     }
 
-    fn on_key_down(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+    /// ⌘↩ (Ctrl+Enter elsewhere) sends, even from the comment field.
+    fn on_capture_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = &event.keystroke;
+        let send = if cfg!(target_os = "macos") {
+            key.modifiers.platform
+        } else {
+            key.modifiers.control
+        };
+        if key.key == "enter" && send && !key.modifiers.shift && !key.modifiers.alt {
+            self.send_comments(window, cx);
+            cx.stop_propagation();
+        }
+    }
+
+    fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = &event.keystroke;
         if key.modifiers.modified() {
+            return;
+        }
+        if self.pick.is_some() && key.key == "escape" {
+            self.cancel_pick(window, cx);
+            cx.stop_propagation();
+            return;
+        }
+        // Keys typed into the comment are not commands.
+        if self.note_focus.is_focused(window) {
             return;
         }
         match (key.key.as_str(), self.list) {
@@ -1003,6 +1218,47 @@ impl GitPanel {
                     .child(sign),
             )
             .child(text.pr_2().text_color(ui.fg).child(line.text.clone()))
+            .into_any_element()
+    }
+
+    /// A diff row that a click picks for a comment.
+    fn pickable_row(&self, row: usize, cx: &mut Context<Self>) -> AnyElement {
+        let content = match self.split {
+            true => self.split_row(row),
+            false => self.diff_row(row),
+        };
+        let own = match (self.split, self.diff.as_ref()) {
+            (true, Some(diff)) => diff
+                .pairs
+                .get(row)
+                .map_or([None, None], |p| [p.left, p.right]),
+            _ => [Some(row), None],
+        };
+        let picked = self.pick.is_some_and(|pick| {
+            let (lo, hi) = pick.range;
+            own.into_iter().flatten().any(|at| (lo..=hi).contains(&at))
+        });
+        let ui = theme::ui();
+        // Over the row, so the colors of the change still show through.
+        let mark = picked.then(|| {
+            div()
+                .absolute()
+                .inset_0()
+                .bg(ui.accent_soft)
+                .border_l_2()
+                .border_color(ui.accent_icon)
+        });
+        div()
+            .relative()
+            .w_full()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, event, window, cx| {
+                    this.on_row_down(row, event, window, cx)
+                }),
+            )
+            .child(content)
+            .children(mark)
             .into_any_element()
     }
 
@@ -1346,10 +1602,7 @@ impl GitPanel {
                 message("No content changes to display.").into_any_element()
             }
             _ => {
-                let rows = cx.processor(|this: &mut Self, ix, _, _| match this.split {
-                    true => this.split_row(ix),
-                    false => this.diff_row(ix),
-                });
+                let rows = cx.processor(|this: &mut Self, ix, _, cx| this.pickable_row(ix, cx));
                 div()
                     .flex_1()
                     .min_h_0()
@@ -1360,7 +1613,245 @@ impl GitPanel {
                     .into_any_element()
             }
         };
-        column.child(header).children(truncated).child(content)
+        column
+            .child(header)
+            .children(truncated)
+            .child(content)
+            .children(self.render_composer(cx))
+    }
+
+    /// The comment on the picked lines, under the diff.
+    fn render_composer(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let ui = theme::ui();
+        let pick = self.pick?;
+        let lines = self.diff.as_ref().map(|diff| {
+            let (lo, hi) = pick.range;
+            comments::describe(&diff.lines[lo..=hi.min(diff.lines.len() - 1)])
+        })?;
+        let name = self.file().map(|file| {
+            let name = file.path.rsplit('/').next().unwrap_or(&file.path);
+            name.to_string()
+        })?;
+        let add = ui::icon_text_button(
+            "add-comment",
+            Some(icon("message-square", 13., ui.accent_fg)),
+            "Comment",
+            ui::Kind::Primary,
+            true,
+        )
+        .rounded(px(6.))
+        .h(px(32.))
+        .child(div().text_size(px(11.)).opacity(0.75).child("↩"))
+        .on_click(cx.listener(|this, _, _, cx| this.add_comment(cx)));
+        let cancel = div()
+            .id("cancel-comment")
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(6.))
+            .h(px(32.))
+            .px(px(10.))
+            .rounded(px(6.))
+            .cursor_pointer()
+            .text_size(px(12.5))
+            .text_color(ui.fg_secondary)
+            .hover(|style| style.bg(ui.fg.opacity(0.06)).text_color(ui.fg))
+            .child("Cancel")
+            .child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(ui.fg_muted)
+                    .child("Esc"),
+            )
+            .on_click(cx.listener(|this, _, window, cx| this.cancel_pick(window, cx)));
+        Some(
+            div()
+                .flex()
+                .flex_none()
+                .flex_col()
+                .gap(px(8.))
+                .px(px(18.))
+                .py(px(12.))
+                .border_t_1()
+                .border_color(ui.line_subtle)
+                .bg(ui.sidebar)
+                .child(
+                    div()
+                        .flex()
+                        .items_baseline()
+                        .gap(px(8.))
+                        .text_size(px(12.5))
+                        .child(
+                            div()
+                                .text_color(ui.fg)
+                                .font_weight(FontWeight::MEDIUM)
+                                .child(name),
+                        )
+                        .child(div().text_color(ui.fg_muted).child(lines))
+                        .child(div().flex_1())
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(ui.fg_muted)
+                                .child("Shift-click another line to extend"),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_1()
+                                .min_w_0()
+                                .h(px(32.))
+                                .items_center()
+                                .px(px(10.))
+                                .rounded(px(6.))
+                                .border_1()
+                                .border_color(ui.accent_ring)
+                                .bg(ui.input)
+                                .text_size(px(13.))
+                                .child(self.note.clone()),
+                        )
+                        .child(add)
+                        .child(cancel),
+                ),
+        )
+    }
+
+    /// The comments waiting to go to the agent, under the file list.
+    fn render_queue(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let ui = theme::ui();
+        let comments = self.comments(cx);
+        let showing_diff = self
+            .diff
+            .as_ref()
+            .is_some_and(|diff| !diff.lines.is_empty());
+        if comments.is_empty() {
+            // Says once, where the queue will be, how to start one.
+            return showing_diff.then(|| {
+                div()
+                    .flex_none()
+                    .px(px(18.))
+                    .py(px(12.))
+                    .border_t_1()
+                    .border_color(ui.line_subtle)
+                    .text_size(px(11.5))
+                    .text_color(ui.fg_muted)
+                    .child("Click a line in the diff to comment on it for the agent.")
+            });
+        }
+        let workspace = self.workspace.upgrade()?;
+        let target = workspace.read(cx).agent_target(cx).map(|(_, name)| name);
+        let items = comments.iter().enumerate().map(|(ix, comment)| {
+            let remove = div()
+                .id(("remove-comment", ix))
+                .flex()
+                .flex_none()
+                .size(px(20.))
+                .items_center()
+                .justify_center()
+                .rounded(px(4.))
+                .cursor_pointer()
+                .invisible()
+                .group_hover("comment", |style| style.visible())
+                .hover(|style| style.bg(ui.fg.opacity(0.08)))
+                .child(icon("x", 12., ui.fg_muted))
+                .tip("Remove this comment")
+                .on_click(cx.listener(move |this, _, _, cx| this.remove_comment(ix, cx)));
+            let note = match comment.note.is_empty() {
+                true => div().italic().child("No note, only the lines"),
+                false => div()
+                    .text_color(ui.fg_secondary)
+                    .child(comment.note.clone()),
+            };
+            div()
+                .id(("comment", ix))
+                .group("comment")
+                .flex()
+                .gap(px(8.))
+                .px(px(8.))
+                .py(px(6.))
+                .rounded(px(6.))
+                .hover(|style| style.bg(ui.fg.opacity(0.04)))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_w_0()
+                        .gap(px(1.))
+                        .child(div().truncate().text_color(ui.fg).child(comment.place()))
+                        .child(note.truncate().text_color(ui.fg_muted)),
+                )
+                .child(remove)
+        });
+        let send_label = match &target {
+            Some(name) => format!("Send to {name}"),
+            None => "Send to the terminal".into(),
+        };
+        let keys = if cfg!(target_os = "macos") {
+            "⌘↩"
+        } else {
+            "Ctrl+↩"
+        };
+        let send = ui::icon_text_button(
+            "send-comments",
+            Some(icon("send", 13., ui.accent_fg)),
+            send_label,
+            ui::Kind::Primary,
+            target.is_some(),
+        )
+        .w_full()
+        .h(px(32.))
+        .rounded(px(6.))
+        .child(div().text_size(px(11.)).opacity(0.75).child(keys))
+        .tip("Types the comments into the agent's terminal. You press Enter there.")
+        .on_click(cx.listener(|this, _, window, cx| this.send_comments(window, cx)));
+        Some(
+            div()
+                .flex()
+                .flex_none()
+                .flex_col()
+                .gap(px(6.))
+                .px(px(10.))
+                .pt(px(10.))
+                .pb(px(12.))
+                .border_t_1()
+                .border_color(ui.line_subtle)
+                .text_size(px(12.))
+                .child(
+                    div()
+                        .flex()
+                        .items_baseline()
+                        .px(px(8.))
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(ui.fg)
+                                .child("Comments"),
+                        )
+                        .child(
+                            div()
+                                .text_color(ui.fg_muted)
+                                .child(comments.len().to_string()),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("comments")
+                        .flex()
+                        .flex_col()
+                        .max_h(px(200.))
+                        .overflow_y_scroll()
+                        .children(items),
+                )
+                .child(send),
+        )
     }
 
     /// The pending files, or why there are none.
@@ -1698,6 +2189,7 @@ impl Render for GitPanel {
             .border_r_1()
             .child(nav)
             .child(title);
+        let queue = self.render_queue(cx);
         let (left, commit) = match self.tab {
             Tab::Changes => (left.child(self.render_changes(cx)), None),
             Tab::History if stacked => {
@@ -1714,11 +2206,13 @@ impl Render for GitPanel {
                 (left.child(self.render_commits(cx)), Some(commit))
             }
         };
+        let left = left.children(queue);
         div()
             .size_full()
             .flex()
             .bg(ui.surface)
             .track_focus(&self.focus)
+            .capture_key_down(cx.listener(Self::on_capture_key))
             .on_key_down(cx.listener(Self::on_key_down))
             .text_size(px(12.))
             .text_color(ui.fg_secondary)

@@ -265,7 +265,7 @@ impl TerminalView {
         self.exit = None;
         self.error = None;
         self.link = None;
-        self.track(cx, AgentTracker::reset);
+        self.track(cx, AgentTracker::forget);
         cx.emit(TabEvent::Restarted);
         cx.notify();
     }
@@ -309,7 +309,7 @@ impl TerminalView {
             SessionEvent::Exit(code) => {
                 self.exit = Some(code);
                 cx.notify();
-                self.track(cx, AgentTracker::reset);
+                self.track(cx, AgentTracker::forget);
                 cx.emit(TabEvent::Exited);
             }
         }
@@ -332,6 +332,13 @@ impl TerminalView {
         session.write(bytes);
         self.cursor_on = true;
         cx.notify();
+    }
+
+    /// Whether pasted lines arrive as one block. Without it, each line would run.
+    pub fn accepts_paste(&self) -> bool {
+        self.session.is_some()
+            && self.exit.is_none()
+            && self.mode().contains(TermMode::BRACKETED_PASTE)
     }
 
     pub fn paste(&mut self, text: &str, cx: &mut Context<Self>) {

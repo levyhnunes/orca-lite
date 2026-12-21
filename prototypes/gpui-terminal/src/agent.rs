@@ -99,6 +99,9 @@ pub struct AgentTracker {
     working_since: Option<Instant>,
     spinning: bool,
     last_key: Option<Instant>,
+    /// The agent last heard from in this shell, and when: its badge goes away between
+    /// turns, but the agent is still there to talk to.
+    seen: Option<(Option<String>, Instant)>,
 }
 
 impl AgentTracker {
@@ -116,10 +119,25 @@ impl AgentTracker {
         self.since
     }
 
+    pub fn seen(&self) -> Option<(Option<&str>, Instant)> {
+        self.seen.as_ref().map(|(name, at)| (name.as_deref(), *at))
+    }
+
+    /// The shell is gone, and its agent with it.
+    pub fn forget(&mut self) -> bool {
+        self.seen = None;
+        self.reset()
+    }
+
     fn set(&mut self, next: Option<AgentState>) -> bool {
         let next = next.filter(|state| state.status != AgentStatus::Idle);
         let changed = self.state != next;
         if changed {
+            if let Some(state) = &next {
+                let name = state.agent.clone();
+                let known = self.seen.as_mut().and_then(|(old, _)| old.take());
+                self.seen = Some((name.or(known), Instant::now()));
+            }
             self.state = next;
             self.since = Some(Instant::now());
         }
@@ -318,6 +336,27 @@ mod tests {
         assert!(tracker.on_hook(&hook(AgentStatus::Idle)));
         assert!(tracker.on_bell(false));
         assert_eq!(tracker.status(), AgentStatus::Done);
+    }
+
+    #[test]
+    fn the_agent_is_remembered_between_turns() {
+        let mut tracker = AgentTracker::default();
+        assert!(tracker.seen().is_none());
+        tracker.on_hook(&hook(AgentStatus::Working));
+        tracker.on_hook(&hook(AgentStatus::Idle));
+        assert_eq!(tracker.status(), AgentStatus::Idle);
+        assert_eq!(
+            tracker.seen().map(|(name, _)| name),
+            Some(Some("Claude Code"))
+        );
+        tracker.on_bell(false);
+        assert_eq!(
+            tracker.seen().map(|(name, _)| name),
+            Some(Some("Claude Code")),
+            "kept"
+        );
+        tracker.forget();
+        assert!(tracker.seen().is_none());
     }
 
     #[test]

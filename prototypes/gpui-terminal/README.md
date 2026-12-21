@@ -29,6 +29,12 @@ As funções são as do app, mas o layout é outro: sem barra de atividades nem 
   cai sozinha quando o arquivo muda depois de revisado. O relógio troca para o histórico de
   commits. Arquivos só com linhas novas, ou só com removidas, ficam em uma coluna. Não há stage
   nem descarte: o app também não tem.
+- Comentários para o agente: clique numa linha do diff para selecioná-la, Shift+clique para
+  estender, ou clique num `@@` para pegar o trecho todo. Escreva o pedido e tecle Enter: o
+  comentário entra na fila embaixo da lista de arquivos, que continua lá se a revisão fechar.
+  ⌘↩ cola todos, com as linhas e o diff, na aba do worktree que teve um agente por último (ou
+  na aba ativa) e volta ao terminal. Nada é enviado sozinho: o Enter fica com você. Um programa
+  sem colagem segura (bracketed paste) não recebe nada, porque executaria linha por linha.
 
 ## O que vem do app Tauri
 

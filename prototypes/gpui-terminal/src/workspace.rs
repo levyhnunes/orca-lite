@@ -5,6 +5,7 @@ use crate::{
     agent::{urgency, AgentState, AgentStatus},
     chrome::ProjectFilter,
     commands::{self, *},
+    comments::Comment,
     element,
     git::{self, CreateWorktreeResult, RepoInfo, WorktreeInfo},
     git_panel::{self, GitPanel, PanelEvent},
@@ -134,6 +135,8 @@ pub struct Workspace {
     pub reviewed: HashMap<String, HashMap<String, Option<u64>>>,
     /// Diffs side by side rather than in one column, where there is room.
     pub split_diff: bool,
+    /// Review comments waiting to go to an agent, by repository.
+    pub comments: HashMap<String, Vec<Comment>>,
     pub modal: Option<Modal>,
     pub project_filter: Option<Entity<ProjectFilter>>,
     /// The "..." menu of a project, and where it was opened.
@@ -226,6 +229,7 @@ impl Workspace {
             git: None,
             reviewed: HashMap::new(),
             split_diff: true,
+            comments: HashMap::new(),
             modal: None,
             project_filter: None,
             project_menu: None,
@@ -380,6 +384,59 @@ impl Workspace {
         space.tabs.get(space.active)
     }
 
+    /// Where review comments go: the tab of the open worktree that last heard from an agent,
+    /// else the tab last shown. With the agent's name, or the tab's when none is known.
+    pub fn agent_target(&self, cx: &App) -> Option<(usize, SharedString)> {
+        self.comment_target(cx).map(|(ix, name, _)| (ix, name))
+    }
+
+    /// Also tells whether an agent was heard from there.
+    fn comment_target(&self, cx: &App) -> Option<(usize, SharedString, bool)> {
+        let space = self.spaces.get(&self.current)?;
+        let agents = space.tabs.iter().enumerate().filter_map(|(ix, tab)| {
+            let tab = tab.read(cx);
+            let (name, at) = tab.agent.seen().filter(|_| tab.exit.is_none())?;
+            let name = name.map_or_else(|| tab.title.clone(), |name| name.to_string().into());
+            Some((at, ix, name))
+        });
+        match agents.max_by_key(|(at, ..)| *at) {
+            Some((_, ix, name)) => Some((ix, name, true)),
+            None => {
+                let tab = space.tabs.get(space.active)?;
+                Some((space.active, tab.read(cx).title.clone(), false))
+            }
+        }
+    }
+
+    /// Shows the agent's tab with `text` typed into it, not submitted: the user sends it.
+    /// A program that would run each pasted line as it comes gets nothing.
+    pub fn send_to_agent(
+        &mut self,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<String, SharedString> {
+        let target = self.comment_target(cx);
+        let space = self.spaces.get(&self.current);
+        let found = target
+            .and_then(|(ix, name, agent)| Some((ix, name, agent, space?.tabs.get(ix)?.clone())));
+        let Some((ix, name, agent, tab)) = found else {
+            return Err("Open a terminal to send the comments to.".into());
+        };
+        if !tab.read(cx).accepts_paste() {
+            return Err(format!(
+                "{name} would run each line as a command. Start the agent there first."
+            )
+            .into());
+        }
+        tab.update(cx, |tab, cx| tab.paste(text, cx));
+        self.activate(ix, window, cx);
+        Ok(match agent {
+            true => format!("into {name}. Press Enter there to send."),
+            false => format!("into {name}."),
+        })
+    }
+
     fn find_tab(&self, id: &str, cx: &App) -> Option<(String, usize, Entity<TerminalView>)> {
         self.spaces.iter().find_map(|(path, space)| {
             let index = space.tabs.iter().position(|tab| tab.read(cx).id == id)?;
@@ -505,7 +562,7 @@ impl Workspace {
         }
         if !self.busy() {
             let focus = match (&self.git, self.active_tab()) {
-                (Some(panel), _) => panel.read(cx).focus.clone(),
+                (Some(panel), _) => panel.read(cx).focus_now(),
                 (None, Some(tab)) => tab.read(cx).focus.clone(),
                 _ => self.focus.clone(),
             };
@@ -1071,6 +1128,7 @@ impl Workspace {
                     this.refresh_project(&id, window, cx);
                 }
             }
+            PanelEvent::Refocus => this.sync(window, cx),
         })
         .detach();
         self.git = Some(panel);
