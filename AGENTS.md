@@ -71,7 +71,7 @@ Preserve these invariants when making changes:
 
 ## Agent-to-Agent Messaging
 
-Agents of different vendors running in Orca Lite tabs (Claude Code, Codex, Antigravity, Grok) can message each other within one project, with no cost while idle. Design and requirements: `openspec/changes/agent-messaging/` (archived into `openspec/specs/agent-messaging/`).
+Agents of different vendors running in Orca Lite tabs (Claude Code, Codex, Antigravity, Grok) can message each other within one project, with no cost while idle. Requirements: `openspec/specs/agent-messaging/spec.md`; design and decisions: `openspec/changes/archive/2026-12-21-agent-messaging/design.md`.
 
 - **Command:** every Orca Lite terminal has `orca-lite-msg` on `PATH` (and its absolute path in `ORCA_LITE_MSG`): `list`, `send --to <tab id | agent name | tab title> <message>`, `reply <message-id> <message>`, `--json`, `-` to read the message from stdin. It is a `sh` + `curl` script written next to `orca-hook.sh`, and it talks to the same loopback server and token (`POST /msg/list|send|reply`).
 - **Registry and queues (`messaging.rs`):** Rust keeps, per tab, the PTY, workspace, title, agent and last hook status, plus a queue (max 20) and thread counts (max 10 messages per thread). The title and workspace arrive with `pty_spawn`; renames and closes come from `TerminalSessionManager`.
