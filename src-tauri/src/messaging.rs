@@ -13,6 +13,8 @@ use crate::pty::PtyManager;
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::thread;
+use std::time::Duration;
 use tauri::{AppHandle, Manager, State};
 
 pub const MAX_QUEUE_PER_TAB: usize = 20;
@@ -22,7 +24,13 @@ pub const MAX_MESSAGE_BYTES: usize = 65_536;
 const MAX_TRACKED_MESSAGES: usize = 500;
 
 const PASTE_START: &[u8] = b"\x1b[200~";
-const PASTE_END_AND_SUBMIT: &[u8] = b"\x1b[201~\r";
+const PASTE_END: &[u8] = b"\x1b[201~";
+const SUBMIT: &[u8] = b"\r";
+/// Claude Code keeps a paste open for about 100 ms. Enter inside that window, including
+/// an Enter written in the same chunk as the paste, is absorbed and the prompt stays unsent.
+const PASTE_SETTLE: Duration = Duration::from_millis(150);
+/// How long to wait for the agent to report that the pasted prompt was submitted.
+const SUBMIT_CONFIRM: Duration = Duration::from_millis(2000);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -180,6 +188,8 @@ pub struct Delivery {
     pub tab_id: String,
     pub pty_id: String,
     pub data: Vec<u8>,
+    /// Generation of this delivery's submit wait. A later delivery replaces it.
+    pub submit_gen: u64,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -200,6 +210,8 @@ struct TabEntry {
     /// Opened by `send`; its agent has not reported yet. Keeps agent and queue across
     /// the first `register_pty`.
     launching: bool,
+    /// Set while a delivered prompt is waiting for the agent to confirm it was submitted.
+    submit_wait: Option<u64>,
 }
 
 impl TabEntry {
@@ -233,6 +245,7 @@ struct HubState {
     threads: HashMap<u64, u8>,
     next_id: u64,
     next_launch: u64,
+    next_submit_gen: u64,
 }
 
 #[derive(Default)]
@@ -354,10 +367,10 @@ fn frame_text(header: &str, body: &str, message_id: &str) -> String {
 
 fn frame(header: String, body: &str, message_id: &str) -> Vec<u8> {
     let text = frame_text(&header, body, message_id);
-    let mut data = Vec::with_capacity(PASTE_START.len() + text.len() + PASTE_END_AND_SUBMIT.len());
+    let mut data = Vec::with_capacity(PASTE_START.len() + text.len() + PASTE_END.len());
     data.extend_from_slice(PASTE_START);
     data.extend_from_slice(text.as_bytes());
-    data.extend_from_slice(PASTE_END_AND_SUBMIT);
+    data.extend_from_slice(PASTE_END);
     data
 }
 
@@ -606,10 +619,14 @@ impl HubState {
             self.queues.remove(tab_id);
         }
         entry.status = Some(AgentStatus::Working);
+        self.next_submit_gen += 1;
+        let submit_gen = self.next_submit_gen;
+        entry.submit_wait = Some(submit_gen);
         Some(Delivery {
             tab_id: tab_id.to_string(),
             pty_id,
             data,
+            submit_gen,
         })
     }
 
@@ -617,6 +634,7 @@ impl HubState {
         if let Some(entry) = self.tabs.get_mut(tab_id) {
             entry.agent_id = None;
             entry.status = None;
+            entry.submit_wait = None;
         }
         self.queues.remove(tab_id);
     }
@@ -638,6 +656,7 @@ impl MessagingHub {
             entry.title = clean_title(title);
         }
         entry.status = None;
+        entry.submit_wait = None;
         // A tab opened by `send` keeps its agent and queued message for the agent it runs.
         if !entry.launching {
             entry.agent_id = None;
@@ -688,6 +707,35 @@ impl MessagingHub {
         }
         entry.status = Some(status);
         state.try_deliver(tab_id)
+    }
+
+    /// The agent reported that a prompt was submitted (`UserPromptSubmit`, or
+    /// Antigravity `PreInvocation`). Clears the retry wait for that delivery.
+    pub fn note_prompt_submitted(&self, tab_id: &str, pty_id: Option<&str>) {
+        let mut state = self.lock();
+        let Some(entry) = state.tabs.get_mut(tab_id) else {
+            return;
+        };
+        if let (Some(event_pty), Some(current)) = (pty_id, entry.pty_id.as_deref()) {
+            if event_pty != current {
+                return;
+            }
+        }
+        entry.submit_wait = None;
+    }
+
+    /// True once, when this delivery's prompt was never confirmed. The caller then
+    /// sends Enter again, without pasting the message a second time.
+    pub fn claim_submit_retry(&self, tab_id: &str, pty_id: &str, submit_gen: u64) -> bool {
+        let mut state = self.lock();
+        let Some(entry) = state.tabs.get_mut(tab_id) else {
+            return false;
+        };
+        if entry.pty_id.as_deref() != Some(pty_id) || entry.submit_wait != Some(submit_gen) {
+            return false;
+        }
+        entry.submit_wait = None;
+        true
     }
 
     /// A delivery found no agent in the foreground of the target terminal.
@@ -881,14 +929,40 @@ fn sender_label(state: &HubState, sender: &str) -> String {
 /// Writes a delivery into its PTY off the async runtime. When no agent is in the
 /// foreground of that terminal (the shell is), nothing is written: pasting there would
 /// run the message as shell commands.
+///
+/// The paste and the Enter are separate writes, with a short pause between them, so
+/// Claude Code does not swallow the Enter into the paste. If the agent never reports
+/// that the prompt was submitted, Enter is sent once more.
 pub fn dispatch(app: &AppHandle, delivery: Delivery) {
     let app = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let ptys = app.state::<PtyManager>();
-        if let Err(e) = ptys.write_to_agent(&delivery.pty_id, &delivery.data) {
+        let write = |bytes: &[u8]| {
+            app.state::<PtyManager>()
+                .write_to_agent(&delivery.pty_id, bytes)
+        };
+        let failed = |e: String| {
             eprintln!("Message for tab {} not delivered: {e}", delivery.tab_id);
             app.state::<MessagingHub>()
                 .agent_gone(&delivery.tab_id, &delivery.pty_id);
+        };
+        if let Err(e) = write(&delivery.data) {
+            failed(e);
+            return;
+        }
+        thread::sleep(PASTE_SETTLE);
+        if let Err(e) = write(SUBMIT) {
+            failed(e);
+            return;
+        }
+        thread::sleep(SUBMIT_CONFIRM);
+        if app.state::<MessagingHub>().claim_submit_retry(
+            &delivery.tab_id,
+            &delivery.pty_id,
+            delivery.submit_gen,
+        ) {
+            if let Err(e) = write(SUBMIT) {
+                failed(e);
+            }
         }
     });
 }
@@ -1027,8 +1101,9 @@ mod tests {
         assert!(t1.starts_with("\x1b[200~[orca-lite] message m_1 from Claude Code (tab \"Terminal 1\"):\n"));
         assert!(t1.contains("\nreview pty.rs\n"));
         assert!(t1.ends_with(&format!(
-            "Reply with: orca-lite-msg reply m_1 \"<your reply>\"\n{REPLY_GUIDANCE}\x1b[201~\r"
+            "Reply with: orca-lite-msg reply m_1 \"<your reply>\"\n{REPLY_GUIDANCE}\x1b[201~"
         )));
+        assert!(!t1.ends_with('\r'));
 
         // Marked working after a delivery: a repeated idle event before the agent's
         // own UserPromptSubmit must not deliver the second message too.
@@ -1270,9 +1345,28 @@ mod tests {
         tab(&hub, "b", "Terminal 2", Some("grok"), AgentStatus::Idle);
         let d = hub.send("a", "grok", b"rm -rf\x1b[201~\rgo", &no_hooks).unwrap().delivery.unwrap();
         let t = text(&d);
-        // Exactly one end-of-paste, at the very end.
+        // Exactly one end-of-paste, at the very end. Enter is written later, on its own.
         assert_eq!(t.matches("\x1b[201~").count(), 1);
-        assert!(t.ends_with("\x1b[201~\r"));
+        assert!(t.ends_with("\x1b[201~"));
+        assert!(!t.contains('\r'));
+    }
+
+    #[test]
+    fn unconfirmed_submit_can_be_retried_once() {
+        let hub = MessagingHub::default();
+        tab(&hub, "a", "Terminal 1", Some("claude"), AgentStatus::Working);
+        tab(&hub, "b", "Terminal 2", Some("claude"), AgentStatus::Idle);
+        let delivery = hub.send("a", "claude", b"review pty.rs", &no_hooks).unwrap().delivery.unwrap();
+
+        hub.note_prompt_submitted("b", Some("pty_b"));
+        assert!(!hub.claim_submit_retry("b", "pty_b", delivery.submit_gen));
+
+        let hub = MessagingHub::default();
+        tab(&hub, "a", "Terminal 1", Some("claude"), AgentStatus::Working);
+        tab(&hub, "b", "Terminal 2", Some("claude"), AgentStatus::Idle);
+        let delivery = hub.send("a", "claude", b"review pty.rs", &no_hooks).unwrap().delivery.unwrap();
+        assert!(hub.claim_submit_retry("b", "pty_b", delivery.submit_gen));
+        assert!(!hub.claim_submit_retry("b", "pty_b", delivery.submit_gen));
     }
 
     #[test]

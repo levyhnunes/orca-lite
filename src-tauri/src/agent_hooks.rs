@@ -281,6 +281,9 @@ pub struct AgentStatusEvent {
     /// The agent CLI exited (`SessionEnd`): the tab no longer runs an agent.
     #[serde(skip)]
     pub session_ended: bool,
+    /// The agent accepted a prompt: `UserPromptSubmit`, or Antigravity `PreInvocation`.
+    #[serde(skip)]
+    pub prompt_submitted: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -1005,6 +1008,10 @@ async fn handle_connection(mut stream: TcpStream, expected_token: &str, app: &Ap
         &req.body,
     ) {
         let _ = app.emit(AGENT_STATUS_EVENT_NAME, &event);
+        if event.prompt_submitted {
+            app.state::<MessagingHub>()
+                .note_prompt_submitted(tab_id, pty_id);
+        }
         let delivery = app.state::<MessagingHub>().on_status(
             tab_id,
             pty_id,
@@ -1353,6 +1360,7 @@ pub fn parse_hook_event(
             agent_name,
             message,
             session_ended: false,
+            prompt_submitted: false,
         });
     }
 
@@ -1416,6 +1424,7 @@ pub fn parse_hook_event(
         agent_name,
         message,
         session_ended: event_name == "SessionEnd",
+        prompt_submitted: matches!(event_name, "UserPromptSubmit" | "PreInvocation"),
     })
 }
 
@@ -2126,6 +2135,7 @@ mod tests {
         assert_eq!(ev.agent_name.as_deref(), Some("Claude Code"));
         assert_eq!(ev.reason, None);
         assert_eq!(ev.message, None);
+        assert!(ev.prompt_submitted);
 
         let ask = parse_hook_event(
             "term_1",
@@ -2405,6 +2415,7 @@ mod tests {
         assert_eq!(pre.status, AgentStatus::Working);
         assert_eq!(pre.agent_name.as_deref(), Some("Antigravity CLI"));
         assert_eq!(pre.reason, None);
+        assert!(pre.prompt_submitted);
 
         let post = parse_hook_event(
             "term_ag",
