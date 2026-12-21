@@ -290,8 +290,19 @@ fn project_paths(workspace: &str) -> Vec<String> {
     crate::git::project_workspace_paths(workspace)
 }
 
+/// Workspace keys as Git and the Windows path cleaner emit them. Tabs may still
+/// hold the slash form the UI registered (`/repo` vs `\repo`).
+fn workspace_key(path: &str) -> String {
+    crate::store::normalize_path_clean(std::path::Path::new(path))
+        .to_string_lossy()
+        .into_owned()
+}
+
 fn in_project(paths: &[String], workspace: Option<&str>) -> bool {
-    workspace.is_some_and(|ws| paths.iter().any(|path| path == ws))
+    workspace.is_some_and(|ws| {
+        let key = workspace_key(ws);
+        paths.iter().any(|path| workspace_key(path) == key)
+    })
 }
 
 /// Resolves `--cwd` to the workspace root Orca Lite keys tabs by. The path may be
@@ -916,6 +927,16 @@ mod tests {
 
     fn text(d: &Delivery) -> String {
         String::from_utf8(d.data.clone()).unwrap()
+    }
+
+    #[test]
+    fn project_scope_matches_the_registered_workspace() {
+        let paths = project_paths(WS);
+        assert!(
+            in_project(&paths, Some(WS)),
+            "registered workspace {WS:?} must match project paths {paths:?}"
+        );
+        assert!(!in_project(&paths, Some("/other")));
     }
 
     #[test]
