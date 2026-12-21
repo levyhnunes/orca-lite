@@ -12,7 +12,7 @@ Designed for minimal RAM, CPU, GPU VRAM, DOM, and IPC overhead while running mul
 - **Persistent Background Terminal Tabs:** Switch between tabs, projects, and worktrees without killing running shells, dev servers, builds, or CLI agents. Double-click any tab title to rename it, or restart exited sessions in place.
 - **Integrated Git Worktrees:** Automatically detects Git repositories, lists existing worktrees, creates new worktrees from any branch (defaulting to `../<repo>.worktrees/<branch>`), and removes worktrees with optional `--force` and local branch deletion.
 - **Git Changes & History Panel:** Docked or expanded side panel to inspect working tree pending changes, browse commit history, and view unified file diffs.
-- **CLI Agent Status Badges (Hooks):** Built-in local hook server with one-click setup for **Claude Code**, **Codex CLI**, and **Antigravity CLI**, showing live agent states (`working`, `waiting`, `done`) across tabs and workspaces.
+- **CLI Agent Status Badges (Hooks):** Built-in local hook server with one-click setup for **Claude Code**, **Codex CLI**, **Antigravity CLI**, and **Grok CLI**, showing live agent states (`working`, `waiting`, `done`) across tabs and workspaces.
 - **Terminal Ergonomics:**
   - Terminal font zoom (`⌘+` / `⌘-` / `⌘0`)
   - Drag-and-drop files onto the window to paste shell-escaped paths into the active terminal

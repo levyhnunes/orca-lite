@@ -12,19 +12,22 @@ The **primary goal** of this project is **extreme runtime performance and low re
 
 ## Tech Stack & Layout
 
-- **Backend (`src-tauri/src/`)**: Rust (edition 2021), Tauri v2, `portable-pty`, `tokio` (`time`), `serde`/`serde_json`, `tauri-plugin-dialog`, `tauri-plugin-opener`.
+- **Backend (`src-tauri/src/`)**: Rust (edition 2021), Tauri v2, `portable-pty`, `tokio` (`time`), `serde`/`serde_json`, `notify`, `tauri-plugin-dialog`, `tauri-plugin-opener`.
   - `src-tauri/src/lib.rs` — Tauri builder, plugin registration, `PtyManager` state, clean `kill_all()` on `RunEvent::Exit`.
   - `src-tauri/src/pty.rs` — `PtyManager`, per-session locking (`Arc<PtySession>`), binary IPC channel streaming, and `CoalesceBuffer` adaptive batching.
   - `src-tauri/src/git.rs` — `git` CLI wrappers (`git_inspect_repo`, `git_list_branches`, `git_create_worktree`, `git_remove_worktree`) and porcelain worktree parser.
   - `src-tauri/src/store.rs` — `state.json` persistence in `app_data_dir()` and `canonicalize_directory`.
+  - `src-tauri/src/git_watcher.rs` — `notify`-based watchers (200ms debounce) that push branch/worktree changes to the UI instead of polling Git.
+  - `src-tauri/src/agent_hooks.rs` — Agent status hooks: loopback HTTP hook server, the `orca-hook.sh` script, `AGENT_SPECS` (Claude Code, Codex CLI, Antigravity CLI, Grok CLI) and install/uninstall into each agent's config.
 - **Frontend (`src/`)**: React 19, TypeScript (strict), Vite 6, Tailwind CSS v4, Zustand v5, `@xterm/xterm` (+ `addon-fit`, `addon-web-links`, `addon-webgl`), `lucide-react`.
   - `src/lib/terminalSessions.ts` — Imperative `TerminalSessionManager` singleton owning all `xterm.js` instances and PTY sessions outside React.
   - `src/lib/tauri.ts` — Typed Tauri `invoke` wrappers and binary `Channel<ArrayBuffer>` decoder.
   - `src/lib/shortcuts.ts` — Single source of truth for global `Cmd` keyboard shortcuts.
   - `src/lib/paths.ts` — Shared path helpers (`baseName`).
+  - `src/lib/agentSignals.ts` / `agentNotifications.ts` — Turn hook events into per-tab agent state and desktop notifications.
   - `src/store/useAppStore.ts` — Zustand store + single serialized reactive persistence subscription.
   - `src/components/TerminalViewport.tsx` — Thin React mount point attaching/detaching the single active `TerminalSession`.
-  - `src/components/Sidebar.tsx`, `TabBar.tsx`, `Modal.tsx`, `CreateWorktreeModal.tsx`, `RemoveWorktreeModal.tsx`, `EmptyState.tsx`, `Toast.tsx`.
+  - `src/components/Sidebar.tsx`, `TabBar.tsx`, `Modal.tsx`, `CreateWorktreeModal.tsx`, `RemoveWorktreeModal.tsx`, `EmptyState.tsx`, `Toast.tsx`, `AgentHooksModal.tsx`, `AgentStatusBadge.tsx`, `GitPanel.tsx`, `GitDiffView.tsx`, and others in `src/components/`.
 
 ---
 
@@ -56,6 +59,28 @@ Preserve these invariants when making changes:
    - **Persistence:** `state.json` is written exclusively via the single `useAppStore.subscribe` queue in `src/store/useAppStore.ts` (active after `initialized`). Do not scatter imperative `savePersistedState` calls inside store actions.
    - **Paths & Worktree layout:** Canonicalize directory paths at the Rust boundary (`canonicalize_directory`) so workspace keys match Git's output. The default worktree directory convention (`../<repo>.worktrees/<sanitized_branch>`) is owned by Rust (`git.rs`) and exposed to the UI via `RepoInfo.worktreesDir`.
    - **Render isolation:** Keep store subscriptions narrow (`useShallow`), isolate ephemeral UI state (like `Toast`), memoize layout components (`Sidebar`, `TabBar`, `TerminalViewport`), and avoid passing unstable inline closures to memoized children.
+
+6. **Agent Status Comes From Hooks, Not From Parsing the Screen**
+   - Each PTY gets `ORCA_LITE_HOOK_URL`, `ORCA_LITE_HOOK_TOKEN`, `ORCA_LITE_TAB_ID` and `ORCA_LITE_PTY_ID`. The agent CLI runs `orca-hook.sh` on its lifecycle events; the script POSTs to the loopback hook server, and `parse_hook_event` maps the event to `idle` / `working` / `waiting` / `done`.
+   - Installing hooks into an agent's config is always an explicit user action (hooks modal). On startup, `sync_installed_hooks` only refreshes configs that already hold Orca Lite entries, and edits keep every hook the user wrote.
+   - To support a new agent CLI, add an `AgentIntegrationSpec` to `AGENT_SPECS` (config path, events, format) and map any new event names in `parse_hook_event`, with unit tests. Prefer a file the agent merges on its own (e.g. `~/.grok/hooks/orca-lite.json`) over editing a shared config.
+   - Some agents also load other vendors' hook files (Grok runs `~/.claude/settings.json` hooks). The script must report a session only under the agent that is really running it (see the `GROK_HOOK_EVENT` guard), or the tab gets duplicate, mislabeled events.
+
+---
+
+## Agent-to-Agent Messaging (agreed design, not implemented yet)
+
+Goal: let agents of different vendors running in Orca Lite tabs (Claude Code, Codex, Antigravity, Grok) send each other messages, with no cost while idle. Build it on top of the hooks above:
+
+1. **Deliver** by writing the message into the target tab's PTY from Rust, through the same per-session writer as `pty_write`, wrapped in bracketed paste (`ESC[200~ … ESC[201~`) and followed by Enter. No new process, no frontend round trip, and it works for detached background tabs.
+2. **Deliver only when the target is `idle` or `done`** (status from hooks). Otherwise queue the message in memory in Rust and flush it on the next idle/done event, so text never lands in the middle of the user's typing or the agent's turn.
+3. **Replies are explicit:** the receiving agent runs a small command (a mode of `orca-hook.sh`) that POSTs the reply to the existing hook server, with the same token and port; Rust queues it for the sender and delivers it the same way. The delivered message ends with a line saying how to reply.
+
+Rejected, and why:
+- **Reading replies off the terminal screen:** only xterm (JS side) holds the rendered screen; Rust sees raw ANSI bytes. It would need a VT parser per session in the hot path, or IPC round trips.
+- **MCP server for messaging:** agents only pull from MCP, so an idle agent never notices a new message and still has to be woken through its PTY; stdio MCP also costs one process per agent.
+- **Headless subprocess (`<agent> -p`):** cold start on every message, no shared context, invisible to the user. Fine only for one-off tasks.
+- **A2A protocol:** none of these CLIs speak it natively.
 
 ---
 

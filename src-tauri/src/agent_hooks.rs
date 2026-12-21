@@ -59,6 +59,12 @@ if [ -z "$ORCA_LITE_HOOK_URL" ] || [ -z "$ORCA_LITE_HOOK_TOKEN" ] || [ -z "$ORCA
   exit 0
 fi
 
+# Grok also runs the hooks in ~/.claude/settings.json; only its own entries report a Grok session.
+if [ -n "${GROK_HOOK_EVENT-}" ] && [ "$AGENT" != "grok" ]; then
+  [ -n "$JSON_OUT" ] && printf '%s\n' "$JSON_OUT"
+  exit 0
+fi
+
 post_hook() {
   curl -sS --noproxy '*' --max-time 1 -X POST \
     -H "Expect:" \
@@ -854,7 +860,8 @@ pub fn parse_hook_event(
         "Elicitation" => (AgentStatus::Waiting, Some(AgentStatusReason::Question)),
         "StopFailure" => (AgentStatus::Done, Some(AgentStatusReason::Error)),
         "Notification" => match notification_type {
-            "auth_success" | "idle_prompt" => return None,
+            // `task_complete` (Grok) arrives alongside `Stop`, which already reports Done.
+            "auth_success" | "idle_prompt" | "task_complete" => return None,
             "permission_prompt" => {
                 (AgentStatus::Waiting, Some(AgentStatusReason::Permission))
             }
@@ -867,6 +874,8 @@ pub fn parse_hook_event(
             _ => (AgentStatus::Done, None),
         },
         "agent-turn-complete" => (AgentStatus::Done, None),
+        // Grok: a turn interrupted, declined or cut off fires this instead of `Stop`.
+        "StopCancelled" => (AgentStatus::Idle, None),
         "SessionEnd" => (AgentStatus::Idle, None),
         _ => return None,
     };
@@ -983,6 +992,28 @@ const AGENT_SPECS: &[AgentIntegrationSpec] = &[
         format: HookConfigFormat::NamedHookGroup {
             group_key: "orca-lite",
         },
+    },
+    AgentIntegrationSpec {
+        id: "grok",
+        aliases: &["grok-cli", "grok-build"],
+        name: "Grok CLI",
+        detect_dirs_rel: &[".grok"],
+        // Grok merges every `~/.grok/hooks/*.json`, so Orca Lite owns a file of its own.
+        file_rel: ".grok/hooks/orca-lite.json",
+        profile_dir_prefix: None,
+        profile_markers: &[],
+        events: &[
+            HookEventSpec { name: "UserPromptSubmit", matcher: None, stdout: HookStdoutMode::None },
+            HookEventSpec { name: "PreToolUse", matcher: Some("*"), stdout: HookStdoutMode::None },
+            HookEventSpec { name: "PostToolUse", matcher: Some("*"), stdout: HookStdoutMode::None },
+            HookEventSpec { name: "PostToolUseFailure", matcher: Some("*"), stdout: HookStdoutMode::None },
+            HookEventSpec { name: "Notification", matcher: None, stdout: HookStdoutMode::None },
+            HookEventSpec { name: "Stop", matcher: None, stdout: HookStdoutMode::None },
+            HookEventSpec { name: "StopFailure", matcher: None, stdout: HookStdoutMode::None },
+            HookEventSpec { name: "StopCancelled", matcher: None, stdout: HookStdoutMode::None },
+            HookEventSpec { name: "SessionEnd", matcher: None, stdout: HookStdoutMode::None },
+        ],
+        format: HookConfigFormat::WrappedHooks,
     },
 ];
 
@@ -1651,6 +1682,67 @@ mod tests {
     }
 
     #[test]
+    fn parses_grok_lifecycle_events() {
+        let parse = |event: &str, body: &[u8]| {
+            parse_hook_event("term_g", Some("pty_g"), Some("grok"), Some(event), None, body)
+        };
+
+        let working = parse(
+            "PreToolUse",
+            br#"{"hookEventName":"pre_tool_use","hook_event_name":"PreToolUse","tool_name":"run_terminal_command"}"#,
+        )
+        .expect("tool use is working");
+        assert_eq!(working.status, AgentStatus::Working);
+        assert_eq!(working.agent_name.as_deref(), Some("Grok CLI"));
+
+        let done = parse("Stop", br#"{"hook_event_name":"Stop","reason":"end_turn"}"#)
+            .expect("stop is done");
+        assert_eq!(done.status, AgentStatus::Done);
+
+        let cancelled = parse(
+            "StopCancelled",
+            br#"{"hook_event_name":"StopCancelled","reason":"user_interrupt"}"#,
+        )
+        .expect("cancelled turn is idle");
+        assert_eq!(cancelled.status, AgentStatus::Idle);
+
+        let perm = parse(
+            "Notification",
+            br#"{"hook_event_name":"Notification","notification_type":"permission_prompt"}"#,
+        )
+        .expect("permission prompt is waiting");
+        assert_eq!(perm.status, AgentStatus::Waiting);
+        assert_eq!(perm.reason, Some(AgentStatusReason::Permission));
+
+        // `task_complete` rides along with `Stop`; it must not flip Done back to Waiting.
+        assert!(parse(
+            "Notification",
+            br#"{"hook_event_name":"Notification","notification_type":"task_complete"}"#,
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn grok_install_writes_its_own_hook_file() {
+        let spec = find_spec("grok").unwrap();
+        assert_eq!(spec.file_rel, ".grok/hooks/orca-lite.json");
+        let script = Path::new("/Users/test/orca-lite/hooks/orca-hook.sh");
+
+        let installed = merge_install_hooks(None, script, spec).unwrap();
+        let val: Value = serde_json::from_str(&installed).unwrap();
+        assert!(config_has_orca_hooks(&val, spec.format));
+        assert_eq!(
+            val["hooks"]["StopCancelled"][0]["hooks"][0]["command"].as_str(),
+            Some("'/Users/test/orca-lite/hooks/orca-hook.sh' --agent grok --event StopCancelled")
+        );
+        assert_eq!(val["hooks"]["PreToolUse"][0]["matcher"], "*");
+
+        let uninstalled = merge_uninstall_hooks(&installed, spec.format).unwrap();
+        let val2: Value = serde_json::from_str(&uninstalled).unwrap();
+        assert!(!config_has_orca_hooks(&val2, spec.format));
+    }
+
+    #[test]
     fn parses_antigravity_lifecycle_events() {
         let pre = parse_hook_event(
             "term_ag",
@@ -1864,7 +1956,8 @@ mod tests {
                 "claude:fresh",
                 "claude:work",
                 "codex",
-                "antigravity"
+                "antigravity",
+                "grok"
             ]
         );
         let work = find_target(&home, "claude:work").unwrap();
@@ -2056,6 +2149,61 @@ mod tests {
             .expect("join stdout check");
             assert_eq!(json_out.trim(), "{}");
             assert_eq!(stop_out.trim(), r#"{"decision":""}"#);
+
+            let _ = fs::remove_dir_all(&temp_dir);
+        });
+    }
+
+    #[test]
+    fn hook_script_inside_grok_reports_only_grok_entries() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build tokio runtime");
+
+        rt.block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let port = listener.local_addr().expect("addr").port();
+
+            let temp_dir = std::env::temp_dir().join(format!(
+                "orca-lite-grok-guard-test-{}",
+                std::process::id()
+            ));
+            let script_path = temp_dir.join(HOOK_SCRIPT_FILENAME);
+            ensure_hook_script(&script_path).expect("write script");
+
+            let server_task = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.expect("accept");
+                let req = read_http_request(&mut stream).await.expect("read http");
+                write_http_response(&mut stream, "200 OK", "{}").await;
+                req
+            });
+
+            // Grok runs the Claude entry first (Claude-compat loader), then its own entry.
+            // The Claude one must stay silent, so the first request the server sees is Grok's.
+            let script_for_cmd = script_path.clone();
+            tokio::task::spawn_blocking(move || {
+                use std::process::{Command, Stdio};
+                for agent in ["claude", "grok"] {
+                    let status = Command::new(&script_for_cmd)
+                        .args(["--agent", agent, "--event", "Stop"])
+                        .env("ORCA_LITE_HOOK_URL", format!("http://127.0.0.1:{port}/hook"))
+                        .env("ORCA_LITE_HOOK_TOKEN", "tok_grok")
+                        .env("ORCA_LITE_TAB_ID", "term_grok")
+                        .env("GROK_HOOK_EVENT", "stop")
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status()
+                        .expect("run hook script");
+                    assert!(status.success());
+                }
+            })
+            .await
+            .expect("join blocking");
+
+            let req = server_task.await.expect("join server");
+            assert_eq!(req.headers.get("x-orca-agent").map(String::as_str), Some("grok"));
 
             let _ = fs::remove_dir_all(&temp_dir);
         });
