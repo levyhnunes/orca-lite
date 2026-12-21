@@ -193,6 +193,8 @@ interface AppStore {
   cycleVisibleProject: (delta: -1 | 1) => void;
   createTab: (workspacePath: string) => void;
   closeTab: (workspacePath: string, tabId: string) => void;
+  /** Adds a tab without making it active (an agent opened by `orca-lite-msg send`). */
+  addBackgroundTab: (workspacePath: string, tabId: string, title: string) => void;
   renameTab: (workspacePath: string, tabId: string, title: string) => void;
   restartTab: (workspacePath: string, tabId: string) => void;
   markTabExited: (
@@ -1124,6 +1126,26 @@ export const useAppStore = create<AppStore>((set, get) => ({
     });
   },
 
+  addBackgroundTab: (workspacePath: string, tabId: string, title: string) => {
+    set((state) => {
+      const existingTabs = state.tabsByWorkspace[workspacePath] ?? [];
+      if (existingTabs.some((t) => t.id === tabId)) return state;
+      const tab: TerminalTab = {
+        id: tabId,
+        workspacePath,
+        title,
+        status: "running",
+        exitCode: null,
+      };
+      return {
+        tabsByWorkspace: {
+          ...state.tabsByWorkspace,
+          [workspacePath]: [...existingTabs, tab],
+        },
+      };
+    });
+  },
+
   closeTab: (workspacePath: string, tabId: string) => {
     clearTabNotificationCooldown(tabId);
     void terminalSessions.destroy(tabId);
@@ -1158,6 +1180,12 @@ export const useAppStore = create<AppStore>((set, get) => ({
   renameTab: (workspacePath: string, tabId: string, title: string) => {
     const trimmed = title.trim();
     if (!trimmed) return;
+    const current = get().tabsByWorkspace[workspacePath]?.find(
+      (t) => t.id === tabId,
+    );
+    if (current && current.title !== trimmed) {
+      terminalSessions.setTitle(tabId, trimmed);
+    }
     set((state) => {
       const current = state.tabsByWorkspace[workspacePath]?.find(
         (t) => t.id === tabId,

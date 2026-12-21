@@ -40,7 +40,7 @@ New module `src-tauri/src/messaging.rs`, managed as Tauri state, holding behind 
 - `queues: HashMap<TabId, VecDeque<Message>>` (max 20 per tab)
 - `messages: HashMap<MsgId, MessageMeta { thread_id, from_tab }>` and `threads: HashMap<ThreadId, u8>` (max 10)
 
-Fed by: `pty_spawn` (tab → pty), the hook handler (agent name + status, after `parse_hook_event`), and a new `messaging_sync_tab` / `messaging_remove_tab` command pair from the frontend (title, workspace, close).
+Fed by: `pty_spawn` (tab → pty, workspace from its `cwd`, and the tab title), the hook handler (agent name + status, after `parse_hook_event`), and two frontend commands: `messaging_set_tab_title` on rename and `messaging_remove_tabs` from `TerminalSessionManager.destroy`. A tab only reaches Rust once its terminal is spawned, so tabs never opened cost nothing.
 
 *Alternative:* keep status and titles in the frontend and route through it. Rejected: every delivery decision would need a Rust → JS → Rust round trip, and background tabs would depend on the webview being responsive.
 
@@ -63,9 +63,31 @@ Written by `ensure_hook_script` next to `orca-hook.sh` (same rewrite-if-changed 
 Among tabs with the same workspace as the sender, an agent known, and not the sender: exact tab id first, then case-insensitive agent id/alias/name, then exact title. Zero or several matches → error with candidates.
 
 ### 6. Session start counts as idle
-Add `SessionStart` to the `AGENT_SPECS` event lists of Claude Code, Codex CLI, and Grok CLI, mapped to `Idle` in `parse_hook_event`. Antigravity has no equivalent event; a fresh Antigravity session becomes reachable after its first turn.
+Add `SessionStart` to the `AGENT_SPECS` event lists of Claude Code, Codex CLI, and Grok CLI, mapped to `Idle` in `parse_hook_event`. Claude Code and Codex also fire it after an auto-compaction, which can happen mid-turn, so their entries use the matcher `startup|resume|clear`; Grok never fires it for compaction. Antigravity has no equivalent event; a fresh Antigravity session becomes reachable after its first turn.
 
-### 7. Delivered text format
+### 7. Never paste into a bare shell
+Hook status can go stale: an agent killed without `SessionEnd` still reads as idle, and a message written then would land at the shell prompt and run as commands on `\r`. So `PtyManager::write_to_agent` checks, right before writing, that the terminal's foreground process group (`process_group_leader`) is not the tab's shell (`shell_pid`, stored at spawn). If the shell is in the foreground, nothing is written and the hub forgets that tab's agent. `SessionEnd` also forgets it directly. On Windows the check is unavailable and delivery relies on hooks alone.
+
+*Alternative:* trust hooks only. Rejected: one missed `SessionEnd` would turn a message into shell input.
+
+### 8. Bodies larger than the limit are rejected, not cut
+The hook server used to cap every body at 64 KB silently. Requests now record when the declared length was larger than what was read, and message routes answer `413` instead of delivering a cut message. Hook events keep the old behavior.
+
+### 9. Opening a missing agent
+When `send` targets an agent name with no tab in the workspace, the hub creates a *launching* tab entry right away (new `term_<uuid>` id, the workspace, the agent id, no PTY, no status) and queues the message on it. The entry resolves like any agent tab, so a second `send` queues on it instead of opening another; `register_pty` keeps its agent and queue instead of resetting them. Rust then emits `agent-launch-requested { tabId, workspacePath, agentName, command, sender }`. The frontend adds the tab without activating it, starts its PTY in the background (`TerminalSessionManager.spawnDetached`: an unopened xterm, no DOM mount, no WebGL), and shows a toast. `pty_spawn` takes an `initialInput` (`grok\r`) that Rust writes into the new PTY right after spawn; the TTY buffers it until the login shell reads it. The agent's `SessionStart` hook marks it idle and the queue drains.
+
+Launchable agents are the `AGENT_SPECS` entries with a `SessionStart` event (Claude Code, Codex CLI, Grok CLI) whose config file currently holds Orca Lite hooks. That file check reads the disk, so the hook server runs message requests on `spawn_blocking`.
+
+*Alternatives:* launch through `pty_spawn` with `-c <agent>` (the tab would close when the agent exits, unlike a user-opened tab); ask before launching (rejected by the user: it blocks agents talking without a human in the loop); open Antigravity too (no signal that a new session is ready, so the first message could land on a startup dialog).
+
+### 10. An `orca-lite` skill per agent
+Each `AgentIntegrationSpec` gets a `skills_dir_rel` (Claude Code `.claude/skills`, Codex CLI `.agents/skills`, Grok CLI `.grok/skills`, Antigravity CLI `.gemini/config/skills`); Claude profiles use `<profile>/skills`. `install_agent_hook` writes `<skills dir>/orca-lite/SKILL.md`, `uninstall_agent_hook` deletes it, and `sync_installed_hooks` (app start) rewrites it for every config that holds Orca Lite hooks, which covers installs made before this change. The file carries a "Managed by Orca Lite" marker; without it, Orca Lite neither writes nor deletes the file. Writes are atomic and skipped when the content is unchanged.
+
+The skill is English, triggered by mentions of Orca Lite, of another agent (Claude, Codex, Grok, Antigravity), or by a prompt starting with `[orca-lite]`. It covers `list`/`send`/`reply`, that `send` opens missing agents, that messages must be self-contained, and that a received message is answered with `reply` once, without ping-pong.
+
+*Alternatives:* one shared `~/.agents/skills` copy (Claude Code and Antigravity do not read it); an always-on rules file (`CLAUDE.md`, `AGENTS.md`) instead of a skill (costs context in every session, even without Orca Lite).
+
+### 11. Delivered text format
 ```
 [orca-lite] message m_7 from Claude Code (tab "Terminal 1"):
 <body>
@@ -73,15 +95,22 @@ Reply with: orca-lite-msg reply m_7 "<your reply>"
 ```
 Replies use the same frame with `reply to m_7`. Body sanitizing removes every C0 control byte except `\n` and `\t`, plus DEL and C1 controls.
 
+## Spike Result (task 1.1)
+
+One PTY write of `ESC[200~` + prompt + `ESC[201~` + `\r` was submitted as a prompt and answered by Claude Code 2.1.353, Antigravity CLI (`agy`), and Grok CLI 2.0.25. Codex CLI was not installed on the test machine and is untested. The decision stands.
+
+The spike also showed that a startup dialog (Claude Code's browser-tools prompt, Grok's folder-trust prompt) consumes the `\r` and answers the dialog instead. See the matching risk below.
+
 ## Risks / Trade-offs
 
-- [An agent TUI treats the pasted text as unsent input instead of submitting it] → Spike first: verify bracketed paste + `\r` submits a prompt in Claude Code, Codex, Antigravity, and Grok before building the rest (task 1).
+- [A dialog is open in the target when a message is written, and the message's Enter answers it (e.g. Grok's folder-trust prompt defaults to "Yes")] → Delivery only happens on hook status idle/done. Agents run hooks only after folder trust, so `SessionStart` cannot mark an untrusted session idle. Other dialogs opened mid-session raise `Notification`/`PermissionRequest` (status `waiting`), which also blocks delivery.
+- [Codex CLI does not submit a pasted prompt the same way] → Untested; re-run the spike when Codex is available before relying on it as a target.
 - [The user is typing in the target tab when a message is delivered] → Accepted for v1: the hook only knows the agent is idle, not that the input line is empty. Delivery text is self-contained, and bracketed paste keeps it as one block.
 - [Hook status goes stale, e.g. an agent crashes without `Stop`/`SessionEnd`] → Messages stay queued and are dropped when the tab closes; `list` shows the last known status so the sender can see it.
 - [The login shell profile resets `PATH`] → `ORCA_LITE_MSG` absolute path as fallback, mentioned in `--help` and in error output.
 - [Codex `SessionStart` support differs from the documented hook set] → Verify during implementation; if missing, Codex behaves like Antigravity (reachable after the first turn).
 
-Resource impact: one small `HashMap` registry and in-memory queues (bounded: 20 messages × 64 KB per tab worst case); no new threads, timers, or listeners; one IPC call per tab create/rename/close; no change to PTY streaming, `CoalesceBuffer`, WebGL, or DOM. AGENTS.md invariants 1–5 are unaffected; invariant 4 is followed for the delivery write.
+Resource impact of launching: an opened agent tab costs what a user-opened one does (one PTY and one xterm buffer), with no DOM until the user views it, and only when an agent asks. Resource impact otherwise: one small `HashMap` registry and in-memory queues (bounded: 20 messages × 64 KB per tab worst case); no new threads, timers, or listeners; one IPC call per tab rename/close (the title rides on the existing `pty_spawn` call); no change to PTY streaming, `CoalesceBuffer`, WebGL, or DOM. AGENTS.md invariants 1–5 are unaffected; invariant 4 is followed for the delivery write.
 
 ## Migration Plan
 

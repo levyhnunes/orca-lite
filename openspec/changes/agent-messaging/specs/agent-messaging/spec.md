@@ -132,3 +132,68 @@ For agents whose CLI reports a session-start event (Claude Code, Codex CLI, Grok
 - **GIVEN** Grok CLI hooks are installed and the user just started `grok` in a tab
 - **WHEN** another agent sends it a message before Grok has run any turn
 - **THEN** the message is delivered without waiting for a first turn
+
+### Requirement: Open a missing agent on send
+When `send` names an agent (by agent id, alias, or name) that has no tab in the sender's workspace, the system SHALL open a new tab in that workspace running the agent, queue the message for it, and deliver it once the agent reports it is ready. This SHALL apply only to agents with installed Orca Lite hooks that report session start (Claude Code, Codex CLI, Grok CLI).
+
+#### Scenario: Grok is not open
+- **GIVEN** Grok CLI hooks are installed and no Grok CLI tab exists in the sender's workspace
+- **WHEN** the sender runs `orca-lite-msg send --to grok "review pty.rs"`
+- **THEN** a new tab running `grok` opens in that workspace, the command prints that the agent is being opened and the message id, and the message is delivered when Grok reports its session started
+
+#### Scenario: Agent hooks not installed
+- **GIVEN** Codex CLI hooks are not installed
+- **WHEN** the sender runs `orca-lite-msg send --to codex "hi"`
+- **THEN** no tab is opened and the command exits with a non-zero status saying the agent's hooks must be installed first
+
+#### Scenario: Antigravity is not open
+- **WHEN** the sender targets Antigravity CLI and no Antigravity tab exists in the workspace
+- **THEN** no tab is opened and the command exits with a non-zero status asking the user to open Antigravity in a tab of the project and let it answer once
+
+#### Scenario: Target given as a tab title or id
+- **WHEN** the target is not an agent name and matches no tab
+- **THEN** no tab is opened and the command fails as for any unknown target
+
+### Requirement: One pending opened tab per agent and project
+A tab opened by `send` SHALL be the target of later messages to the same agent in that workspace, even before the agent is ready, so repeated sends never open more than one tab for that agent.
+
+#### Scenario: Two sends before Grok is ready
+- **GIVEN** a send just opened a Grok CLI tab that has not reported yet
+- **WHEN** the sender sends another message to `grok`
+- **THEN** no second tab opens, and both messages are delivered to the opened tab in order, one per turn end
+
+### Requirement: The user is told when an agent opens a tab
+The system SHALL show a toast naming the opened agent and the sender when `send` opens a tab, and SHALL NOT move the user's focus to the new tab.
+
+#### Scenario: Toast on launch
+- **WHEN** a Claude Code agent's send opens a Grok CLI tab
+- **THEN** a toast says that Grok CLI was opened in a new tab for a message from Claude Code, and the currently active tab stays active
+
+### Requirement: List shows agents that can be opened
+The `list` subcommand SHALL also name the agents that are not open in the sender's workspace but that `send` can open.
+
+#### Scenario: Grok can be opened
+- **GIVEN** Grok CLI hooks are installed and no Grok CLI tab is open in the workspace
+- **WHEN** an agent runs `orca-lite-msg list`
+- **THEN** the output says Grok CLI is not open and that `send --to grok` opens it
+
+### Requirement: Agents learn messaging from an installed skill
+When Orca Lite hooks are installed for an agent, the system SHALL also install an English skill named `orca-lite` in that agent's user skills folder that explains `orca-lite-msg` and how to answer received messages. The system SHALL refresh that skill at app start for every agent whose hooks are installed, and SHALL remove it when the hooks are removed. A skill named `orca-lite` that Orca Lite did not write SHALL NOT be overwritten or removed.
+
+#### Scenario: Hooks installed for Grok
+- **WHEN** the user installs Grok CLI hooks from Orca Lite
+- **THEN** `~/.grok/skills/orca-lite/SKILL.md` exists and describes `list`, `send`, and `reply`
+
+#### Scenario: Existing install gets the skill
+- **GIVEN** Claude Code hooks were installed by an earlier Orca Lite version without the skill
+- **WHEN** Orca Lite starts
+- **THEN** `~/.claude/skills/orca-lite/SKILL.md` is created
+
+#### Scenario: Hooks removed
+- **WHEN** the user removes Codex CLI hooks from Orca Lite
+- **THEN** the Orca Lite-written `orca-lite` skill is removed from Codex's skills folder
+
+#### Scenario: User's own skill with the same name
+- **GIVEN** `~/.claude/skills/orca-lite/SKILL.md` was written by the user, not by Orca Lite
+- **WHEN** hooks are installed or removed, or Orca Lite starts
+- **THEN** that file is left unchanged

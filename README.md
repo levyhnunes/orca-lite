@@ -13,6 +13,7 @@ Designed for minimal RAM, CPU, GPU VRAM, DOM, and IPC overhead while running mul
 - **Integrated Git Worktrees:** Automatically detects Git repositories, lists existing worktrees, creates new worktrees from any branch (defaulting to `../<repo>.worktrees/<branch>`), and removes worktrees with optional `--force` and local branch deletion.
 - **Git Changes & History Panel:** Docked or expanded side panel to inspect working tree pending changes, browse commit history, and view unified file diffs.
 - **CLI Agent Status Badges (Hooks):** Built-in local hook server with one-click setup for **Claude Code**, **Codex CLI**, **Antigravity CLI**, and **Grok CLI**, showing live agent states (`working`, `waiting`, `done`) across tabs and workspaces.
+- **Agent-to-Agent Messaging:** agents in tabs of the same project can talk to each other with `orca-lite-msg` (e.g. Claude runs `orca-lite-msg send --to grok "review src/pty.rs"`, Grok answers with `orca-lite-msg reply m_1 "..."`). Messages wait until the target agent finishes its turn, so nothing is typed over its work. If the agent is not open yet, Orca Lite opens it in a new background tab of the project and shows a notice. Installing an agent's hooks also gives it an `orca-lite` skill, so asking it to "send this to Grok via Orca Lite" is enough. Run `orca-lite-msg --help` in an Orca Lite terminal.
 - **Terminal Ergonomics:**
   - Terminal font zoom (`⌘+` / `⌘-` / `⌘0`)
   - Drag-and-drop files onto the window to paste shell-escaped paths into the active terminal

@@ -1,10 +1,12 @@
 mod agent_hooks;
 mod git;
 mod git_watcher;
+mod messaging;
 mod pty;
 mod store;
 
 use git_watcher::GitWatcher;
+use messaging::MessagingHub;
 use pty::PtyManager;
 use tauri::Manager;
 
@@ -36,6 +38,7 @@ pub fn run() {
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_opener::init())
         .manage(PtyManager::default())
+        .manage(MessagingHub::default())
         .setup(|app| {
             // Agent status is optional: a failed hook server must never block the app.
             let hook_server = agent_hooks::AgentHookServer::start(app.handle())
@@ -71,6 +74,8 @@ pub fn run() {
             agent_hooks::get_agent_integrations,
             agent_hooks::install_agent_hook,
             agent_hooks::uninstall_agent_hook,
+            messaging::messaging_set_tab_title,
+            messaging::messaging_remove_tabs,
             open_emoji_picker,
         ])
         .build(tauri::generate_context!())

@@ -18,7 +18,8 @@ The **primary goal** of this project is **extreme runtime performance and low re
   - `src-tauri/src/git.rs` — `git` CLI wrappers (`git_inspect_repo`, `git_list_branches`, `git_create_worktree`, `git_remove_worktree`) and porcelain worktree parser.
   - `src-tauri/src/store.rs` — `state.json` persistence in `app_data_dir()` and `canonicalize_directory`.
   - `src-tauri/src/git_watcher.rs` — `notify`-based watchers (200ms debounce) that push branch/worktree changes to the UI instead of polling Git.
-  - `src-tauri/src/agent_hooks.rs` — Agent status hooks: loopback HTTP hook server, the `orca-hook.sh` script, `AGENT_SPECS` (Claude Code, Codex CLI, Antigravity CLI, Grok CLI) and install/uninstall into each agent's config.
+  - `src-tauri/src/agent_hooks.rs` — Agent status hooks: loopback HTTP hook server (also serving the `/msg/*` routes), the `orca-hook.sh` and `orca-lite-msg` scripts, `AGENT_SPECS` (Claude Code, Codex CLI, Antigravity CLI, Grok CLI) and install/uninstall into each agent's config.
+  - `src-tauri/src/messaging.rs` — `MessagingHub`: tab registry, per-tab message queues, threads and target resolution for agent-to-agent messaging; `dispatch` writes deliveries off the async runtime.
 - **Frontend (`src/`)**: React 19, TypeScript (strict), Vite 6, Tailwind CSS v4, Zustand v5, `@xterm/xterm` (+ `addon-fit`, `addon-web-links`, `addon-webgl`), `lucide-react`.
   - `src/lib/terminalSessions.ts` — Imperative `TerminalSessionManager` singleton owning all `xterm.js` instances and PTY sessions outside React.
   - `src/lib/tauri.ts` — Typed Tauri `invoke` wrappers and binary `Channel<ArrayBuffer>` decoder.
@@ -68,13 +69,16 @@ Preserve these invariants when making changes:
 
 ---
 
-## Agent-to-Agent Messaging (agreed design, not implemented yet)
+## Agent-to-Agent Messaging
 
-Goal: let agents of different vendors running in Orca Lite tabs (Claude Code, Codex, Antigravity, Grok) send each other messages, with no cost while idle. Build it on top of the hooks above:
+Agents of different vendors running in Orca Lite tabs (Claude Code, Codex, Antigravity, Grok) can message each other within one project, with no cost while idle. Design and requirements: `openspec/changes/agent-messaging/` (archived into `openspec/specs/agent-messaging/`).
 
-1. **Deliver** by writing the message into the target tab's PTY from Rust, through the same per-session writer as `pty_write`, wrapped in bracketed paste (`ESC[200~ … ESC[201~`) and followed by Enter. No new process, no frontend round trip, and it works for detached background tabs.
-2. **Deliver only when the target is `idle` or `done`** (status from hooks). Otherwise queue the message in memory in Rust and flush it on the next idle/done event, so text never lands in the middle of the user's typing or the agent's turn.
-3. **Replies are explicit:** the receiving agent runs a small command (a mode of `orca-hook.sh`) that POSTs the reply to the existing hook server, with the same token and port; Rust queues it for the sender and delivers it the same way. The delivered message ends with a line saying how to reply.
+- **Command:** every Orca Lite terminal has `orca-lite-msg` on `PATH` (and its absolute path in `ORCA_LITE_MSG`): `list`, `send --to <tab id | agent name | tab title> <message>`, `reply <message-id> <message>`, `--json`, `-` to read the message from stdin. It is a `sh` + `curl` script written next to `orca-hook.sh`, and it talks to the same loopback server and token (`POST /msg/list|send|reply`).
+- **Registry and queues (`messaging.rs`):** Rust keeps, per tab, the PTY, workspace, title, agent and last hook status, plus a queue (max 20) and thread counts (max 10 messages per thread). The title and workspace arrive with `pty_spawn`; renames and closes come from `TerminalSessionManager`.
+- **Delivery:** only while the target's hook status is `idle`/`done`; one message per turn end; the target is marked `working` right after a write. Written from Rust as bracketed paste + Enter, through `PtyManager::write_to_agent`, which refuses when the tab's shell (not an agent) holds the terminal foreground, so a stale status can never turn a message into shell commands.
+- **Opening missing agents:** `send --to <agent>` with no such tab in the project registers a *launching* tab in the hub (message queued on it, later sends reuse it) and emits `agent-launch-requested`. `App.tsx` adds the tab without activating it, `TerminalSessionManager.spawnDetached` starts its PTY with `initialInput` (`grok\r`) and no DOM/WebGL, and a toast tells the user. Only agents with a `SessionStart` hook and installed hooks are opened (Claude Code, Codex CLI, Grok CLI); Antigravity is refused with instructions. `list` names the agents `send` can open.
+- **Skill:** installing an agent's hooks also writes an English `orca-lite` skill (`SKILL_CONTENT` in `agent_hooks.rs`) to the folder where that agent reads user skills: Claude Code `~/.claude/skills` (profiles: `<profile>/skills`), Codex CLI `~/.agents/skills`, Grok CLI `~/.grok/skills`, Antigravity CLI `~/.gemini/config/skills`. App start refreshes it for every config holding Orca Lite hooks; removing the hooks removes it. Only a `SKILL.md` with the "Managed by Orca Lite" line is ever written or deleted, so a user's own `orca-lite` skill is safe. Update the skill whenever `orca-lite-msg` changes.
+- **Safety:** control characters are stripped from bodies and titles; bodies over 64 KB are rejected (`413`), never cut; only processes holding the per-launch token (Orca Lite terminals) can send.
 
 Rejected, and why:
 - **Reading replies off the terminal screen:** only xterm (JS side) holds the rendered screen; Rust sees raw ANSI bytes. It would need a VT parser per session in the hot path, or IPC round trips.

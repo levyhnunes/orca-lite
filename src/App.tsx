@@ -29,6 +29,7 @@ import { terminalSessions } from "./lib/terminalSessions";
 import { useAppStore } from "./store/useAppStore";
 import type {
   AgentHookEvent,
+  AgentLaunchRequest,
   GitRepoUpdatedEvent,
   Project,
   TerminalTab,
@@ -180,6 +181,25 @@ export function App() {
         "agent-status",
         (payload) => terminalSessions.handleHookEvent(payload),
         "Failed to listen for agent status events",
+      ),
+    [],
+  );
+
+  // An agent's `orca-lite-msg send` named an agent that was not open: open it in a
+  // background tab of the same project (focus stays put) and tell the user.
+  useEffect(
+    () =>
+      subscribeTauriEvent<AgentLaunchRequest>(
+        "agent-launch-requested",
+        ({ tabId, workspacePath, agentName, command, sender }) => {
+          const store = useAppStore.getState();
+          store.addBackgroundTab(workspacePath, tabId, agentName);
+          terminalSessions.spawnDetached(tabId, workspacePath, agentName, `${command}\r`);
+          store.showToast(
+            `${agentName} opened in a new tab for a message from ${sender}.`,
+          );
+        },
+        "Failed to listen for agent launch requests",
       ),
     [],
   );

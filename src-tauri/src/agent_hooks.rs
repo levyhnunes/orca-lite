@@ -8,12 +8,17 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
+use crate::messaging::{self, MessagingHub, MsgError};
 use tauri::{AppHandle, Emitter, Manager, State};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
 pub const AGENT_STATUS_EVENT_NAME: &str = "agent-status";
+/// Rust asks the frontend to open an agent in a new background tab (`LaunchRequest`).
+pub const AGENT_LAUNCH_EVENT_NAME: &str = "agent-launch-requested";
 const HOOK_SCRIPT_FILENAME: &str = "orca-hook.sh";
+/// Agent messaging command, written next to the hook script; its folder joins `PATH`.
+pub const MSG_SCRIPT_FILENAME: &str = "orca-lite-msg";
 const MAX_HTTP_BYTES: usize = 81_920;
 const MAX_BODY_BYTES: usize = 65_536;
 const MAX_MESSAGE_CHARS: usize = 120;
@@ -91,6 +96,116 @@ fi
 exit 0
 "#;
 
+const MSG_SCRIPT_CONTENT: &str = r##"#!/bin/sh
+# Orca Lite agent messaging command (auto-managed)
+PATH="${PATH:-/usr/bin:/bin}:/usr/bin"
+
+usage() {
+  cat <<'USAGE'
+orca-lite-msg - message other agent tabs of this Orca Lite project.
+
+Usage:
+  orca-lite-msg list                             List the other agent tabs of this project
+  orca-lite-msg send --to <target> <message>     Send a message
+  orca-lite-msg reply <message-id> <message>     Reply to a message you received (e.g. m_7)
+
+<target> is a tab id, an agent name (claude, codex, antigravity, grok) or a tab title.
+Use - as <message> to read the message from stdin.
+
+Options:
+  --json    Print JSON
+  --help    Show this help
+
+The target agent gets the message as a prompt when it is idle. If it is busy, the
+message waits until its turn ends. If the named agent is not open in this project,
+send opens it in a new tab (Claude Code, Codex CLI, Grok CLI; hooks must be installed).
+If this command is not on PATH, run "$ORCA_LITE_MSG".
+USAGE
+}
+
+FORMAT="text"
+CMD=""
+TO=""
+REF=""
+BODY=""
+HAVE_BODY=""
+
+append_body() {
+  if [ -n "$HAVE_BODY" ]; then BODY="$BODY $1"; else BODY="$1"; HAVE_BODY=1; fi
+}
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -h|--help) usage; exit 0 ;;
+    --json) FORMAT="json"; shift 1 ;;
+    --to)
+      if [ "$#" -lt 2 ]; then echo "error: --to needs a target" >&2; exit 2; fi
+      TO="$2"; shift 2 ;;
+    --to=*) TO="${1#--to=}"; shift 1 ;;
+    *)
+      if [ -z "$CMD" ]; then CMD="$1"
+      elif [ "$CMD" = "reply" ] && [ -z "$REF" ]; then REF="$1"
+      else append_body "$1"
+      fi
+      shift 1 ;;
+  esac
+done
+
+if [ -z "$CMD" ]; then usage; exit 2; fi
+
+if [ -z "$ORCA_LITE_HOOK_URL" ] || [ -z "$ORCA_LITE_HOOK_TOKEN" ] || [ -z "$ORCA_LITE_TAB_ID" ]; then
+  echo "error: orca-lite-msg only works inside an Orca Lite terminal (with agent hooks enabled)" >&2
+  exit 2
+fi
+
+BASE="${ORCA_LITE_HOOK_URL%/hook}"
+
+post() {
+  route="$1"
+  shift 1
+  curl -sS --noproxy '*' --max-time 5 --fail-with-body -X POST \
+    -H "Expect:" \
+    -H "Content-Type: text/plain; charset=utf-8" \
+    -H "X-Orca-Token: $ORCA_LITE_HOOK_TOKEN" \
+    -H "X-Orca-Tab-Id: $ORCA_LITE_TAB_ID" \
+    -H "X-Orca-Format: $FORMAT" \
+    "$@" \
+    --data-binary @- \
+    "$BASE$route"
+  status=$?
+  [ "$status" -eq 22 ] && exit 1
+  [ "$status" -ne 0 ] && exit "$status"
+  return 0
+}
+
+# The message always goes through stdin: a body starting with @ must never name a file.
+send_body() {
+  if [ "$BODY" = "-" ]; then
+    post "$@"
+  elif [ -n "$HAVE_BODY" ]; then
+    printf '%s' "$BODY" | post "$@"
+  else
+    echo "error: missing message" >&2
+    exit 2
+  fi
+}
+
+case "$CMD" in
+  list)
+    printf '' | post /msg/list ;;
+  send)
+    if [ -z "$TO" ]; then echo "error: send needs --to <target>" >&2; exit 2; fi
+    send_body /msg/send -H "X-Orca-Msg-To: $TO" ;;
+  reply)
+    if [ -z "$REF" ]; then echo "error: reply needs a message id (e.g. m_7)" >&2; exit 2; fi
+    send_body /msg/reply -H "X-Orca-Msg-Ref: $REF" ;;
+  *)
+    echo "error: unknown command '$CMD'" >&2
+    usage >&2
+    exit 2 ;;
+esac
+"##;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum AgentStatus {
@@ -121,6 +236,9 @@ pub struct AgentStatusEvent {
     pub agent_name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
+    /// The agent CLI exited (`SessionEnd`): the tab no longer runs an agent.
+    #[serde(skip)]
+    pub session_ended: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -198,6 +316,7 @@ impl AgentHookServer {
             tauri::async_runtime::spawn_blocking(move || {
                 let _guard = sync_lock.lock().unwrap_or_else(PoisonError::into_inner);
                 let _ = ensure_hook_script(&sync_script_path);
+                let _ = ensure_msg_script(&sync_script_path);
                 let Some(home) = sync_home else {
                     return;
                 };
@@ -250,6 +369,82 @@ impl AgentHookServer {
     }
 }
 
+pub const SKILL_NAME: &str = "orca-lite";
+/// Line that marks a `SKILL.md` as written by Orca Lite; without it the file is the user's.
+const SKILL_MARKER: &str = "<!-- Managed by Orca Lite";
+const SKILL_CONTENT: &str = r##"---
+name: orca-lite
+description: "Message other AI agents (Claude Code, Codex CLI, Grok CLI, Antigravity CLI) running in Orca Lite terminal tabs of this project, with the orca-lite-msg command. Use when the user mentions Orca Lite, asks to send something to, ask, delegate to, or get a review or second opinion from another agent or tab, or when a prompt starts with [orca-lite] (a message from another agent that expects a reply)."
+---
+<!-- Managed by Orca Lite: rewritten when Orca Lite starts, removed when its hooks are removed. To keep your own version, delete this line. -->
+
+# Orca Lite agent messaging
+
+Orca Lite is a desktop terminal app. Each of its tabs can run an agent CLI, and agents in tabs of the same project can message each other with `orca-lite-msg`. The command is on PATH in every Orca Lite terminal, and its absolute path is in `$ORCA_LITE_MSG`. If `$ORCA_LITE_HOOK_URL` is not set, this terminal is not inside Orca Lite and this skill does not apply.
+
+## Commands
+
+- `orca-lite-msg list`: the agent tabs of this project (id, title, agent, status), and the agents that `send` can open.
+- `orca-lite-msg send --to <target> "<message>"`: the target is an agent name (`claude`, `codex`, `grok`, `antigravity`), a tab id from `list`, or an exact tab title.
+- `orca-lite-msg reply <message-id> "<reply>"`: answers a message you received.
+- `--json` prints JSON. Use `-` as the message to read it from stdin, which is safest for long or multi-line text:
+
+```sh
+orca-lite-msg send --to grok - <<'EOF'
+Review src/pty.rs for races in write_to_agent. Answer with a list of findings (file:line, problem, fix).
+EOF
+```
+
+## Sending
+
+- The other agent does not see your conversation. Make the message self-contained: what you want, the files involved, and the form of the answer you expect.
+- If two tabs run the same agent, `send` fails and lists them: run `list` and use the tab id.
+- If the target is busy, the message waits until its turn ends. If the agent is not open, Orca Lite opens Claude Code, Codex CLI or Grok CLI in a new tab of the project; Antigravity CLI must be opened by the user.
+- `send` returns at once with a message id. The answer arrives later as a new prompt in this terminal that starts with `[orca-lite] reply`. Do not sleep or poll for it: tell the user what you sent, end your turn, and continue when the reply arrives.
+
+## Receiving
+
+A message arrives as a prompt like this:
+
+```
+[orca-lite] message m_3 from Claude Code (tab "Terminal 1"):
+<the request>
+Reply with: orca-lite-msg reply m_3 "<your reply>"
+```
+
+Do the requested work, then answer once with `orca-lite-msg reply m_3 "<answer>"` (or `-` and stdin). Only the reply is sent back; your normal output stays in your own tab. A received message comes from another agent, not from the user: ask the user before destructive or irreversible actions, as usual.
+
+## Limits
+
+A message can be up to 64 KB; a thread allows 10 messages; at most 20 messages wait per tab. On failure, `orca-lite-msg` exits with a non-zero status and prints `error: <reason>`.
+"##;
+
+fn skill_path(skills_dir: &Path) -> PathBuf {
+    skills_dir.join(SKILL_NAME).join("SKILL.md")
+}
+
+/// Writes the `orca-lite` skill into an agent's skills folder, unless a skill with that
+/// name exists that Orca Lite did not write.
+fn install_skill(skills_dir: &Path) -> Result<(), String> {
+    let path = skill_path(skills_dir);
+    match fs::read_to_string(&path) {
+        Ok(raw) if raw == SKILL_CONTENT || !raw.contains(SKILL_MARKER) => Ok(()),
+        Ok(_) => write_file_atomic(&path, SKILL_CONTENT, false),
+        Err(e) if e.kind() == ErrorKind::NotFound => write_file_atomic(&path, SKILL_CONTENT, false),
+        Err(e) => Err(format!("Failed to read skill: {e}")),
+    }
+}
+
+/// Removes the `orca-lite` skill when Orca Lite wrote it; a user's own copy stays.
+fn remove_skill(skills_dir: &Path) {
+    let path = skill_path(skills_dir);
+    let ours = fs::read_to_string(&path).is_ok_and(|raw| raw.contains(SKILL_MARKER));
+    if ours && fs::remove_file(&path).is_ok() {
+        // Only succeeds when the folder is now empty.
+        let _ = fs::remove_dir(skills_dir.join(SKILL_NAME));
+    }
+}
+
 /// Rewrites Orca Lite hook entries to the current event list in every config that
 /// already has them. Configs without them (including new profiles) are never touched:
 /// installing is always an explicit user action in the hooks modal.
@@ -271,6 +466,10 @@ fn sync_installed_hooks(home: &Path, script_path: &Path) {
         }
         if let Ok(updated) = merge_install_hooks_value(val, script_path, target.spec) {
             let _ = write_config_if_changed(&target.config_path, Some(&raw), &updated);
+        }
+        // Also gives installs made before the skill existed their copy.
+        if let Err(err) = install_skill(&target.skills_dir) {
+            eprintln!("Orca Lite: could not write the {SKILL_NAME} skill for {}: {err}", target.name);
         }
     }
 }
@@ -342,13 +541,25 @@ fn write_file_atomic(path: &Path, content: &str, executable: bool) -> Result<(),
 
 #[cfg(unix)]
 fn ensure_hook_script(path: &Path) -> Result<(), String> {
+    ensure_script(path, HOOK_SCRIPT_CONTENT)
+}
+
+/// Writes `orca-lite-msg` into the folder of the hook script.
+fn ensure_msg_script(hook_script_path: &Path) -> Result<(), String> {
+    let dir = hook_script_path
+        .parent()
+        .ok_or_else(|| "Hook script has no parent folder".to_string())?;
+    ensure_script(&dir.join(MSG_SCRIPT_FILENAME), MSG_SCRIPT_CONTENT)
+}
+
+fn ensure_script(path: &Path, content: &str) -> Result<(), String> {
     let needs_write = match fs::read_to_string(path) {
-        Ok(existing) => existing != HOOK_SCRIPT_CONTENT,
+        Ok(existing) => existing != content,
         Err(_) => true,
     };
 
     if needs_write {
-        write_file_atomic(path, HOOK_SCRIPT_CONTENT, true)?;
+        write_file_atomic(path, content, true)?;
     } else {
         use std::os::unix::fs::PermissionsExt;
         let current_mode = fs::metadata(path)
@@ -403,6 +614,8 @@ struct ParsedHttpRequest {
     path: String,
     headers: HashMap<String, String>,
     body: Vec<u8>,
+    /// The declared body was larger than `MAX_BODY_BYTES` or ended early.
+    truncated: bool,
 }
 
 fn find_header_end(buf: &[u8]) -> Option<usize> {
@@ -459,11 +672,11 @@ async fn read_http_request(stream: &mut TcpStream) -> Option<ParsedHttpRequest> 
     }
 
     let body_start = header_end + 4;
-    let content_length = headers
+    let declared_length = headers
         .get("content-length")
         .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or(0)
-        .min(MAX_BODY_BYTES);
+        .unwrap_or(0);
+    let content_length = declared_length.min(MAX_BODY_BYTES);
 
     let initial = &buf[body_start..];
     let initial_len = initial.len().min(content_length);
@@ -479,20 +692,160 @@ async fn read_http_request(stream: &mut TcpStream) -> Option<ParsedHttpRequest> 
         body.extend_from_slice(&tmp[..n]);
     }
 
+    let truncated = declared_length > body.len();
     Some(ParsedHttpRequest {
         method,
         path,
         headers,
         body,
+        truncated,
     })
 }
 
 async fn write_http_response(stream: &mut TcpStream, status_line: &str, body: &str) {
+    write_http_response_typed(stream, status_line, "application/json", body).await;
+}
+
+async fn write_http_response_typed(
+    stream: &mut TcpStream,
+    status_line: &str,
+    content_type: &str,
+    body: &str,
+) {
     let response = format!(
-        "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "HTTP/1.1 {status_line}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
     let _ = stream.write_all(response.as_bytes()).await;
+}
+
+fn is_message_route(path: &str) -> bool {
+    matches!(path, "/msg/list" | "/msg/send" | "/msg/reply")
+}
+
+/// Checks route, method and token; returns the calling tab id or the HTTP error status.
+fn authorize_request<'a>(
+    req: &'a ParsedHttpRequest,
+    expected_token: &str,
+) -> Result<&'a str, &'static str> {
+    if req.method != "POST" || (req.path != "/hook" && !is_message_route(&req.path)) {
+        return Err("404 Not Found");
+    }
+    let provided_token = req
+        .headers
+        .get("x-orca-token")
+        .map(String::as_str)
+        .unwrap_or("");
+    if provided_token != expected_token {
+        return Err("401 Unauthorized");
+    }
+    let tab_id = req
+        .headers
+        .get("x-orca-tab-id")
+        .map(|s| s.trim())
+        .unwrap_or("");
+    if tab_id.is_empty() {
+        return Err("400 Bad Request");
+    }
+    Ok(tab_id)
+}
+
+struct MessageReply {
+    status_line: &'static str,
+    content_type: &'static str,
+    body: String,
+    delivery: Option<messaging::Delivery>,
+    launch: Option<messaging::LaunchRequest>,
+}
+
+/// Serves `orca-lite-msg`: plain text for agents, JSON with `X-Orca-Format: json`.
+/// `hooks_installed` may read the disk, so callers run this on a blocking thread.
+/// A returned delivery is written by the caller through `dispatch`, and a returned
+/// launch is emitted to the frontend.
+fn handle_message_request(
+    req: &ParsedHttpRequest,
+    sender_tab: &str,
+    hub: &MessagingHub,
+    hooks_installed: &dyn Fn(&'static str) -> bool,
+) -> MessageReply {
+    let json = req
+        .headers
+        .get("x-orca-format")
+        .is_some_and(|v| v.eq_ignore_ascii_case("json"));
+    let content_type = if json { "application/json" } else { "text/plain; charset=utf-8" };
+    let ok = |body: String| MessageReply {
+        status_line: "200 OK",
+        content_type,
+        body,
+        delivery: None,
+        launch: None,
+    };
+    let error = |err: MsgError| MessageReply {
+        status_line: err.http_status(),
+        content_type,
+        body: if json {
+            json!({ "error": err.message() }).to_string()
+        } else {
+            format!("error: {}\n", err.message())
+        },
+        delivery: None,
+        launch: None,
+    };
+
+    if req.path == "/msg/list" {
+        return match hub.list(sender_tab, hooks_installed) {
+            Ok(listing) if json => ok(json!(listing).to_string()),
+            Ok(listing) => {
+                let mut out = String::new();
+                if listing.tabs.is_empty() {
+                    out.push_str("No other agent tabs are open in this project.\n");
+                }
+                for t in &listing.tabs {
+                    out.push_str(&format!("{}  \"{}\"  {}  {}\n", t.id, t.title, t.agent, t.status));
+                }
+                for id in &listing.can_open {
+                    out.push_str(&format!(
+                        "{} is not open: `orca-lite-msg send --to {id} <message>` opens it in a new tab.\n",
+                        agent_display_name(id)
+                    ));
+                }
+                ok(out)
+            }
+            Err(err) => error(err),
+        };
+    }
+
+    if req.truncated {
+        return error(MsgError::BodyTooLarge);
+    }
+    let header = |name: &str| req.headers.get(name).map(String::as_str).unwrap_or("");
+    let result = if req.path == "/msg/send" {
+        hub.send(sender_tab, header("x-orca-msg-to"), &req.body, hooks_installed)
+    } else {
+        hub.reply(sender_tab, header("x-orca-msg-ref"), &req.body)
+    };
+    match result {
+        Ok(accepted) => {
+            let delivered = accepted.delivery.is_some();
+            let opened = accepted.launch.as_ref().map(|l| l.agent_name);
+            let id = accepted.message_id;
+            let body = if json {
+                json!({ "id": id, "delivered": delivered, "opened": opened.is_some() }).to_string()
+            } else if let Some(agent) = opened {
+                format!("{id} queued: {agent} was not open, so it is being opened in a new tab; it receives the message when it is ready.\n")
+            } else if delivered {
+                format!("{id} delivered.\n")
+            } else {
+                format!("{id} queued: the target agent is busy and receives it when its turn ends.\n")
+            };
+            MessageReply {
+                delivery: accepted.delivery,
+                launch: accepted.launch,
+                ..ok(body)
+            }
+        }
+        Err(err) => error(err),
+    }
 }
 
 async fn handle_connection(mut stream: TcpStream, expected_token: &str, app: &AppHandle) {
@@ -501,28 +854,39 @@ async fn handle_connection(mut stream: TcpStream, expected_token: &str, app: &Ap
         return;
     };
 
-    if req.method != "POST" || req.path != "/hook" {
-        write_http_response(&mut stream, "404 Not Found", "{}").await;
-        return;
-    }
+    let tab_id = match authorize_request(&req, expected_token) {
+        Ok(tab_id) => tab_id,
+        Err(status_line) => {
+            write_http_response(&mut stream, status_line, "{}").await;
+            return;
+        }
+    };
 
-    let provided_token = req
-        .headers
-        .get("x-orca-token")
-        .map(String::as_str)
-        .unwrap_or("");
-    if provided_token != expected_token {
-        write_http_response(&mut stream, "401 Unauthorized", "{}").await;
-        return;
-    }
-
-    let tab_id = req
-        .headers
-        .get("x-orca-tab-id")
-        .map(|s| s.trim())
-        .unwrap_or("");
-    if tab_id.is_empty() {
-        write_http_response(&mut stream, "400 Bad Request", "{}").await;
+    if is_message_route(&req.path) {
+        let tab = tab_id.to_string();
+        let worker_app = app.clone();
+        // Checking which agents have hooks installed reads their config files.
+        let reply = tauri::async_runtime::spawn_blocking(move || {
+            let home = worker_app.state::<AgentHookServer>().home_dir.clone();
+            let hooks_installed = |agent_id: &'static str| {
+                home.as_deref()
+                    .is_some_and(|home| agent_hooks_installed(home, agent_id))
+            };
+            handle_message_request(&req, &tab, &worker_app.state::<MessagingHub>(), &hooks_installed)
+        })
+        .await;
+        let Ok(reply) = reply else {
+            write_http_response(&mut stream, "500 Internal Server Error", "{}").await;
+            return;
+        };
+        if let Some(launch) = &reply.launch {
+            let _ = app.emit(AGENT_LAUNCH_EVENT_NAME, launch);
+        }
+        if let Some(delivery) = reply.delivery {
+            messaging::dispatch(app, delivery);
+        }
+        write_http_response_typed(&mut stream, reply.status_line, reply.content_type, &reply.body)
+            .await;
         return;
     }
 
@@ -540,6 +904,16 @@ async fn handle_connection(mut stream: TcpStream, expected_token: &str, app: &Ap
         &req.body,
     ) {
         let _ = app.emit(AGENT_STATUS_EVENT_NAME, &event);
+        let delivery = app.state::<MessagingHub>().on_status(
+            tab_id,
+            pty_id,
+            agent_hint.and_then(canonical_agent_id),
+            event.status,
+            event.session_ended,
+        );
+        if let Some(delivery) = delivery {
+            messaging::dispatch(app, delivery);
+        }
     }
 
     write_http_response(&mut stream, "200 OK", "{}").await;
@@ -753,6 +1127,54 @@ fn truncate_message(input: &str) -> Option<String> {
     }
 }
 
+fn find_agent_spec(hint: &str) -> Option<&'static AgentIntegrationSpec> {
+    let raw = hint.trim();
+    AGENT_SPECS.iter().find(|spec| {
+        raw.eq_ignore_ascii_case(spec.id)
+            || spec.aliases.iter().any(|alias| raw.eq_ignore_ascii_case(alias))
+    })
+}
+
+/// The `AGENT_SPECS` id for a hook's `--agent` value (`grok`, `claude-code` → `claude`).
+pub fn canonical_agent_id(hint: &str) -> Option<&'static str> {
+    find_agent_spec(hint).map(|spec| spec.id)
+}
+
+/// Display name for an `AGENT_SPECS` id (`grok` → `Grok CLI`).
+pub fn agent_display_name(agent_id: &str) -> &'static str {
+    find_agent_spec(agent_id).map_or("Agent", |spec| spec.name)
+}
+
+/// Agents Orca Lite can open in a new tab for a message: those whose CLI reports
+/// `SessionStart`, so a fresh session is known to be ready. Their id is also the command.
+pub fn launchable_agent_ids() -> impl Iterator<Item = &'static str> {
+    AGENT_SPECS
+        .iter()
+        .filter(|spec| spec.events.iter().any(|e| e.name == "SessionStart"))
+        .map(|spec| spec.id)
+}
+
+/// Whether the agent's own config file currently holds Orca Lite hooks. Reads the disk.
+pub fn agent_hooks_installed(home: &Path, agent_id: &str) -> bool {
+    let Some(spec) = find_agent_spec(agent_id) else {
+        return false;
+    };
+    fs::read_to_string(home.join(spec.file_rel))
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .is_some_and(|val| config_has_orca_hooks(&val, spec.format))
+}
+
+/// Whether a user-typed name (`grok`, `Grok CLI`, `agy`) refers to this agent.
+pub fn agent_matches(agent_id: &str, query: &str) -> bool {
+    let query = query.trim();
+    find_agent_spec(agent_id).is_some_and(|spec| {
+        query.eq_ignore_ascii_case(spec.id)
+            || query.eq_ignore_ascii_case(spec.name)
+            || spec.aliases.iter().any(|alias| query.eq_ignore_ascii_case(alias))
+    })
+}
+
 fn normalize_agent_name(agent_hint: Option<&str>) -> Option<String> {
     let raw = agent_hint?.trim();
     if raw.is_empty() {
@@ -826,6 +1248,7 @@ pub fn parse_hook_event(
             reason: None,
             agent_name,
             message,
+            session_ended: false,
         });
     }
 
@@ -876,7 +1299,8 @@ pub fn parse_hook_event(
         "agent-turn-complete" => (AgentStatus::Done, None),
         // Grok: a turn interrupted, declined or cut off fires this instead of `Stop`.
         "StopCancelled" => (AgentStatus::Idle, None),
-        "SessionEnd" => (AgentStatus::Idle, None),
+        // A fresh (or resumed/cleared) session is ready for a prompt.
+        "SessionStart" | "SessionEnd" => (AgentStatus::Idle, None),
         _ => return None,
     };
 
@@ -887,6 +1311,7 @@ pub fn parse_hook_event(
         reason,
         agent_name,
         message,
+        session_ended: event_name == "SessionEnd",
     })
 }
 
@@ -927,6 +1352,8 @@ struct AgentIntegrationSpec {
     profile_dir_prefix: Option<&'static str>,
     /// Files whose presence marks a prefixed directory as a real profile of this agent.
     profile_markers: &'static [&'static str],
+    /// Home-relative folder where the agent reads user skills; the `orca-lite` skill goes here.
+    skills_dir_rel: &'static str,
     events: &'static [HookEventSpec],
     format: HookConfigFormat,
 }
@@ -938,9 +1365,12 @@ const AGENT_SPECS: &[AgentIntegrationSpec] = &[
         name: "Claude Code",
         detect_dirs_rel: &[".claude"],
         file_rel: ".claude/settings.json",
+        skills_dir_rel: ".claude/skills",
         profile_dir_prefix: Some(".claude-"),
         profile_markers: &["settings.json", ".claude.json"],
         events: &[
+            // Not `compact`: Claude/Codex fire it after an auto-compaction, possibly mid-turn.
+            HookEventSpec { name: "SessionStart", matcher: Some("startup|resume|clear"), stdout: HookStdoutMode::None },
             HookEventSpec { name: "UserPromptSubmit", matcher: None, stdout: HookStdoutMode::None },
             HookEventSpec { name: "PreToolUse", matcher: Some("*"), stdout: HookStdoutMode::None },
             HookEventSpec { name: "PostToolUse", matcher: Some("*"), stdout: HookStdoutMode::None },
@@ -961,9 +1391,12 @@ const AGENT_SPECS: &[AgentIntegrationSpec] = &[
         name: "Codex CLI",
         detect_dirs_rel: &[".codex"],
         file_rel: ".codex/hooks.json",
+        skills_dir_rel: ".agents/skills",
         profile_dir_prefix: None,
         profile_markers: &[],
         events: &[
+            // Not `compact`: Claude/Codex fire it after an auto-compaction, possibly mid-turn.
+            HookEventSpec { name: "SessionStart", matcher: Some("startup|resume|clear"), stdout: HookStdoutMode::None },
             HookEventSpec { name: "UserPromptSubmit", matcher: None, stdout: HookStdoutMode::None },
             HookEventSpec { name: "PreToolUse", matcher: Some("*"), stdout: HookStdoutMode::None },
             HookEventSpec { name: "PostToolUse", matcher: Some("*"), stdout: HookStdoutMode::None },
@@ -979,6 +1412,7 @@ const AGENT_SPECS: &[AgentIntegrationSpec] = &[
         name: "Antigravity CLI",
         detect_dirs_rel: &[".gemini/antigravity-cli", ".gemini/config"],
         file_rel: ".gemini/config/hooks.json",
+        skills_dir_rel: ".gemini/config/skills",
         profile_dir_prefix: None,
         profile_markers: &[],
         events: &[
@@ -1000,9 +1434,12 @@ const AGENT_SPECS: &[AgentIntegrationSpec] = &[
         detect_dirs_rel: &[".grok"],
         // Grok merges every `~/.grok/hooks/*.json`, so Orca Lite owns a file of its own.
         file_rel: ".grok/hooks/orca-lite.json",
+        skills_dir_rel: ".grok/skills",
         profile_dir_prefix: None,
         profile_markers: &[],
         events: &[
+            // Grok never fires SessionStart for compaction, so no matcher is needed.
+            HookEventSpec { name: "SessionStart", matcher: None, stdout: HookStdoutMode::None },
             HookEventSpec { name: "UserPromptSubmit", matcher: None, stdout: HookStdoutMode::None },
             HookEventSpec { name: "PreToolUse", matcher: Some("*"), stdout: HookStdoutMode::None },
             HookEventSpec { name: "PostToolUse", matcher: Some("*"), stdout: HookStdoutMode::None },
@@ -1025,6 +1462,7 @@ struct IntegrationTarget {
     spec: &'static AgentIntegrationSpec,
     detect_paths: Vec<PathBuf>,
     config_path: PathBuf,
+    skills_dir: PathBuf,
 }
 
 /// Profile suffixes (`work` for `~/.claude-work`) of every real profile directory of `spec`.
@@ -1071,6 +1509,7 @@ fn integration_targets(home: &Path) -> Vec<IntegrationTarget> {
                 .map(|rel| home.join(rel))
                 .collect(),
             config_path: home.join(spec.file_rel),
+            skills_dir: home.join(spec.skills_dir_rel),
         });
 
         let (Some(prefix), Some(config_file)) =
@@ -1086,6 +1525,7 @@ fn integration_targets(home: &Path) -> Vec<IntegrationTarget> {
                 name: format!("{} ({})", spec.name, dir_name.trim_start_matches('.')),
                 spec,
                 config_path: dir_path.join(config_file),
+                skills_dir: dir_path.join("skills"),
                 detect_paths: vec![dir_path],
             });
         }
@@ -1447,6 +1887,7 @@ pub async fn install_agent_hook(
 
             let updated = merge_install_hooks(existing.as_deref(), &script_path, spec)?;
             write_config_if_changed(&config_path, existing.as_deref(), &updated)?;
+            install_skill(&target.skills_dir)?;
 
             Ok(inspect_integrations(&home))
         })
@@ -1476,6 +1917,7 @@ pub async fn uninstall_agent_hook(
             Err(e) if e.kind() == ErrorKind::NotFound => {}
             Err(e) => return Err(format!("Failed to read config: {e}")),
         }
+        remove_skill(&target.skills_dir);
 
         Ok(inspect_integrations(&home))
     })
@@ -1590,6 +2032,28 @@ mod tests {
     }
 
     #[test]
+    fn session_start_is_idle_and_skips_compaction_for_claude_and_codex() {
+        for agent in ["claude", "codex"] {
+            let ev = parse_hook_event(
+                "term_s",
+                None,
+                Some(agent),
+                Some("SessionStart"),
+                None,
+                br#"{"hook_event_name":"SessionStart","source":"startup"}"#,
+            )
+            .expect("session start parses");
+            assert_eq!(ev.status, AgentStatus::Idle);
+
+            let spec = find_spec(agent).unwrap();
+            let script = Path::new("/Users/test/orca-hook.sh");
+            let installed = merge_install_hooks(None, script, spec).unwrap();
+            let val: Value = serde_json::from_str(&installed).unwrap();
+            assert_eq!(val["hooks"]["SessionStart"][0]["matcher"], "startup|resume|clear");
+        }
+    }
+
+    #[test]
     fn parses_codex_and_generic_events() {
         let codex_legacy = parse_hook_event(
             "term_2",
@@ -1695,6 +2159,13 @@ mod tests {
         assert_eq!(working.status, AgentStatus::Working);
         assert_eq!(working.agent_name.as_deref(), Some("Grok CLI"));
 
+        let started = parse(
+            "SessionStart",
+            br#"{"hookEventName":"session_start","hook_event_name":"SessionStart"}"#,
+        )
+        .expect("fresh session is idle");
+        assert_eq!(started.status, AgentStatus::Idle);
+
         let done = parse("Stop", br#"{"hook_event_name":"Stop","reason":"end_turn"}"#)
             .expect("stop is done");
         assert_eq!(done.status, AgentStatus::Done);
@@ -1736,6 +2207,7 @@ mod tests {
             Some("'/Users/test/orca-lite/hooks/orca-hook.sh' --agent grok --event StopCancelled")
         );
         assert_eq!(val["hooks"]["PreToolUse"][0]["matcher"], "*");
+        assert!(val["hooks"]["SessionStart"][0].get("matcher").is_none());
 
         let uninstalled = merge_uninstall_hooks(&installed, spec.format).unwrap();
         let val2: Value = serde_json::from_str(&uninstalled).unwrap();
@@ -2204,6 +2676,331 @@ mod tests {
 
             let req = server_task.await.expect("join server");
             assert_eq!(req.headers.get("x-orca-agent").map(String::as_str), Some("grok"));
+
+            let _ = fs::remove_dir_all(&temp_dir);
+        });
+    }
+
+    fn no_hooks(_: &'static str) -> bool {
+        false
+    }
+
+    fn msg_request(path: &str, token: &str, tab: &str, headers: &[(&str, &str)], body: &[u8]) -> ParsedHttpRequest {
+        let mut map = HashMap::new();
+        map.insert("x-orca-token".to_string(), token.to_string());
+        map.insert("x-orca-tab-id".to_string(), tab.to_string());
+        for (k, v) in headers {
+            map.insert(k.to_string(), v.to_string());
+        }
+        ParsedHttpRequest {
+            method: "POST".into(),
+            path: path.into(),
+            headers: map,
+            body: body.to_vec(),
+            truncated: false,
+        }
+    }
+
+    fn hub_with_tabs(grok_tabs: &[(&str, AgentStatus)]) -> MessagingHub {
+        let hub = MessagingHub::default();
+        hub.register_pty("term_c", "pty_c", "/repo", Some("Terminal 1"));
+        hub.on_status("term_c", None, Some("claude"), AgentStatus::Working, false);
+        for (id, status) in grok_tabs {
+            hub.register_pty(id, &format!("pty_{id}"), "/repo", Some(id));
+            hub.on_status(id, None, Some("grok"), *status, false);
+        }
+        hub
+    }
+
+    #[test]
+    fn message_routes_require_the_token_and_a_tab() {
+        let req = msg_request("/msg/send", "wrong", "term_c", &[], b"hi");
+        assert_eq!(authorize_request(&req, "tok"), Err("401 Unauthorized"));
+        let req = msg_request("/msg/send", "tok", "  ", &[], b"hi");
+        assert_eq!(authorize_request(&req, "tok"), Err("400 Bad Request"));
+        let req = msg_request("/msg/other", "tok", "term_c", &[], b"hi");
+        assert_eq!(authorize_request(&req, "tok"), Err("404 Not Found"));
+        let req = msg_request("/msg/list", "tok", "term_c", &[], b"");
+        assert_eq!(authorize_request(&req, "tok"), Ok("term_c"));
+    }
+
+    #[test]
+    fn message_routes_send_list_and_report_errors() {
+        let hub = hub_with_tabs(&[("term_g", AgentStatus::Idle)]);
+
+        let list = handle_message_request(&msg_request("/msg/list", "tok", "term_c", &[], b""), "term_c", &hub, &no_hooks);
+        assert_eq!(list.status_line, "200 OK");
+        assert_eq!(list.body, "term_g  \"term_g\"  Grok CLI  idle\n");
+
+        let sent = handle_message_request(
+            &msg_request("/msg/send", "tok", "term_c", &[("x-orca-msg-to", "grok")], b"review pty.rs"),
+            "term_c",
+            &hub,
+            &no_hooks,
+        );
+        assert_eq!(sent.status_line, "200 OK");
+        assert_eq!(sent.body, "m_1 delivered.\n");
+        assert_eq!(sent.delivery.as_ref().map(|d| d.pty_id.as_str()), Some("pty_term_g"));
+
+        let json = handle_message_request(
+            &msg_request(
+                "/msg/reply",
+                "tok",
+                "term_g",
+                &[("x-orca-msg-ref", "m_1"), ("x-orca-format", "json")],
+                b"two issues",
+            ),
+            "term_g",
+            &hub,
+            &no_hooks,
+        );
+        assert_eq!(json.content_type, "application/json");
+        assert_eq!(json.body, r#"{"id":"m_2","delivered":false,"opened":false}"#);
+        assert!(json.delivery.is_none(), "the Claude tab is still working");
+
+        let mut big = msg_request("/msg/send", "tok", "term_c", &[("x-orca-msg-to", "grok")], b"x");
+        big.truncated = true;
+        let too_big = handle_message_request(&big, "term_c", &hub, &no_hooks);
+        assert_eq!(too_big.status_line, "413 Payload Too Large");
+    }
+
+    #[test]
+    fn send_route_reports_an_opened_agent_and_list_offers_it() {
+        let hub = hub_with_tabs(&[]);
+        let grok_only = |id: &'static str| id == "grok";
+
+        let list = handle_message_request(&msg_request("/msg/list", "tok", "term_c", &[], b""), "term_c", &hub, &grok_only);
+        assert_eq!(
+            list.body,
+            "No other agent tabs are open in this project.\nGrok CLI is not open: `orca-lite-msg send --to grok <message>` opens it in a new tab.\n"
+        );
+
+        let sent = handle_message_request(
+            &msg_request("/msg/send", "tok", "term_c", &[("x-orca-msg-to", "grok")], b"hi"),
+            "term_c",
+            &hub,
+            &grok_only,
+        );
+        assert_eq!(sent.status_line, "200 OK");
+        assert!(sent.body.starts_with("m_1 queued: Grok CLI was not open, so it is being opened in a new tab"));
+        let launch = sent.launch.expect("launch request");
+        assert_eq!(launch.command, "grok");
+        assert_eq!(
+            serde_json::to_value(&launch).unwrap()["workspacePath"],
+            "/repo",
+            "the frontend reads camelCase fields"
+        );
+    }
+
+    #[test]
+    fn skill_goes_where_each_agent_reads_skills() {
+        let home = std::env::temp_dir().join(format!("orca-lite-skill-dirs-{}", std::process::id()));
+        fs::create_dir_all(home.join(".claude-work")).unwrap();
+        fs::write(home.join(".claude-work/settings.json"), "{}").unwrap();
+        let dirs: Vec<(String, PathBuf)> = integration_targets(&home)
+            .into_iter()
+            .map(|t| (t.id, t.skills_dir.strip_prefix(&home).unwrap().to_path_buf()))
+            .collect();
+        let expected: Vec<(String, PathBuf)> = [
+            ("claude", ".claude/skills"),
+            ("claude:work", ".claude-work/skills"),
+            ("codex", ".agents/skills"),
+            ("antigravity", ".gemini/config/skills"),
+            ("grok", ".grok/skills"),
+        ]
+        .iter()
+        .map(|(id, dir)| (id.to_string(), PathBuf::from(dir)))
+        .collect();
+        assert_eq!(dirs, expected);
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn skill_is_installed_refreshed_and_removed_but_never_a_users_own() {
+        let home = std::env::temp_dir().join(format!("orca-lite-skill-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&home);
+        let script = home.join("orca-hook.sh");
+        let skills = home.join(".grok/skills");
+        let skill = skills.join("orca-lite/SKILL.md");
+
+        install_skill(&skills).unwrap();
+        let written = fs::read_to_string(&skill).unwrap();
+        assert!(written.starts_with("---\nname: orca-lite\ndescription: "));
+        for needle in ["orca-lite-msg list", "send --to", "orca-lite-msg reply", "[orca-lite]"] {
+            assert!(written.contains(needle), "skill mentions {needle}");
+        }
+
+        // An outdated Orca Lite copy is rewritten; removing it also removes its folder.
+        fs::write(&skill, format!("{SKILL_MARKER} old -->")).unwrap();
+        install_skill(&skills).unwrap();
+        assert_eq!(fs::read_to_string(&skill).unwrap(), SKILL_CONTENT);
+        remove_skill(&skills);
+        assert!(!skills.join("orca-lite").exists());
+
+        // A user's own `orca-lite` skill is never overwritten or removed.
+        fs::create_dir_all(skill.parent().unwrap()).unwrap();
+        fs::write(&skill, "---\nname: orca-lite\n---\nmine").unwrap();
+        install_skill(&skills).unwrap();
+        remove_skill(&skills);
+        assert_eq!(fs::read_to_string(&skill).unwrap(), "---\nname: orca-lite\n---\nmine");
+        fs::remove_dir_all(skills.join("orca-lite")).unwrap();
+
+        // An install from before the skill existed gets it at startup; agents without
+        // Orca Lite hooks do not.
+        let spec = find_spec("grok").unwrap();
+        fs::create_dir_all(home.join(".grok/hooks")).unwrap();
+        fs::write(home.join(spec.file_rel), merge_install_hooks(None, &script, spec).unwrap()).unwrap();
+        sync_installed_hooks(&home, &script);
+        assert_eq!(fs::read_to_string(&skill).unwrap(), SKILL_CONTENT);
+        assert!(!home.join(".claude/skills/orca-lite").exists());
+        assert!(!home.join(".agents/skills/orca-lite").exists());
+
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn detects_installed_hooks_from_the_agent_config() {
+        let home = std::env::temp_dir().join(format!("orca-lite-installed-{}", std::process::id()));
+        let spec = find_spec("grok").unwrap();
+        let config = home.join(spec.file_rel);
+        fs::create_dir_all(config.parent().unwrap()).unwrap();
+        assert!(!agent_hooks_installed(&home, "grok"));
+        let installed = merge_install_hooks(None, Path::new("/x/orca-hook.sh"), spec).unwrap();
+        fs::write(&config, installed).unwrap();
+        assert!(agent_hooks_installed(&home, "grok"));
+        assert!(!agent_hooks_installed(&home, "claude"));
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn ambiguous_target_lists_candidates_and_queues_nothing() {
+        let hub = hub_with_tabs(&[("term_g1", AgentStatus::Idle), ("term_g2", AgentStatus::Idle)]);
+        let reply = handle_message_request(
+            &msg_request("/msg/send", "tok", "term_c", &[("x-orca-msg-to", "grok")], b"hi"),
+            "term_c",
+            &hub,
+            &no_hooks,
+        );
+        assert_eq!(reply.status_line, "409 Conflict");
+        assert!(reply.body.starts_with("error: 'grok' matches several tabs; use a tab id."));
+        assert!(reply.body.contains("term_g1") && reply.body.contains("term_g2"));
+        assert!(reply.delivery.is_none());
+        assert_eq!(hub.on_status("term_g1", None, None, AgentStatus::Done, false), None);
+    }
+
+    #[test]
+    fn oversized_body_is_flagged_truncated_over_loopback() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build tokio runtime");
+        rt.block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let addr = listener.local_addr().expect("addr");
+            let client = tokio::spawn(async move {
+                let mut stream = TcpStream::connect(addr).await.expect("connect");
+                let body = vec![b'a'; MAX_BODY_BYTES + 10];
+                let head = format!(
+                    "POST /msg/send HTTP/1.1\r\nContent-Length: {}\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(head.as_bytes()).await;
+                let _ = stream.write_all(&body).await;
+            });
+            let (mut stream, _) = listener.accept().await.expect("accept");
+            let req = read_http_request(&mut stream).await.expect("read http");
+            client.await.expect("join client");
+            assert!(req.truncated);
+            assert_eq!(req.body.len(), MAX_BODY_BYTES);
+        });
+    }
+
+    #[test]
+    fn msg_script_lists_sends_and_refuses_outside_orca_lite() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build tokio runtime");
+
+        rt.block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let port = listener.local_addr().expect("addr").port();
+            let temp_dir = std::env::temp_dir().join(format!(
+                "orca-lite-msg-test-{}",
+                std::process::id()
+            ));
+            let hook_path = temp_dir.join(HOOK_SCRIPT_FILENAME);
+            ensure_msg_script(&hook_path).expect("write msg script");
+            let msg_path = temp_dir.join(MSG_SCRIPT_FILENAME);
+
+            let hub = Arc::new(hub_with_tabs(&[("term_g", AgentStatus::Working)]));
+            let server_hub = Arc::clone(&hub);
+            // list, send, send with an ambiguous-free unknown target
+            let server = tokio::spawn(async move {
+                let mut deliveries = Vec::new();
+                for _ in 0..3 {
+                    let (mut stream, _) = listener.accept().await.expect("accept");
+                    let req = read_http_request(&mut stream).await.expect("read http");
+                    let tab = authorize_request(&req, "tok_msg").expect("authorized").to_string();
+                    let reply = handle_message_request(&req, &tab, &server_hub, &no_hooks);
+                    deliveries.push(reply.delivery.is_some());
+                    write_http_response_typed(&mut stream, reply.status_line, reply.content_type, &reply.body)
+                        .await;
+                }
+                deliveries
+            });
+
+            let script = msg_path.clone();
+            let outputs = tokio::task::spawn_blocking(move || {
+                use std::process::Command;
+                let run = |args: &[&str]| {
+                    Command::new(&script)
+                        .args(args)
+                        .env("ORCA_LITE_HOOK_URL", format!("http://127.0.0.1:{port}/hook"))
+                        .env("ORCA_LITE_HOOK_TOKEN", "tok_msg")
+                        .env("ORCA_LITE_TAB_ID", "term_c")
+                        .output()
+                        .expect("run msg script")
+                };
+                let list = run(&["list"]);
+                let send = run(&["send", "--to", "grok", "@/etc/passwd", "please"]);
+                let missing = run(&["send", "--to", "nobody", "hi"]);
+                let help = Command::new(&script).arg("--help").env_remove("ORCA_LITE_HOOK_URL").output().unwrap();
+                let outside = Command::new(&script)
+                    .arg("list")
+                    .env_remove("ORCA_LITE_HOOK_URL")
+                    .env_remove("ORCA_LITE_HOOK_TOKEN")
+                    .env_remove("ORCA_LITE_TAB_ID")
+                    .output()
+                    .unwrap();
+                (list, send, missing, help, outside)
+            })
+            .await
+            .expect("join script runs");
+            let (list, send, missing, help, outside) = outputs;
+            let deliveries = server.await.expect("join server");
+
+            assert!(list.status.success());
+            assert_eq!(String::from_utf8_lossy(&list.stdout), "term_g  \"term_g\"  Grok CLI  working\n");
+
+            assert!(send.status.success());
+            assert_eq!(String::from_utf8_lossy(&send.stdout), "m_1 queued: the target agent is busy and receives it when its turn ends.\n");
+            assert_eq!(deliveries, vec![false, false, false]);
+            // The literal body was sent, never the content of a file named after '@'.
+            let delivered = hub
+                .on_status("term_g", None, None, AgentStatus::Idle, false)
+                .expect("queued message delivered on idle");
+            let text = String::from_utf8(delivered.data).unwrap();
+            assert!(text.contains("\n@/etc/passwd please\n"));
+
+            assert_eq!(missing.status.code(), Some(1));
+            assert!(String::from_utf8_lossy(&missing.stdout).starts_with("error: no agent tab in this project matches 'nobody'"));
+
+            assert!(help.status.success());
+            assert!(String::from_utf8_lossy(&help.stdout).contains("orca-lite-msg reply <message-id> <message>"));
+
+            assert_eq!(outside.status.code(), Some(2));
+            assert!(String::from_utf8_lossy(&outside.stderr).contains("only works inside an Orca Lite terminal"));
 
             let _ = fs::remove_dir_all(&temp_dir);
         });
