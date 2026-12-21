@@ -297,6 +297,9 @@ mod tests {
             [
                 "vscode-dark",
                 "vscode-light",
+                "one-dark",
+                "tokyo-night",
+                "catppuccin-mocha",
                 "midnight",
                 "obsidian",
                 "nordic",
@@ -307,7 +310,13 @@ mod tests {
         assert_eq!(dark.name, "Dark Modern");
         assert_eq!(dark.ui.list_active, rgb(0x04395e));
         assert_eq!(dark.terminal.selection, 0x264f78);
+        let theme = |id| THEMES.iter().find(|theme| theme.id == id).unwrap();
         // rgba(56, 189, 248, 0.28) over #0d1015
-        assert_eq!(THEMES[2].terminal.selection, 0x194055);
+        assert_eq!(theme("midnight").terminal.selection, 0x194055);
+        let mocha = theme("catppuccin-mocha");
+        assert_eq!(
+            (mocha.terminal.background, mocha.ui.accent),
+            (0x1e1e2e, rgb(0xcba6f7))
+        );
     }
 }

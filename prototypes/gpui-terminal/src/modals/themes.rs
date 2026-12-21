@@ -9,12 +9,14 @@ use crate::{
 };
 use gpui::{
     div, prelude::*, px, rgb, App, Context, Div, FocusHandle, Focusable, FontWeight, Rgba,
-    Stateful, WeakEntity, Window,
+    ScrollHandle, Stateful, WeakEntity, Window,
 };
 
 pub struct Themes {
     workspace: WeakEntity<Workspace>,
     focus: FocusHandle,
+    /// The list scrolls when the window is short; it opens on the theme in use.
+    scroll: ScrollHandle,
 }
 
 impl Focusable for Themes {
@@ -152,9 +154,15 @@ fn preview(choice: &Theme) -> Div {
 
 impl Themes {
     pub fn new(workspace: WeakEntity<Workspace>, cx: &mut Context<Self>) -> Self {
+        let scroll = ScrollHandle::new();
+        let active = theme::THEMES
+            .iter()
+            .position(|t| t.id == theme::active().id);
+        scroll.scroll_to_item(active.unwrap_or(0));
         Self {
             workspace,
             focus: cx.focus_handle(),
+            scroll,
         }
     }
 
@@ -232,9 +240,10 @@ impl Themes {
 }
 
 impl Render for Themes {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let ui = theme::ui();
         let close = closer(&self.workspace);
+        let tall = f32::from(window.viewport_size().height) * 0.45;
         let workspace = self.workspace.upgrade();
         let comfortable = workspace.is_some_and(|workspace| workspace.read(cx).comfortable);
         let choices: Vec<_> = theme::THEMES
@@ -275,7 +284,18 @@ impl Render for Themes {
             .flex()
             .flex_col()
             .gap_4()
-            .child(div().grid().grid_cols(2).gap(px(10.)).children(choices))
+            .child(
+                div()
+                    .id("theme-list")
+                    .grid()
+                    .grid_cols(2)
+                    .gap(px(10.))
+                    .max_h(px(tall))
+                    .pr(px(6.))
+                    .overflow_y_scroll()
+                    .track_scroll(&self.scroll)
+                    .children(choices),
+            )
             .child(
                 ui::card()
                     .flex()
