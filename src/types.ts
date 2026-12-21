@@ -161,6 +161,7 @@ export interface AgentLaunchRequest {
   tabId: string;
   workspacePath: string;
   agentName: string;
+  title: string;
   command: string;
   sender: string;
 }

@@ -358,10 +358,9 @@ const ProjectItem = memo(function ProjectItem({
       activeWorkspacePath !== null &&
       allWorkspacePaths.includes(activeWorkspacePath)
     : isMainActive;
-  const baseWorktreeLabel =
-    mainWorktree?.branch ||
-    repoInfo?.currentBranch ||
-    (mainWorktree?.isDetached ? `detached @ ${mainWorktree.head}` : "HEAD");
+  const baseWorktreeLabel = mainWorktree?.isDetached
+    ? `detached @ ${mainWorktree.head}`
+    : mainWorktree?.branch || repoInfo?.currentBranch || "HEAD";
 
   const [menuOpen, setMenuOpen] = useState(false);
 

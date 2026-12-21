@@ -32,6 +32,8 @@ pub struct TabSummary {
     pub agent: String,
     /// `idle`, `working`, `waiting`, `done`, or `starting` for a tab opened by `send`.
     pub status: &'static str,
+    /// Workspace (repo root or worktree) the tab belongs to.
+    pub workspace: String,
 }
 
 /// What `list` returns: open agent tabs, and agents `send` can open.
@@ -50,6 +52,8 @@ pub struct LaunchRequest {
     pub tab_id: String,
     pub workspace_path: String,
     pub agent_name: &'static str,
+    /// Tab title shown in the UI; defaults to the agent display name.
+    pub title: String,
     /// The line typed into the new tab's shell (without Enter). Starts as the agent's
     /// command; the hook server appends the first prompt when there is one.
     pub command: String,
@@ -82,12 +86,15 @@ pub enum MsgError {
     ThreadLimit,
     QueueFull,
     HooksNotInstalled { agent: &'static str },
+    InvalidLaunch { reason: String },
 }
 
 impl MsgError {
     pub fn http_status(&self) -> &'static str {
         match self {
-            MsgError::UnknownSender | MsgError::EmptyBody => "400 Bad Request",
+            MsgError::UnknownSender | MsgError::EmptyBody | MsgError::InvalidLaunch { .. } => {
+                "400 Bad Request"
+            }
             MsgError::BodyTooLarge => "413 Payload Too Large",
             MsgError::NoMatch { .. } | MsgError::UnknownMessage { .. } => "404 Not Found",
             MsgError::Ambiguous { .. }
@@ -135,6 +142,7 @@ impl MsgError {
             MsgError::HooksNotInstalled { agent } => format!(
                 "{agent} is not open in this project, and it cannot be opened until its Orca Lite hooks are installed (Agent hooks window in Orca Lite)"
             ),
+            MsgError::InvalidLaunch { reason } => reason.clone(),
         }
     }
 }
@@ -146,11 +154,12 @@ fn with_candidates(head: String, candidates: &[TabSummary]) -> String {
     let mut out = format!("{head}. Agent tabs in this project:");
     for c in candidates {
         out.push_str(&format!(
-            "\n  {}  \"{}\"  {}  {}",
+            "\n  {}  \"{}\"  {}  {}  {}",
             c.id,
             c.title,
             c.agent,
-            c.status
+            c.status,
+            c.workspace
         ));
     }
     out
@@ -245,6 +254,74 @@ fn clean_title(title: &str) -> Option<String> {
     Some(sanitize_text(title).trim().to_string()).filter(|t| !t.is_empty())
 }
 
+const MAX_LAUNCH_COMMAND_CHARS: usize = 256;
+
+/// A launch command is typed into a new shell, so it may only be a binary plus flags.
+fn clean_launch_command(raw: &str) -> Result<String, MsgError> {
+    let cleaned: String = sanitize_text(raw)
+        .chars()
+        .map(|c| if c == '\n' || c == '\t' { ' ' } else { c })
+        .collect();
+    let trimmed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    if trimmed.is_empty() {
+        return Err(MsgError::InvalidLaunch {
+            reason: "the launch command is empty".into(),
+        });
+    }
+    if trimmed.chars().count() > MAX_LAUNCH_COMMAND_CHARS {
+        return Err(MsgError::InvalidLaunch {
+            reason: format!("the launch command is longer than {MAX_LAUNCH_COMMAND_CHARS} characters"),
+        });
+    }
+    if trimmed.chars().any(|c| {
+        matches!(
+            c,
+            ';' | '|' | '&' | '$' | '`' | '(' | ')' | '<' | '>' | '\\' | '\'' | '"'
+        )
+    }) {
+        return Err(MsgError::InvalidLaunch {
+            reason: "the launch command may only be a program name and flags".into(),
+        });
+    }
+    Ok(trimmed)
+}
+
+fn project_paths(workspace: &str) -> Vec<String> {
+    crate::git::project_workspace_paths(workspace)
+}
+
+fn in_project(paths: &[String], workspace: Option<&str>) -> bool {
+    workspace.is_some_and(|ws| paths.iter().any(|path| path == ws))
+}
+
+/// Resolves `--cwd` to the workspace root Orca Lite keys tabs by. The path may be
+/// a worktree of the sender's project or another repository or folder. A path
+/// inside a worktree maps to that worktree's root.
+fn resolve_open_workspace(sender_workspace: &str, cwd: Option<&str>) -> Result<String, MsgError> {
+    let Some(cwd) = cwd.map(str::trim).filter(|value| !value.is_empty()) else {
+        return Ok(sender_workspace.to_string());
+    };
+    let requested = std::path::Path::new(cwd);
+    let joined = if requested.is_absolute() {
+        requested.to_path_buf()
+    } else {
+        std::path::Path::new(sender_workspace).join(requested)
+    };
+    let Some(canonical) = crate::store::canonicalize_path_clean(&joined) else {
+        return Err(MsgError::InvalidLaunch {
+            reason: format!("'{cwd}' is not an existing directory"),
+        });
+    };
+    if !canonical.is_dir() {
+        return Err(MsgError::InvalidLaunch {
+            reason: format!("'{cwd}' is not an existing directory"),
+        });
+    }
+    Ok(crate::git::workspace_root_for(
+        &canonical.to_string_lossy(),
+    ))
+}
+
 fn format_message_id(id: u64) -> String {
     format!("m_{id}")
 }
@@ -295,6 +372,7 @@ impl HubState {
                 .map(|id| agent_display_name(id).to_string())
                 .unwrap_or_default(),
             status: entry.status_label(),
+            workspace: entry.workspace.clone().unwrap_or_default(),
         }
     }
 
@@ -305,15 +383,26 @@ impl HubState {
             .ok_or(MsgError::UnknownSender)
     }
 
-    /// Agent tabs of the sender's workspace, other than the sender, sorted for stable output.
-    fn agent_tabs(&self, sender: &str, workspace: &str) -> Vec<TabSummary> {
+    /// Agent tabs of the sender's project (repo + worktrees), other than the sender.
+    fn agent_tabs(&self, sender: &str, project: &[String]) -> Vec<TabSummary> {
+        self.collect_agent_tabs(sender, |workspace| in_project(project, workspace))
+    }
+
+    /// Every agent tab except the sender, including tabs opened in another project.
+    fn all_agent_tabs(&self, sender: &str) -> Vec<TabSummary> {
+        self.collect_agent_tabs(sender, |_| true)
+    }
+
+    fn collect_agent_tabs(
+        &self,
+        sender: &str,
+        keep: impl Fn(Option<&str>) -> bool,
+    ) -> Vec<TabSummary> {
         let mut out: Vec<TabSummary> = self
             .tabs
             .iter()
             .filter(|(id, e)| {
-                id.as_str() != sender
-                    && e.workspace.as_deref() == Some(workspace)
-                    && e.can_receive()
+                id.as_str() != sender && keep(e.workspace.as_deref()) && e.can_receive()
             })
             .map(|(id, e)| self.summary(id, e))
             .collect();
@@ -321,9 +410,10 @@ impl HubState {
         out
     }
 
-    fn resolve(&self, sender: &str, workspace: &str, target: &str) -> Result<String, MsgError> {
+    fn resolve(&self, sender: &str, project: &[String], target: &str) -> Result<String, MsgError> {
         let target = target.trim();
-        let candidates = self.agent_tabs(sender, workspace);
+        let project_tabs = self.agent_tabs(sender, project);
+        let all_tabs = self.all_agent_tabs(sender);
 
         let pick = |matches: Vec<&TabSummary>| -> Option<Result<String, MsgError>> {
             match matches.len() {
@@ -336,11 +426,14 @@ impl HubState {
             }
         };
 
-        let by_id: Vec<&TabSummary> = candidates.iter().filter(|c| c.id == target).collect();
+        // A tab id is unique, including a tab `open` started in another repository.
+        let by_id: Vec<&TabSummary> = all_tabs.iter().filter(|c| c.id == target).collect();
         if let Some(result) = pick(by_id) {
             return result;
         }
-        let by_agent: Vec<&TabSummary> = candidates
+        // An agent name stays inside the sender's project, so `send --to claude`
+        // does not jump to a Claude tab that `open` started elsewhere.
+        let by_agent: Vec<&TabSummary> = project_tabs
             .iter()
             .filter(|c| {
                 self.tabs
@@ -353,15 +446,21 @@ impl HubState {
             return result;
         }
         let by_title: Vec<&TabSummary> =
-            candidates.iter().filter(|c| c.title == target).collect();
+            project_tabs.iter().filter(|c| c.title == target).collect();
         if let Some(result) = pick(by_title) {
             return result;
         }
+        let by_title_elsewhere: Vec<&TabSummary> = all_tabs
+            .iter()
+            .filter(|c| c.title == target && !in_project(project, Some(c.workspace.as_str())))
+            .collect();
+        if let Some(result) = pick(by_title_elsewhere) {
+            return result;
+        }
 
-        // A tab of this project that exists but has no agent with hooks: say so plainly.
+        // A tab that exists but has no agent with hooks: say so plainly.
         let plain_tab = self.tabs.iter().any(|(id, e)| {
             id.as_str() != sender
-                && e.workspace.as_deref() == Some(workspace)
                 && (id.as_str() == target || e.title.as_deref() == Some(target))
         });
         if plain_tab {
@@ -371,25 +470,26 @@ impl HubState {
         }
         Err(MsgError::NoMatch {
             target: target.to_string(),
-            candidates,
+            candidates: project_tabs,
         })
     }
 
-    fn has_agent_tab(&self, workspace: &str, agent_id: &str) -> bool {
+    fn has_agent_tab(&self, project: &[String], agent_id: &str) -> bool {
         self.tabs.values().any(|e| {
-            e.workspace.as_deref() == Some(workspace)
+            in_project(project, e.workspace.as_deref())
                 && e.agent_id == Some(agent_id)
                 && e.can_receive()
         })
     }
 
-    /// Registers a launching tab for `target` (an agent name with no tab in `workspace`)
-    /// and returns what the frontend must open.
+    /// Registers a launching tab and returns what the frontend must open.
     fn open_agent_tab(
         &mut self,
         sender: &str,
         workspace: &str,
         target: &str,
+        command: Option<&str>,
+        title: Option<&str>,
         hooks_installed: &dyn Fn(&'static str) -> bool,
     ) -> Result<LaunchRequest, MsgError> {
         let agent_id = canonical_agent_id(target).ok_or_else(|| MsgError::NoMatch {
@@ -407,6 +507,14 @@ impl HubState {
             return Err(MsgError::HooksNotInstalled { agent: agent_name });
         }
 
+        let command = match command.map(str::trim).filter(|value| !value.is_empty()) {
+            Some(raw) => clean_launch_command(raw)?,
+            None => launch.command.to_string(),
+        };
+        let title = title
+            .and_then(clean_title)
+            .unwrap_or_else(|| agent_name.to_string());
+
         self.next_launch += 1;
         let stamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -417,7 +525,7 @@ impl HubState {
             tab_id.clone(),
             TabEntry {
                 workspace: Some(workspace.to_string()),
-                title: Some(agent_name.to_string()),
+                title: Some(title.clone()),
                 agent_id: Some(agent_id),
                 launching: true,
                 ..TabEntry::default()
@@ -427,11 +535,12 @@ impl HubState {
             tab_id,
             workspace_path: workspace.to_string(),
             agent_name,
-            command: launch.command.to_string(),
+            title,
+            command,
             sender: sender_name,
             first_prompt: match launch.first_message {
                 FirstMessage::AfterSessionStart => None,
-                // Filled in by `send` once the message has an id.
+                // Filled in by `send`/`open` once the message has an id.
                 FirstMessage::AsInitialPrompt { flag } => Some(FirstPrompt {
                     message_id: String::new(),
                     text: String::new(),
@@ -588,11 +697,12 @@ impl MessagingHub {
         sender: &str,
         hooks_installed: &dyn Fn(&'static str) -> bool,
     ) -> Result<Listing, MsgError> {
+        let workspace = self.lock().sender_workspace(sender)?;
+        let project = project_paths(&workspace);
         let state = self.lock();
-        let workspace = state.sender_workspace(sender)?;
-        let tabs = state.agent_tabs(sender, &workspace);
+        let tabs = state.all_agent_tabs(sender);
         let can_open = launchable_agent_ids()
-            .filter(|id| !state.has_agent_tab(&workspace, id))
+            .filter(|id| !state.has_agent_tab(&project, id))
             .filter(|id| hooks_installed(id))
             .collect();
         Ok(Listing { tabs, can_open })
@@ -606,13 +716,15 @@ impl MessagingHub {
         hooks_installed: &dyn Fn(&'static str) -> bool,
     ) -> Result<Accepted, MsgError> {
         let body = check_body(raw_body)?;
+        let workspace = self.lock().sender_workspace(sender)?;
+        let project = project_paths(&workspace);
         let mut state = self.lock();
-        let workspace = state.sender_workspace(sender)?;
         let mut launch = None;
-        let to_tab = match state.resolve(sender, &workspace, target) {
+        let to_tab = match state.resolve(sender, &project, target) {
             Ok(tab) => tab,
             Err(MsgError::NoMatch { .. }) if canonical_agent_id(target).is_some() => {
-                let request = state.open_agent_tab(sender, &workspace, target, hooks_installed)?;
+                let request =
+                    state.open_agent_tab(sender, &workspace, target, None, None, hooks_installed)?;
                 let tab = request.tab_id.clone();
                 launch = Some(request);
                 tab
@@ -641,6 +753,61 @@ impl MessagingHub {
             message_id,
             delivery,
             launch,
+        })
+    }
+
+    /// Always opens a new tab. Unlike `send --to <agent>`, a second call never reuses
+    /// a tab that is already starting or running.
+    pub fn open(
+        &self,
+        sender: &str,
+        agent: &str,
+        cwd: Option<&str>,
+        command: Option<&str>,
+        title: Option<&str>,
+        raw_body: &[u8],
+        hooks_installed: &dyn Fn(&'static str) -> bool,
+    ) -> Result<Accepted, MsgError> {
+        let sender_workspace = self.lock().sender_workspace(sender)?;
+        let workspace = resolve_open_workspace(&sender_workspace, cwd)?;
+        let body = if raw_body.iter().all(u8::is_ascii_whitespace) {
+            None
+        } else {
+            Some(check_body(raw_body)?)
+        };
+        let mut state = self.lock();
+        let mut request =
+            state.open_agent_tab(sender, &workspace, agent, command, title, hooks_installed)?;
+        let to_tab = request.tab_id.clone();
+        let Some(body) = body else {
+            request.first_prompt = None;
+            return Ok(Accepted {
+                message_id: String::new(),
+                delivery: None,
+                launch: Some(request),
+            });
+        };
+        if !state.queue_has_room(&to_tab) {
+            return Err(MsgError::QueueFull);
+        }
+        let id = state.record_message(None, sender, &to_tab);
+        let message_id = format_message_id(id);
+        let header = format!(
+            "[orca-lite] message {message_id} from {}:",
+            sender_label(&state, sender)
+        );
+        match request.first_prompt.as_mut() {
+            Some(first) => {
+                first.message_id = message_id.clone();
+                first.text = frame_text(&header, &body, &message_id);
+            }
+            None => state.enqueue(&to_tab, frame(header, &body, &message_id)),
+        }
+        let delivery = state.try_deliver(&to_tab);
+        Ok(Accepted {
+            message_id,
+            delivery,
+            launch: Some(request),
         })
     }
 
@@ -752,19 +919,26 @@ mod tests {
     }
 
     #[test]
-    fn list_shows_agent_tabs_of_the_same_workspace_only() {
+    fn list_shows_agent_tabs_including_other_projects() {
         let hub = MessagingHub::default();
         tab(&hub, "a", "Terminal 1", Some("claude"), AgentStatus::Working);
         tab(&hub, "b", "Terminal 2", Some("grok"), AgentStatus::Idle);
         tab(&hub, "c", "Terminal 3", None, AgentStatus::Idle);
-        hub.register_pty("d", "pty_d", "/other", Some("Terminal 1"));
+        hub.register_pty("d", "pty_d", "/other", Some("Other"));
         hub.on_status("d", None, Some("grok"), AgentStatus::Idle, false);
 
         let list = hub.list("a", &no_hooks).map(|l| l.tabs).unwrap();
-        assert_eq!(list.len(), 1);
-        assert_eq!(list[0].id, "b");
-        assert_eq!(list[0].agent, "Grok CLI");
-        assert_eq!(list[0].status, "idle");
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].id, "d");
+        assert_eq!(list[1].id, "b");
+        assert_eq!(list[1].agent, "Grok CLI");
+        assert_eq!(list[1].status, "idle");
+
+        // An agent name still addresses only this project.
+        let sent = hub.send("a", "grok", b"local", &no_hooks).unwrap();
+        assert_eq!(sent.delivery.as_ref().map(|d| d.pty_id.as_str()), Some("pty_b"));
+        let other = hub.send("a", "d", b"other repo", &no_hooks).unwrap();
+        assert_eq!(other.delivery.as_ref().map(|d| d.pty_id.as_str()), Some("pty_d"));
 
         assert_eq!(hub.list("unknown", &no_hooks).map(|l| l.tabs), Err(MsgError::UnknownSender));
     }
@@ -1089,12 +1263,217 @@ mod tests {
                 title: "G1".into(),
                 agent: "Grok CLI".into(),
                 status: "idle",
+                workspace: "/repo".into(),
             }],
         };
         assert_eq!(
             err.message(),
-            "'grok' matches several tabs; use a tab id. Agent tabs in this project:\n  t1  \"G1\"  Grok CLI  idle"
+            "'grok' matches several tabs; use a tab id. Agent tabs in this project:\n  t1  \"G1\"  Grok CLI  idle  /repo"
         );
         assert_eq!(err.http_status(), "409 Conflict");
+    }
+
+    fn temp_git_project() -> (std::path::PathBuf, String, String) {
+        let root = std::env::temp_dir().join(format!(
+            "orca-lite-msg-wt-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let repo = root.join("repo");
+        let worktree = root.join("repo.worktrees").join("TW-1");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(worktree.parent().unwrap()).unwrap();
+        let repo_str = repo.to_string_lossy().into_owned();
+        let git = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&repo)
+                .status()
+                .expect("git");
+            assert!(status.success(), "git {args:?}");
+        };
+        git(&["init", "-b", "main"]);
+        git(&["config", "user.email", "test@example.com"]);
+        git(&["config", "user.name", "Test"]);
+        git(&["commit", "--allow-empty", "-m", "init"]);
+        git(&[
+            "worktree",
+            "add",
+            "-b",
+            "TW-1",
+            worktree.to_str().unwrap(),
+        ]);
+        let repo_canon = crate::store::canonicalize_path_clean(&repo)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let wt_canon = crate::store::canonicalize_path_clean(&worktree)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        (root, repo_canon, wt_canon)
+    }
+
+    #[test]
+    fn open_starts_another_tab_with_command_title_and_worktree() {
+        let (root, repo, worktree) = temp_git_project();
+        let hub = MessagingHub::default();
+        hub.register_pty("a", "pty_a", &repo, Some("Terminal 1"));
+        hub.on_status("a", None, Some("claude"), AgentStatus::Working, false);
+
+        let opened = hub
+            .open(
+                "a",
+                "claude",
+                Some(&worktree),
+                Some("claude-trilogo --dangerously-skip-permissions"),
+                Some("TW-1"),
+                b"implement the ticket",
+                &all_hooks,
+            )
+            .unwrap();
+        let launch = opened.launch.expect("open launches");
+        assert_eq!(launch.workspace_path, worktree);
+        assert_eq!(launch.command, "claude-trilogo --dangerously-skip-permissions");
+        assert_eq!(launch.title, "TW-1");
+
+        let listing = hub.list("a", &all_hooks).unwrap();
+        assert_eq!(listing.tabs.len(), 1);
+        assert_eq!(listing.tabs[0].title, "TW-1");
+        assert_eq!(listing.tabs[0].workspace, worktree);
+
+        hub.register_pty(&launch.tab_id, "pty_wt", &worktree, Some("TW-1"));
+        let first = hub
+            .on_status(&launch.tab_id, Some("pty_wt"), Some("claude"), AgentStatus::Idle, false)
+            .expect("queued briefing delivered on SessionStart");
+        assert!(String::from_utf8(first.data).unwrap().contains("implement the ticket"));
+        hub.on_status(&launch.tab_id, None, None, AgentStatus::Done, false);
+        let sent = hub.send("a", "TW-1", b"status?", &all_hooks).unwrap();
+        assert_eq!(sent.delivery.as_ref().map(|d| d.pty_id.as_str()), Some("pty_wt"));
+        assert!(sent.launch.is_none());
+
+        let second = hub
+            .open("a", "claude", Some(&worktree), None, Some("TW-1b"), b"", &all_hooks)
+            .unwrap();
+        assert_ne!(second.launch.unwrap().tab_id, launch.tab_id);
+
+        let missing = hub.open(
+            "a",
+            "claude",
+            Some("/no/such/orca-lite-cwd"),
+            None,
+            None,
+            b"",
+            &all_hooks,
+        );
+        assert!(matches!(missing, Err(MsgError::InvalidLaunch { .. })));
+        let bad_cmd = hub.open(
+            "a",
+            "claude",
+            None,
+            Some("claude; rm -rf /"),
+            None,
+            b"",
+            &all_hooks,
+        );
+        assert!(matches!(bad_cmd, Err(MsgError::InvalidLaunch { .. })));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn list_and_send_cross_worktrees_of_the_same_repo() {
+        let (root, repo, worktree) = temp_git_project();
+        let hub = MessagingHub::default();
+        hub.register_pty("a", "pty_a", &repo, Some("Main"));
+        hub.on_status("a", None, Some("claude"), AgentStatus::Working, false);
+        hub.register_pty("b", "pty_b", &worktree, Some("TW-1"));
+        hub.on_status("b", None, Some("claude"), AgentStatus::Idle, false);
+
+        let listing = hub.list("a", &all_hooks).unwrap();
+        assert_eq!(listing.tabs.len(), 1);
+        assert_eq!(listing.tabs[0].id, "b");
+        let sent = hub.send("a", "TW-1", b"briefing", &all_hooks).unwrap();
+        assert_eq!(sent.delivery.as_ref().map(|d| d.pty_id.as_str()), Some("pty_b"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn open_can_target_another_repo_and_send_reaches_that_tab() {
+        let (root, repo, _) = temp_git_project();
+        let other = root.join("other");
+        let nested = other.join("src");
+        std::fs::create_dir_all(&nested).unwrap();
+        let git = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&other)
+                .status()
+                .expect("git");
+            assert!(status.success(), "git {args:?}");
+        };
+        git(&["init", "-b", "main"]);
+        git(&["config", "user.email", "test@example.com"]);
+        git(&["config", "user.name", "Test"]);
+        git(&["commit", "--allow-empty", "-m", "init"]);
+        let other_canon = crate::store::canonicalize_path_clean(&other)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+
+        let hub = MessagingHub::default();
+        hub.register_pty("a", "pty_a", &repo, Some("Main"));
+        hub.on_status("a", None, Some("claude"), AgentStatus::Working, false);
+
+        let opened = hub
+            .open(
+                "a",
+                "claude",
+                Some(&nested.to_string_lossy()),
+                Some("claude-trilogo --dangerously-skip-permissions"),
+                Some("Other"),
+                b"",
+                &all_hooks,
+            )
+            .unwrap();
+        let launch = opened.launch.expect("open launches");
+        assert_eq!(launch.workspace_path, other_canon);
+
+        let listing = hub.list("a", &all_hooks).unwrap();
+        assert_eq!(listing.tabs.len(), 1);
+        assert_eq!(listing.tabs[0].id, launch.tab_id);
+        assert_eq!(listing.tabs[0].workspace, other_canon);
+
+        hub.register_pty(&launch.tab_id, "pty_other", &other_canon, Some("Other"));
+        hub.on_status(
+            &launch.tab_id,
+            Some("pty_other"),
+            Some("claude"),
+            AgentStatus::Idle,
+            false,
+        );
+        let by_id = hub.send("a", &launch.tab_id, b"from id", &all_hooks).unwrap();
+        assert_eq!(
+            by_id.delivery.as_ref().map(|d| d.pty_id.as_str()),
+            Some("pty_other")
+        );
+        hub.on_status(&launch.tab_id, None, None, AgentStatus::Done, false);
+        let by_title = hub.send("a", "Other", b"from title", &all_hooks).unwrap();
+        assert_eq!(
+            by_title.delivery.as_ref().map(|d| d.pty_id.as_str()),
+            Some("pty_other")
+        );
+
+        // `send --to claude` stays in the sender's project and opens a local tab.
+        let local = hub.send("a", "claude", b"local", &all_hooks).unwrap();
+        let local_launch = local.launch.expect("claude opens in the sender project");
+        assert_eq!(local_launch.workspace_path, repo);
+        assert_ne!(local_launch.tab_id, launch.tab_id);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

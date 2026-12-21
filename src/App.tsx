@@ -38,6 +38,16 @@ import type {
 
 const EMPTY_TABS: TerminalTab[] = [];
 
+function workspaceBranchLabel(
+  worktree: WorktreeInfo | undefined,
+  currentBranch: string | null,
+): string | null {
+  if (worktree?.isDetached) {
+    return `detached @ ${worktree.head}`;
+  }
+  return worktree?.branch ?? currentBranch;
+}
+
 function NewTerminalFallbackButton({
   workspacePath,
 }: {
@@ -185,19 +195,27 @@ export function App() {
     [],
   );
 
-  // An agent's `orca-lite-msg send` named an agent that was not open: open it in a
-  // background tab of the same project (focus stays put) and tell the user.
+  // An agent's `orca-lite-msg send` or `open` asked for a new tab: add its project
+  // if needed, open the tab in the background (focus stays put) and tell the user.
   useEffect(
     () =>
       subscribeTauriEvent<AgentLaunchRequest>(
         "agent-launch-requested",
-        ({ tabId, workspacePath, agentName, command, sender }) => {
-          const store = useAppStore.getState();
-          store.addBackgroundTab(workspacePath, tabId, agentName);
-          terminalSessions.spawnDetached(tabId, workspacePath, agentName, `${command}\r`);
-          store.showToast(
-            `${agentName} opened in a new tab for a message from ${sender}.`,
-          );
+        ({ tabId, workspacePath, agentName, title, command, sender }) => {
+          void (async () => {
+            const store = useAppStore.getState();
+            const tabTitle = title || agentName;
+            try {
+              await store.ensureProjectForWorkspace(workspacePath);
+            } catch (err) {
+              console.error("Failed to add the project for a launched agent:", err);
+            }
+            store.addBackgroundTab(workspacePath, tabId, tabTitle);
+            terminalSessions.spawnDetached(tabId, workspacePath, tabTitle, `${command}\r`);
+            store.showToast(
+              `${tabTitle} opened in a new tab for a message from ${sender}.`,
+            );
+          })();
         },
         "Failed to listen for agent launch requests",
       ),
@@ -398,11 +416,14 @@ export function App() {
     for (const project of projects) {
       const repoInfo = repoInfoByProjectId[project.id];
       if (project.path === activeWorkspacePath) {
+        const mainWt = repoInfo?.worktrees.find(
+          (w) => w.isMain || w.path === project.path,
+        );
         return {
           projectId: project.id,
           name: project.name,
           emoji: project.emoji ?? null,
-          branch: repoInfo?.currentBranch ?? null,
+          branch: workspaceBranchLabel(mainWt, repoInfo?.currentBranch ?? null),
           isGitRepo: Boolean(repoInfo?.isGitRepo),
         };
       }
@@ -414,7 +435,7 @@ export function App() {
           projectId: project.id,
           name: project.name,
           emoji: project.emoji ?? null,
-          branch: wt.branch ?? (wt.isDetached ? wt.head : null),
+          branch: workspaceBranchLabel(wt, null),
           isGitRepo: true,
         };
       }

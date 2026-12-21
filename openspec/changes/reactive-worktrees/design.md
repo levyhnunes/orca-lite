@@ -60,6 +60,7 @@ The primary constraint is Orca Lite's extreme runtime performance budget: minima
 - **Decision**: Add `applyExternalRepoInfo(projectId, nextInfo)` in `useAppStore.ts`:
   - Short-circuit (return unchanged state) if `nextInfo` is structurally equal to `repoInfoByProjectId[projectId]`.
   - Compute removed linked worktrees: paths present in previous `repoInfo.worktrees` (excluding `project.path` and `isMain`) that are absent from `nextInfo.worktrees`.
+  - A disappeared path that is replaced by exactly one new path with the same branch (or the same detached HEAD) is a `git worktree move`: remap that workspace's tabs, agent state, and active path to the new location. Do not destroy its terminals and do not show the removal toast.
   - Track a module-level `removingWorktreePaths: Set<string>` in `useAppStore.ts` populated around UI-initiated `removeWorktree(...)` calls (cleared in `finally`).
   - For any removed worktree path **not** in `removingWorktreePaths`:
     1. Call `terminalSessions.destroyMany(collectTabIds(tabsByWorkspace, removedPaths))` to kill PTYs and dispose xterm instances cleanly outside React.

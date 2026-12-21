@@ -104,23 +104,30 @@ PATH="${PATH:-/usr/bin:/bin}:/usr/bin"
 
 usage() {
   cat <<'USAGE'
-orca-lite-msg - message other agent tabs of this Orca Lite project.
+orca-lite-msg - message other agent tabs in Orca Lite.
 
 Usage:
-  orca-lite-msg list                             List the other agent tabs of this project
+  orca-lite-msg list                             List the other agent tabs Orca Lite has open
   orca-lite-msg send --to <target> <message>     Send a message
+  orca-lite-msg open --agent <name> [message]    Open a new agent tab
   orca-lite-msg reply <message-id> <message>     Reply to a message you received (e.g. m_7)
 
 <target> is a tab id, an agent name (claude, codex, antigravity, grok) or a tab title.
 Use - as <message> to read the message from stdin.
 
 Options:
-  --json    Print JSON
-  --help    Show this help
+  --json                 Print JSON
+  --help                 Show this help
+  --cwd <path>           Repo, worktree or folder for open (default: this tab's workspace)
+  --command <line>       Program and flags typed to start the agent (default: its usual command)
+  --title <name>         Tab title for open
 
 The target agent gets the message as a prompt when it is idle. If it is busy, the
 message waits until its turn ends. If the named agent is not open in this project,
-send opens it in a new tab (its Orca Lite hooks must be installed).
+send opens it in a new tab (its Orca Lite hooks must be installed). open always
+starts a new tab, even when that agent is already open, and can place it in another
+worktree or another repository. If that project is not open yet, Orca Lite adds it
+in the background.
 If this command is not on PATH, run "$ORCA_LITE_MSG".
 USAGE
 }
@@ -129,6 +136,10 @@ FORMAT="text"
 CMD=""
 TO=""
 REF=""
+AGENT=""
+CWD=""
+COMMAND=""
+TITLE=""
 BODY=""
 HAVE_BODY=""
 
@@ -144,6 +155,22 @@ while [ "$#" -gt 0 ]; do
       if [ "$#" -lt 2 ]; then echo "error: --to needs a target" >&2; exit 2; fi
       TO="$2"; shift 2 ;;
     --to=*) TO="${1#--to=}"; shift 1 ;;
+    --agent)
+      if [ "$#" -lt 2 ]; then echo "error: --agent needs a name" >&2; exit 2; fi
+      AGENT="$2"; shift 2 ;;
+    --agent=*) AGENT="${1#--agent=}"; shift 1 ;;
+    --cwd)
+      if [ "$#" -lt 2 ]; then echo "error: --cwd needs a path" >&2; exit 2; fi
+      CWD="$2"; shift 2 ;;
+    --cwd=*) CWD="${1#--cwd=}"; shift 1 ;;
+    --command)
+      if [ "$#" -lt 2 ]; then echo "error: --command needs a value" >&2; exit 2; fi
+      COMMAND="$2"; shift 2 ;;
+    --command=*) COMMAND="${1#--command=}"; shift 1 ;;
+    --title)
+      if [ "$#" -lt 2 ]; then echo "error: --title needs a name" >&2; exit 2; fi
+      TITLE="$2"; shift 2 ;;
+    --title=*) TITLE="${1#--title=}"; shift 1 ;;
     *)
       if [ -z "$CMD" ]; then CMD="$1"
       elif [ "$CMD" = "reply" ] && [ -z "$REF" ]; then REF="$1"
@@ -198,6 +225,18 @@ case "$CMD" in
   send)
     if [ -z "$TO" ]; then echo "error: send needs --to <target>" >&2; exit 2; fi
     send_body /msg/send -H "X-Orca-Msg-To: $TO" ;;
+  open)
+    if [ -z "$AGENT" ]; then echo "error: open needs --agent <name>" >&2; exit 2; fi
+    set -- /msg/open -H "X-Orca-Agent: $AGENT"
+    [ -n "$CWD" ] && set -- "$@" -H "X-Orca-Cwd: $CWD"
+    [ -n "$COMMAND" ] && set -- "$@" -H "X-Orca-Command: $COMMAND"
+    [ -n "$TITLE" ] && set -- "$@" -H "X-Orca-Title: $TITLE"
+    if [ "$BODY" = "-" ] || [ -n "$HAVE_BODY" ]; then
+      send_body "$@"
+    else
+      printf '' | post "$@"
+    fi
+    ;;
   reply)
     if [ -z "$REF" ]; then echo "error: reply needs a message id (e.g. m_7)" >&2; exit 2; fi
     send_body /msg/reply -H "X-Orca-Msg-Ref: $REF" ;;
@@ -382,18 +421,19 @@ const SKILL_MARKER: &str = "<!-- Managed by Orca Lite";
 #[cfg(any(unix, test))]
 const SKILL_CONTENT: &str = r##"---
 name: orca-lite
-description: "Message other AI agents (Claude Code, Codex CLI, Grok CLI, Antigravity CLI) running in Orca Lite terminal tabs of this project, with the orca-lite-msg command. Use when the user mentions Orca Lite, asks to send something to, ask, delegate to, or get a review or second opinion from another agent or tab, or when a prompt starts with [orca-lite] (a message from another agent that expects a reply)."
+description: "Message other AI agents (Claude Code, Codex CLI, Grok CLI, Antigravity CLI) running in Orca Lite terminal tabs, with the orca-lite-msg command. Use when the user mentions Orca Lite, asks to send something to, ask, delegate to, or get a review or second opinion from another agent or tab, or when a prompt starts with [orca-lite] (a message from another agent that expects a reply)."
 ---
 <!-- Managed by Orca Lite: rewritten when Orca Lite starts, removed when its hooks are removed. To keep your own version, delete this line. -->
 
 # Orca Lite agent messaging
 
-Orca Lite is a desktop terminal app. Each of its tabs can run an agent CLI, and agents in tabs of the same project can message each other with `orca-lite-msg`. The command is on PATH in every Orca Lite terminal, and its absolute path is in `$ORCA_LITE_MSG`. If `$ORCA_LITE_HOOK_URL` is not set, this terminal is not inside Orca Lite and this skill does not apply.
+Orca Lite is a desktop terminal app. Each of its tabs can run an agent CLI, and agents in its tabs can message each other with `orca-lite-msg`. The command is on PATH in every Orca Lite terminal, and its absolute path is in `$ORCA_LITE_MSG`. If `$ORCA_LITE_HOOK_URL` is not set, this terminal is not inside Orca Lite and this skill does not apply.
 
 ## Commands
 
-- `orca-lite-msg list`: the agent tabs of this project (id, title, agent, status), and the agents that `send` can open.
-- `orca-lite-msg send --to <target> "<message>"`: the target is an agent name (`claude`, `codex`, `grok`, `antigravity`), a tab id from `list`, or an exact tab title.
+- `orca-lite-msg list`: the agent tabs Orca Lite has open, including other worktrees and other projects (id, title, agent, status, workspace), and the agents that `send` can open in this project.
+- `orca-lite-msg send --to <target> "<message>"`: the target is an agent name (`claude`, `codex`, `grok`, `antigravity`) in this project, a tab id from `list`, or an exact tab title. A tab id or title can name a tab in another project.
+- `orca-lite-msg open --agent <name> [--cwd <path>] [--command "<program and flags>"] [--title <name>] ["<message>"]`: always starts a new tab. Use this for a second session of an agent that is already open, a wrapper such as `claude-trilogo --dangerously-skip-permissions`, a tab in another worktree, or a tab in another repository or folder. `--cwd` may be that repo even when it is not open in Orca Lite yet. Then `send --to` the title or tab id.
 - `orca-lite-msg reply <message-id> "<reply>"`: answers a message you received.
 - `--json` prints JSON. Use `-` as the message to read it from stdin, which is safest for long or multi-line text:
 
@@ -408,6 +448,7 @@ EOF
 - The other agent does not see your conversation. Make the message self-contained: what you want, the files involved, and the answer you expect, including its size (for example "at most 5 bullets" or "yes/no and one line why").
 - Keep the message itself short too. Point to files instead of pasting their content.
 - If two tabs run the same agent, `send` fails and lists them: run `list` and use the tab id.
+- To start another session of an agent that is already open, or to choose the repository, worktree, command, or tab title, use `open` instead of `send`.
 - If the target is busy, the message waits until its turn ends. If the agent is not open, Orca Lite opens it in a new tab of the project and the message reaches it when it is ready (Antigravity CLI gets it as its first prompt).
 - `send` returns at once with a message id. The answer arrives later as a new prompt in this terminal that starts with `[orca-lite] reply`. Do not sleep or poll for it: tell the user what you sent, end your turn, and continue when the reply arrives.
 
@@ -735,7 +776,7 @@ async fn write_http_response_typed(
 }
 
 fn is_message_route(path: &str) -> bool {
-    matches!(path, "/msg/list" | "/msg/send" | "/msg/reply")
+    matches!(path, "/msg/list" | "/msg/send" | "/msg/open" | "/msg/reply")
 }
 
 /// Checks route, method and token; returns the calling tab id or the HTTP error status.
@@ -813,10 +854,13 @@ fn handle_message_request(
             Ok(listing) => {
                 let mut out = String::new();
                 if listing.tabs.is_empty() {
-                    out.push_str("No other agent tabs are open in this project.\n");
+                    out.push_str("No other agent tabs are open.\n");
                 }
                 for t in &listing.tabs {
-                    out.push_str(&format!("{}  \"{}\"  {}  {}\n", t.id, t.title, t.agent, t.status));
+                    out.push_str(&format!(
+                        "{}  \"{}\"  {}  {}  {}\n",
+                        t.id, t.title, t.agent, t.status, t.workspace
+                    ));
                 }
                 for id in &listing.can_open {
                     out.push_str(&format!(
@@ -834,18 +878,49 @@ fn handle_message_request(
         return error(MsgError::BodyTooLarge);
     }
     let header = |name: &str| req.headers.get(name).map(String::as_str).unwrap_or("");
+    let optional = |name: &str| {
+        let value = header(name);
+        if value.is_empty() { None } else { Some(value) }
+    };
+    let opening = req.path == "/msg/open";
     let result = if req.path == "/msg/send" {
         hub.send(sender_tab, header("x-orca-msg-to"), &req.body, hooks_installed)
+    } else if opening {
+        hub.open(
+            sender_tab,
+            header("x-orca-agent"),
+            optional("x-orca-cwd"),
+            optional("x-orca-command"),
+            optional("x-orca-title"),
+            &req.body,
+            hooks_installed,
+        )
     } else {
         hub.reply(sender_tab, header("x-orca-msg-ref"), &req.body)
     };
     match result {
         Ok(accepted) => {
             let delivered = accepted.delivery.is_some();
-            let opened = accepted.launch.as_ref().map(|l| l.agent_name);
+            let launch = accepted.launch.as_ref();
+            let opened = launch.map(|l| l.agent_name);
             let id = accepted.message_id;
             let body = if json {
-                json!({ "id": id, "delivered": delivered, "opened": opened.is_some() }).to_string()
+                json!({
+                    "id": id,
+                    "delivered": delivered,
+                    "opened": opened.is_some(),
+                    "tabId": launch.map(|l| l.tab_id.as_str()),
+                }).to_string()
+            } else if opening {
+                let launch = launch.expect("open always launches");
+                if id.is_empty() {
+                    format!("{} opened: {} is starting in {}.\n", launch.tab_id, launch.title, launch.workspace_path)
+                } else {
+                    format!(
+                        "{} opened: {} is starting in {}; it receives {id} when it is ready.\n",
+                        launch.tab_id, launch.title, launch.workspace_path
+                    )
+                }
             } else if let Some(agent) = opened {
                 format!("{id} queued: {agent} was not open, so it is being opened in a new tab; it receives the message when it is ready.\n")
             } else if delivered {
@@ -2828,7 +2903,7 @@ mod tests {
 
         let list = handle_message_request(&msg_request("/msg/list", "tok", "term_c", &[], b""), "term_c", &hub, &no_hooks);
         assert_eq!(list.status_line, "200 OK");
-        assert_eq!(list.body, "term_g  \"term_g\"  Grok CLI  idle\n");
+        assert_eq!(list.body, "term_g  \"term_g\"  Grok CLI  idle  /repo\n");
 
         let sent = handle_message_request(
             &msg_request("/msg/send", "tok", "term_c", &[("x-orca-msg-to", "grok")], b"review pty.rs"),
@@ -2853,7 +2928,7 @@ mod tests {
             &no_hooks,
         );
         assert_eq!(json.content_type, "application/json");
-        assert_eq!(json.body, r#"{"id":"m_2","delivered":false,"opened":false}"#);
+        assert_eq!(json.body, r#"{"id":"m_2","delivered":false,"opened":false,"tabId":null}"#);
         assert!(json.delivery.is_none(), "the Claude tab is still working");
 
         let mut big = msg_request("/msg/send", "tok", "term_c", &[("x-orca-msg-to", "grok")], b"x");
@@ -2870,7 +2945,7 @@ mod tests {
         let list = handle_message_request(&msg_request("/msg/list", "tok", "term_c", &[], b""), "term_c", &hub, &grok_only);
         assert_eq!(
             list.body,
-            "No other agent tabs are open in this project.\nGrok CLI is not open: `orca-lite-msg send --to grok <message>` opens it in a new tab.\n"
+            "No other agent tabs are open.\nGrok CLI is not open: `orca-lite-msg send --to grok <message>` opens it in a new tab.\n"
         );
 
         let sent = handle_message_request(
@@ -2924,7 +2999,7 @@ mod tests {
         install_skill(&skills).unwrap();
         let written = fs::read_to_string(&skill).unwrap();
         assert!(written.starts_with("---\nname: orca-lite\ndescription: "));
-        for needle in ["orca-lite-msg list", "send --to", "orca-lite-msg reply", "[orca-lite]", "Keep the reply short", "reply with its path"] {
+        for needle in ["orca-lite-msg list", "send --to", "orca-lite-msg open", "orca-lite-msg reply", "[orca-lite]", "Keep the reply short", "reply with its path"] {
             assert!(written.contains(needle), "skill mentions {needle}");
         }
 
@@ -2967,6 +3042,7 @@ mod tests {
             tab_id: "term_agent".into(),
             workspace_path: "/repo".into(),
             agent_name: "Antigravity CLI",
+            title: "Antigravity CLI".into(),
             command: "agy".into(),
             sender: "Claude Code".into(),
             first_prompt: Some(messaging::FirstPrompt { message_id: "m_7".into(), text: text.clone(), flag: "-i" }),
@@ -3120,7 +3196,7 @@ mod tests {
             let deliveries = server.await.expect("join server");
 
             assert!(list.status.success());
-            assert_eq!(String::from_utf8_lossy(&list.stdout), "term_g  \"term_g\"  Grok CLI  working\n");
+            assert_eq!(String::from_utf8_lossy(&list.stdout), "term_g  \"term_g\"  Grok CLI  working  /repo\n");
 
             assert!(send.status.success());
             assert_eq!(String::from_utf8_lossy(&send.stdout), "m_1 queued: the target agent is busy and receives it when its turn ends.\n");
@@ -3137,6 +3213,7 @@ mod tests {
 
             assert!(help.status.success());
             assert!(String::from_utf8_lossy(&help.stdout).contains("orca-lite-msg reply <message-id> <message>"));
+            assert!(String::from_utf8_lossy(&help.stdout).contains("orca-lite-msg open --agent <name> [message]"));
 
             assert_eq!(outside.status.code(), Some(2));
             assert!(String::from_utf8_lossy(&outside.stderr).contains("only works inside an Orca Lite terminal"));

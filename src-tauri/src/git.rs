@@ -267,6 +267,37 @@ pub(crate) fn resolve_git_common_dir(path: &str) -> Option<PathBuf> {
     canonical.is_dir().then_some(canonical)
 }
 
+/// Workspace key Orca Lite uses for `path`: the git worktree root when `path` is
+/// inside a repo, otherwise the directory itself.
+pub(crate) fn workspace_root_for(path: &str) -> String {
+    if let Ok(root_out) = run_git(path, &["rev-parse", "--show-toplevel"]) {
+        let root = root_out.trim();
+        if !root.is_empty() {
+            return crate::store::normalize_path_clean(Path::new(root))
+                .to_string_lossy()
+                .into_owned();
+        }
+    }
+    crate::store::normalize_path_clean(Path::new(path))
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// Canonical workspace roots of `path`'s git project: the main checkout and every
+/// linked worktree. A directory that is not a git repo is a project of its own.
+pub(crate) fn project_workspace_paths(path: &str) -> Vec<String> {
+    let info = inspect_repo_sync(path);
+    if info.is_git_repo {
+        let paths: Vec<String> = info.worktrees.into_iter().map(|wt| wt.path).collect();
+        if !paths.is_empty() {
+            return paths;
+        }
+    }
+    vec![crate::store::normalize_path_clean(Path::new(path))
+        .to_string_lossy()
+        .into_owned()]
+}
+
 pub(crate) fn inspect_repo_sync(path: &str) -> RepoInfo {
     if !Path::new(path).is_dir() {
         return RepoInfo::default();
@@ -283,16 +314,21 @@ pub(crate) fn inspect_repo_sync(path: &str) -> RepoInfo {
     let mut worktrees = parse_porcelain_worktrees(&wt_output);
     normalize_worktree_paths(&mut worktrees);
 
-    let current_branch = worktrees
+    let main_worktree = worktrees
         .iter()
-        .find(|wt| wt.path == root || wt.is_main)
-        .and_then(|wt| wt.branch.clone())
-        .or_else(|| {
+        .find(|wt| wt.path == root || wt.is_main);
+    // `rev-parse --abbrev-ref HEAD` prints the literal "HEAD" while detached.
+    // Leave the branch empty so the UI can show `detached @ <hash>` instead.
+    let current_branch = if main_worktree.is_some_and(|wt| wt.is_detached) {
+        None
+    } else {
+        main_worktree.and_then(|wt| wt.branch.clone()).or_else(|| {
             run_git(path, &["rev-parse", "--abbrev-ref", "HEAD"])
                 .ok()
                 .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-        });
+                .filter(|s| !s.is_empty() && s != "HEAD")
+        })
+    };
 
     let worktrees_dir = Some(
         crate::store::normalize_path_clean(&worktrees_base_dir(&root))
@@ -1294,6 +1330,83 @@ detached
         assert!(!list[2].is_main);
         assert!(list[2].is_detached);
         assert_eq!(list[2].branch, None);
+    }
+
+    #[test]
+    fn detached_head_does_not_report_a_branch_named_head() {
+        let dir = std::env::temp_dir().join(format!(
+            "orca-lite-detached-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.to_string_lossy().to_string();
+        let git = |args: &[&str]| {
+            let status = git_command(&path, args).status().unwrap();
+            assert!(status.success(), "git {args:?} failed");
+        };
+        git(&["init", "-b", "main"]);
+        git(&[
+            "-c",
+            "user.email=orca@example.com",
+            "-c",
+            "user.name=Orca",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "init",
+        ]);
+        git(&["checkout", "--detach", "HEAD"]);
+
+        let info = inspect_repo_sync(&path);
+        assert!(info.is_git_repo);
+        assert_eq!(info.current_branch, None);
+        let main = info.worktrees.iter().find(|wt| wt.is_main).unwrap();
+        assert!(main.is_detached);
+        assert_eq!(main.head.len(), 8);
+        assert!(main.branch.is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn workspace_root_for_maps_a_subdirectory_to_the_worktree() {
+        let dir = std::env::temp_dir().join(format!(
+            "orca-lite-ws-root-{}",
+            std::process::id()
+        ));
+        let nested = dir.join("src");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&nested).unwrap();
+        let path = dir.to_string_lossy().to_string();
+        let git = |args: &[&str]| {
+            let status = git_command(&path, args).status().unwrap();
+            assert!(status.success(), "git {args:?} failed");
+        };
+        git(&["init", "-b", "main"]);
+
+        let root = workspace_root_for(&nested.to_string_lossy());
+        let expected = crate::store::canonicalize_path_clean(&dir)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(root, expected);
+
+        let plain = std::env::temp_dir().join(format!(
+            "orca-lite-ws-plain-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&plain);
+        std::fs::create_dir_all(&plain).unwrap();
+        let plain_root = workspace_root_for(&plain.to_string_lossy());
+        let plain_expected = crate::store::canonicalize_path_clean(&plain)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(plain_root, plain_expected);
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&plain);
     }
 
     #[test]
