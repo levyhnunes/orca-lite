@@ -1,6 +1,9 @@
 export type ThemeId =
   | "vscode-dark"
   | "vscode-light"
+  | "one-dark"
+  | "tokyo-night"
+  | "catppuccin-mocha"
   | "midnight"
   | "obsidian"
   | "nordic"

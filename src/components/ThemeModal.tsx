@@ -17,6 +17,10 @@ const DENSITY_OPTIONS: ReadonlyArray<{
   { id: "comfortable", label: "Comfortable" },
 ];
 
+function scrollIntoNearestView(el: HTMLElement | null): void {
+  el?.scrollIntoView({ block: "nearest" });
+}
+
 export function ThemeModal({ onClose }: ThemeModalProps) {
   const { currentTheme, terminalDefaultTheme, sidebarDensity } = useAppStore(
     useShallow((s) => ({
@@ -35,13 +39,14 @@ export function ThemeModal({ onClose }: ThemeModalProps) {
       onClose={onClose}
     >
       <div className="space-y-4">
-        <div className="grid grid-cols-2 gap-2.5">
+        <div className="grid max-h-[45vh] grid-cols-2 gap-2.5 overflow-y-auto pr-1.5">
           {THEMES.map((theme) => {
             const isActive = currentTheme === theme.id;
 
             return (
               <button
                 key={theme.id}
+                ref={isActive ? scrollIntoNearestView : undefined}
                 type="button"
                 onClick={() => setTheme(theme.id)}
                 className={`group flex flex-col overflow-hidden rounded-[4px] border text-left transition ${
