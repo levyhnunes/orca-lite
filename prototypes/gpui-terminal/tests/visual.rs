@@ -752,6 +752,8 @@ mod mac {
         h.shot("light");
         paint(&mut h, "catppuccin-mocha");
         h.shot("catppuccin");
+        paint(&mut h, "graphite");
+        h.shot("graphite");
         paint(&mut h, "vscode-dark");
     }
 

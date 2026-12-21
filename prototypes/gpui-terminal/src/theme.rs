@@ -297,9 +297,13 @@ mod tests {
             [
                 "vscode-dark",
                 "vscode-light",
+                "graphite",
                 "one-dark",
                 "tokyo-night",
                 "catppuccin-mocha",
+                "ayu-dark",
+                "ayu-mirage",
+                "ayu-light",
                 "midnight",
                 "obsidian",
                 "nordic",
@@ -317,6 +321,11 @@ mod tests {
         assert_eq!(
             (mocha.terminal.background, mocha.ui.accent),
             (0x1e1e2e, rgb(0xcba6f7))
+        );
+        let graphite = theme("graphite");
+        assert_eq!(
+            (graphite.terminal.background, graphite.ui.list_active),
+            (0x1a1a1a, rgb(0x393939))
         );
     }
 }
