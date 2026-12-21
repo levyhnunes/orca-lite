@@ -1307,7 +1307,6 @@ mod tests {
         let worktree = root.join("repo.worktrees").join("TW-1");
         std::fs::create_dir_all(&repo).unwrap();
         std::fs::create_dir_all(worktree.parent().unwrap()).unwrap();
-        let repo_str = repo.to_string_lossy().into_owned();
         let git = |args: &[&str]| {
             let status = std::process::Command::new("git")
                 .args(args)

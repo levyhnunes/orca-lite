@@ -25,6 +25,7 @@ const MAX_BODY_BYTES: usize = 65_536;
 const MAX_MESSAGE_CHARS: usize = 120;
 static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+#[cfg(unix)]
 const HOOK_SCRIPT_CONTENT: &str = r#"#!/bin/sh
 # Orca Lite agent status hook (auto-managed)
 PATH="${PATH:-/usr/bin:/bin}:/usr/bin"
@@ -1437,6 +1438,8 @@ enum HookStdoutMode {
 }
 
 #[derive(Clone, Copy)]
+// Only hook installation reads these; Windows never installs hooks.
+#[cfg_attr(all(not(unix), not(test)), allow(dead_code))]
 struct HookEventSpec {
     name: &'static str,
     matcher: Option<&'static str>,
@@ -1475,6 +1478,7 @@ struct AgentIntegrationSpec {
     skills_dir_rel: &'static str,
     /// How `orca-lite-msg send` opens this agent in a new tab, if it can.
     launch: Option<AgentLaunch>,
+    #[cfg_attr(all(not(unix), not(test)), allow(dead_code))]
     events: &'static [HookEventSpec],
     format: HookConfigFormat,
 }
@@ -1717,6 +1721,7 @@ fn write_private_file(path: &Path, content: &str) -> Result<(), String> {
     file.write_all(content.as_bytes()).map_err(|e| e.to_string())
 }
 
+#[cfg(any(unix, test))]
 fn build_hook_command(
     script_path: &Path,
     spec: &AgentIntegrationSpec,
@@ -1875,6 +1880,7 @@ fn serialize_config_root(root_val: &Value) -> Result<String, String> {
         .map_err(|e| format!("Failed to serialize JSON: {e}"))
 }
 
+#[cfg(any(unix, test))]
 fn merge_install_hooks_value(
     mut root_val: Value,
     script_path: &Path,
