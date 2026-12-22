@@ -1,4 +1,4 @@
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::Serialize;
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 use std::fs;
@@ -1027,182 +1027,57 @@ async fn handle_connection(mut stream: TcpStream, expected_token: &str, app: &Ap
     write_http_response(&mut stream, "200 OK", "{}").await;
 }
 
-/// Deserializes an optional string while silently ignoring non-string JSON values,
-/// so malformed or unexpected field types never fail payload parsing.
-fn de_opt_string<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    struct OptStrVisitor;
-
-    impl<'de> serde::de::Visitor<'de> for OptStrVisitor {
-        type Value = Option<String>;
-
-        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.write_str("an optional string")
-        }
-
-        fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
-            Ok(Some(v.to_string()))
-        }
-
-        fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
-            Ok(Some(v))
-        }
-
-        fn visit_none<E>(self) -> Result<Self::Value, E> {
-            Ok(None)
-        }
-
-        fn visit_unit<E>(self) -> Result<Self::Value, E> {
-            Ok(None)
-        }
-
-        fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
-            Ok(None)
-        }
-
-        fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
-            Ok(None)
-        }
-
-        fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
-            Ok(None)
-        }
-
-        fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
-            Ok(None)
-        }
-
-        fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
-        where
-            A: serde::de::SeqAccess<'de>,
-        {
-            while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
-            Ok(None)
-        }
-
-        fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
-        where
-            A: serde::de::MapAccess<'de>,
-        {
-            while map
-                .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
-                .is_some()
-            {}
-            Ok(None)
-        }
-    }
-
-    deserializer.deserialize_any(OptStrVisitor)
+/// First string value among `keys`. Non-string values are ignored so a bad field
+/// never discards the rest of the payload. Snake_case is listed first: Grok
+/// sends both spellings, and `hookEventName` carries a different value
+/// (`notification`) from `hook_event_name` (`Notification`).
+fn first_string(value: &Value, keys: &[&str]) -> Option<String> {
+    keys.iter()
+        .find_map(|key| value.get(*key).and_then(Value::as_str).map(str::to_string))
 }
 
-/// Extracts `toolCall.name` from an optional object without allocating the rest of `toolCall`
-/// (e.g. large `args` payloads), silently ignoring non-object values.
-fn de_opt_tool_call_name<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    struct ToolCallNameVisitor;
-
-    impl<'de> serde::de::Visitor<'de> for ToolCallNameVisitor {
-        type Value = Option<String>;
-
-        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.write_str("an optional toolCall object with a name field")
-        }
-
-        fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
-        where
-            A: serde::de::MapAccess<'de>,
-        {
-            let mut name = None;
-            while let Some(key) = map.next_key::<String>()? {
-                if key == "name" {
-                    name = map.next_value::<Value>()?.as_str().map(str::to_string);
-                } else {
-                    let _: serde::de::IgnoredAny = map.next_value()?;
-                }
-            }
-            Ok(name)
-        }
-
-        fn visit_none<E>(self) -> Result<Self::Value, E> {
-            Ok(None)
-        }
-
-        fn visit_unit<E>(self) -> Result<Self::Value, E> {
-            Ok(None)
-        }
-
-        fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
-            Ok(None)
-        }
-
-        fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
-            Ok(None)
-        }
-
-        fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
-            Ok(None)
-        }
-
-        fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
-            Ok(None)
-        }
-
-        fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
-            Ok(None)
-        }
-
-        fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
-        where
-            A: serde::de::SeqAccess<'de>,
-        {
-            while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
-            Ok(None)
-        }
-    }
-
-    deserializer.deserialize_any(ToolCallNameVisitor)
+/// Reads `toolCall.name` without keeping the rest of `toolCall` (e.g. large `args`).
+fn tool_call_name(value: &Value) -> Option<String> {
+    value
+        .get("toolCall")
+        .and_then(|tool_call| tool_call.get("name"))
+        .and_then(Value::as_str)
+        .map(str::to_string)
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Default)]
 struct HookPayload {
-    #[serde(
-        default,
-        alias = "hookEventName",
-        deserialize_with = "de_opt_string"
-    )]
     hook_event_name: Option<String>,
-    #[serde(default, rename = "type", deserialize_with = "de_opt_string")]
     kind: Option<String>,
-    #[serde(default, alias = "toolName", deserialize_with = "de_opt_string")]
     tool_name: Option<String>,
-    #[serde(
-        default,
-        alias = "toolCall",
-        deserialize_with = "de_opt_tool_call_name"
-    )]
     tool_call_name: Option<String>,
-    #[serde(
-        default,
-        alias = "notificationType",
-        deserialize_with = "de_opt_string"
-    )]
     notification_type: Option<String>,
-    #[serde(
-        default,
-        alias = "terminationReason",
-        deserialize_with = "de_opt_string"
-    )]
     termination_reason: Option<String>,
-    #[serde(default, deserialize_with = "de_opt_string")]
     error: Option<String>,
-    #[serde(default, deserialize_with = "de_opt_string")]
     message: Option<String>,
-    #[serde(default, deserialize_with = "de_opt_string")]
     title: Option<String>,
+}
+
+impl HookPayload {
+    /// Grok includes camelCase keys and Claude's snake_case aliases in the same
+    /// object. Serde `alias` rejects that as a duplicate field, which used to
+    /// drop the payload and treat every Notification as waiting.
+    fn from_slice(body: &[u8]) -> Self {
+        let Ok(value) = serde_json::from_slice::<Value>(body) else {
+            return Self::default();
+        };
+        Self {
+            hook_event_name: first_string(&value, &["hook_event_name", "hookEventName"]),
+            kind: first_string(&value, &["type"]),
+            tool_name: first_string(&value, &["tool_name", "toolName"]),
+            tool_call_name: tool_call_name(&value),
+            notification_type: first_string(&value, &["notification_type", "notificationType"]),
+            termination_reason: first_string(&value, &["termination_reason", "terminationReason"]),
+            error: first_string(&value, &["error"]),
+            message: first_string(&value, &["message"]),
+            title: first_string(&value, &["title"]),
+        }
+    }
 }
 
 fn truncate_message(input: &str) -> Option<String> {
@@ -1319,10 +1194,10 @@ pub fn parse_hook_event(
         .filter(|s| !s.is_empty())
         .map(str::to_string);
 
-    let payload: HookPayload = if body.is_empty() {
+    let payload = if body.is_empty() {
         HookPayload::default()
     } else {
-        serde_json::from_slice(body).unwrap_or_default()
+        HookPayload::from_slice(body)
     };
 
     let agent_name = normalize_agent_name(agent_hint);
@@ -2378,6 +2253,43 @@ mod tests {
             br#"{"hook_event_name":"Notification","notification_type":"task_complete"}"#,
         )
         .is_none());
+    }
+
+    #[test]
+    fn parses_grok_payload_with_both_key_spellings() {
+        let parse = |event: &str, body: &[u8]| {
+            parse_hook_event("term_g", Some("pty_g"), Some("grok"), Some(event), None, body)
+        };
+
+        // Grok copies camelCase and snake_case into the same object. Serde alias
+        // used to reject that as a duplicate field, drop the type, and mark waiting.
+        assert!(parse(
+            "Notification",
+            br#"{"hookEventName":"notification","hook_event_name":"Notification","notificationType":"task_complete","notification_type":"task_complete","message":"Background task completed"}"#,
+        )
+        .is_none());
+        assert!(parse(
+            "Notification",
+            br#"{"hookEventName":"notification","hook_event_name":"Notification","notificationType":"idle_prompt","notification_type":"idle_prompt"}"#,
+        )
+        .is_none());
+
+        let perm = parse(
+            "Notification",
+            br#"{"hookEventName":"notification","hook_event_name":"Notification","notificationType":"permission_prompt","notification_type":"permission_prompt","message":"Allow Bash?"}"#,
+        )
+        .expect("permission prompt is waiting");
+        assert_eq!(perm.status, AgentStatus::Waiting);
+        assert_eq!(perm.reason, Some(AgentStatusReason::Permission));
+        assert_eq!(perm.message.as_deref(), Some("Allow Bash?"));
+
+        let ask = parse(
+            "PreToolUse",
+            br#"{"hookEventName":"pre_tool_use","hook_event_name":"PreToolUse","toolName":"ask_question","tool_name":"ask_question"}"#,
+        )
+        .expect("ask_question is waiting");
+        assert_eq!(ask.status, AgentStatus::Waiting);
+        assert_eq!(ask.reason, Some(AgentStatusReason::Question));
     }
 
     #[test]
