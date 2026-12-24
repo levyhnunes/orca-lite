@@ -1,11 +1,11 @@
-//! Color theme, explorer spacing and the terminal's palette.
+//! Color theme, window layout, explorer spacing and the terminal's palette.
 
 use super::{closer, on_workspace};
 use crate::{
     icons::icon,
     theme::{self, Theme},
     ui::{self, Kind},
-    workspace::Workspace,
+    workspace::{Layout, Workspace},
 };
 use gpui::{
     div, prelude::*, px, rgb, App, Context, Div, FocusHandle, Focusable, FontWeight, Rgba,
@@ -152,6 +152,48 @@ fn preview(choice: &Theme) -> Div {
         )
 }
 
+/// A row of buttons of which one is on, for a setting of the workspace.
+fn segmented<T: Copy + PartialEq + 'static>(
+    options: impl IntoIterator<Item = (&'static str, &'static str, &'static str, T)>,
+    current: T,
+    set: fn(&mut Workspace, T, &mut Context<Workspace>),
+    cx: &mut Context<Themes>,
+) -> Div {
+    let ui = theme::ui();
+    let buttons = options.into_iter().map(|(id, label, name, value)| {
+        let on = value == current;
+        let color = if on { ui.accent_fg } else { ui.fg_muted };
+        div()
+            .id(id)
+            .flex()
+            .items_center()
+            .gap_1()
+            .px_2()
+            .py(px(3.))
+            .rounded(px(3.))
+            .cursor_pointer()
+            .font_weight(FontWeight::MEDIUM)
+            .text_size(px(11.))
+            .text_color(color)
+            .when(on, |button| button.bg(ui.accent))
+            .child(icon(name, 12., color))
+            .child(label)
+            .on_click(cx.listener(move |this: &mut Themes, _, window, cx| {
+                on_workspace(&this.workspace, cx, |w, cx| set(w, value, cx));
+                window.refresh();
+            }))
+    });
+    div()
+        .flex()
+        .flex_none()
+        .p(px(2.))
+        .rounded(px(4.))
+        .border_1()
+        .border_color(ui.line)
+        .bg(ui.surface)
+        .children(buttons)
+}
+
 impl Themes {
     pub fn new(workspace: WeakEntity<Workspace>, cx: &mut Context<Self>) -> Self {
         let scroll = ScrollHandle::new();
@@ -243,43 +285,38 @@ impl Render for Themes {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let ui = theme::ui();
         let close = closer(&self.workspace);
-        let tall = f32::from(window.viewport_size().height) * 0.45;
+        let tall = f32::from(window.viewport_size().height) * 0.38;
         let workspace = self.workspace.upgrade();
-        let comfortable = workspace.is_some_and(|workspace| workspace.read(cx).comfortable);
+        let (comfortable, layout) = workspace.map_or((false, Layout::Classic), |workspace| {
+            let workspace = workspace.read(cx);
+            (workspace.comfortable, workspace.layout)
+        });
         let choices: Vec<_> = theme::THEMES
             .iter()
             .enumerate()
             .map(|(ix, choice)| self.choice(ix, choice, cx))
             .collect();
-        let spacings = [
-            ("compact", "Compact", "rows-3", false),
-            ("comfortable", "Comfortable", "rows-2", true),
-        ];
-        let spacings = spacings.map(|(id, label, name, value)| {
-            let color = if value == comfortable {
-                ui.accent_fg
-            } else {
-                ui.fg_muted
-            };
-            div()
-                .id(id)
-                .flex()
-                .items_center()
-                .gap_1()
-                .px_2()
-                .py(px(3.))
-                .rounded(px(3.))
-                .cursor_pointer()
-                .font_weight(FontWeight::MEDIUM)
-                .text_size(px(11.))
-                .text_color(color)
-                .when(value == comfortable, |button| button.bg(ui.accent))
-                .child(icon(name, 12., color))
-                .child(label)
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    on_workspace(&this.workspace, cx, |w, _| w.comfortable = value);
-                }))
-        });
+        let layouts = segmented(
+            Layout::ALL.map(|layout| {
+                let name = match layout {
+                    Layout::Classic => "panel-left",
+                    Layout::Minimal => "columns-2",
+                };
+                (layout.id(), layout.name(), name, layout)
+            }),
+            layout,
+            Workspace::set_layout,
+            cx,
+        );
+        let spacings = segmented(
+            [
+                ("compact", "Compact", "rows-3", false),
+                ("comfortable", "Comfortable", "rows-2", true),
+            ],
+            comfortable,
+            |w, value, _| w.comfortable = value,
+            cx,
+        );
         let body = div()
             .flex()
             .flex_col()
@@ -302,20 +339,21 @@ impl Render for Themes {
                     .items_center()
                     .gap_3()
                     .child(ui::setting(
+                        "Layout",
+                        "Same features; Minimal drops the activity and status bars.",
+                    ))
+                    .child(layouts),
+            )
+            .child(
+                ui::card()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .child(ui::setting(
                         "Explorer spacing",
                         "Choose tighter rows or extra breathing room in the sidebar.",
                     ))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_none()
-                            .p(px(2.))
-                            .rounded(px(4.))
-                            .border_1()
-                            .border_color(ui.line)
-                            .bg(ui.surface)
-                            .children(spacings),
-                    ),
+                    .child(spacings),
             )
             .child(
                 ui::card()

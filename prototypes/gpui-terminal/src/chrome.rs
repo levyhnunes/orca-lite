@@ -10,7 +10,7 @@ use crate::{
     text_field::{FieldEvent, TextField},
     theme,
     ui::{self, Tip},
-    workspace::{Workspace, DEFAULT_FONT_SIZE},
+    workspace::{Layout, Workspace, DEFAULT_FONT_SIZE},
 };
 use gpui::{
     anchored, deferred, div, prelude::*, px, rgb, Anchor, AnyElement, App, Context, Div, Entity,
@@ -58,6 +58,10 @@ impl Render for ProjectFilter {
         let workspace = workspace.read(cx);
         let query = self.query.read(cx).text().trim().to_lowercase();
         let selected = workspace.filter.len();
+        let below = match workspace.layout {
+            Layout::Classic => 38.,
+            Layout::Minimal => crate::workspace::TITLE_BAR + 4.,
+        };
         let matches: Vec<_> = workspace
             .projects
             .iter()
@@ -177,7 +181,7 @@ impl Render for ProjectFilter {
             .flex()
             .justify_center()
             .items_start()
-            .pt(px(38.))
+            .pt(px(below))
             .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
                 if event.keystroke.key == "escape" {
                     cx.stop_propagation();
@@ -245,7 +249,7 @@ impl Render for ProjectFilter {
 
 impl Workspace {
     /// Drag and double click, as on any title bar. Windows does both by itself.
-    fn title_area(&self, area: Stateful<Div>, cx: &mut Context<Self>) -> Stateful<Div> {
+    pub(crate) fn title_area(&self, area: Stateful<Div>, cx: &mut Context<Self>) -> Stateful<Div> {
         if cfg!(windows) {
             return area.window_control_area(WindowControlArea::Drag);
         }
@@ -276,7 +280,7 @@ impl Workspace {
     }
 
     /// Minimize, maximize and close. macOS draws its own.
-    fn window_buttons(&self, window: &Window, cx: &App) -> Option<Div> {
+    pub(crate) fn window_buttons(&self, window: &Window, cx: &App) -> Option<Div> {
         if MAC {
             return None;
         }
@@ -503,7 +507,7 @@ impl Workspace {
             .child(button("forward", "chevron-right", true))
     }
 
-    fn click_git(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn click_git(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.is_git() {
             self.hint("toggleGitPanel", cx);
             self.toggle_git(window, cx);
@@ -515,7 +519,7 @@ impl Workspace {
         self.pick_project(window, cx);
     }
 
-    fn click_shortcuts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn click_shortcuts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.hint("openShortcuts", cx);
         self.show_shortcuts(window, cx);
     }

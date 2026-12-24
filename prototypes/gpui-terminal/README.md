@@ -12,12 +12,20 @@ cargo test                               # unitários + testes na janela (macOS)
 
 ## Interface
 
-O visual é o do app: barra de título, barra de atividades, explorador, abas e barra de status.
-Por cima dele há o que o app não tem:
+Há dois layouts, com as mesmas funções. A escolha fica em "Color Theme" (Layout) e é salva:
 
-- Voltar e avançar entre os workspaces abertos, nas setas à esquerda da busca da barra de título.
-- Na barra de abas, um botão de pasta mostra a pasta do workspace no Finder.
-- Revisão das mudanças (⇧⌘G, ou o botão da branch na barra de abas): toma o lugar do
+- Classic (padrão): o visual do app, com barra de título, barra de atividades, explorador, abas
+  e barra de status (`chrome.rs` e `sidebar.rs`).
+- Minimal (`minimal.rs`): só a barra de título, com voltar, avançar e a pílula do workspace; o
+  explorador em linhas arredondadas, com os botões no rodapé; e um cabeçalho sobre o terminal com
+  "projeto / branch", "Review", "Finder" e as abas. O terminal fica num cartão, e a revisão ocupa
+  a janela abaixo da barra de título.
+
+Só o layout em uso tem painéis montados. Nos dois há o que o app não tem:
+
+- Voltar e avançar entre os workspaces abertos, nas setas da barra de título.
+- Mostrar a pasta do workspace no Finder (no Classic, o botão de pasta na barra de abas).
+- Revisão das mudanças (⇧⌘G, o botão da branch na barra de abas ou "Review"): toma o lugar do
   terminal, e Esc volta a ele. À esquerda ficam os arquivos alterados, cada um com um círculo de
   "revisado". À direita fica o diff, lado a lado (com espaço) ou unificado. R marca o arquivo e
   passa ao próximo. A marca cai sozinha quando o arquivo muda depois de revisado. O relógio troca

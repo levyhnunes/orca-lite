@@ -48,6 +48,9 @@ pub struct PersistedState {
     /// Whether click-triggered Status Bar shortcut hints are enabled; absent = true.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shortcut_hints: Option<bool>,
+    /// Window layout of the GPUI app ("classic" | "minimal"); absent = "classic".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layout: Option<String>,
 }
 
 fn state_file_path(app: &AppHandle) -> Result<PathBuf, String> {
@@ -209,6 +212,7 @@ mod tests {
         assert_eq!(state.agent_notifications, None);
         assert!(state.keybindings.is_empty());
         assert_eq!(state.shortcut_hints, None);
+        assert_eq!(state.layout, None);
     }
 
     #[test]
@@ -242,6 +246,7 @@ mod tests {
                 ("toggleGitPanel".into(), None),
             ]),
             shortcut_hints: Some(false),
+            layout: None,
         };
 
         let json = serde_json::to_string(&state).expect("should serialize");

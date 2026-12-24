@@ -12,6 +12,7 @@ pub mod host;
 pub mod icons;
 pub mod keys;
 pub mod links;
+pub mod minimal;
 pub mod modals;
 pub mod notifications;
 pub mod osc;

@@ -31,7 +31,7 @@ mod mac {
         persist, shortcuts,
         store::{PersistedState, Project},
         view::{TerminalInput, TerminalView},
-        workspace::{TabSpec, Workspace, PANE_RENDERS},
+        workspace::{Layout, TabSpec, Workspace, PANE_RENDERS},
     };
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use std::{
@@ -655,6 +655,12 @@ mod mac {
             })
         });
         h.shot("git-changes");
+        // The same review in the minimal layout takes the whole window.
+        h.cx.update_entity(&h.workspace, |w, cx| w.set_layout(Layout::Minimal, cx));
+        h.pump();
+        h.shot("layout-minimal-review");
+        h.cx.update_entity(&h.workspace, |w, cx| w.set_layout(Layout::Classic, cx));
+        h.pump();
         let split = |h: &mut Harness, on: bool| {
             h.cx.update_entity(&h.workspace, |w, cx| {
                 w.split_diff = on;
@@ -834,10 +840,16 @@ mod mac {
         };
         h.cx.simulate_keystrokes(h.window, "cmd-b");
         paint(&mut h, "vscode-light");
-        h.shot("light");
+        h.shot("vscode-light");
         paint(&mut h, "graphite");
         h.shot("graphite");
+        h.cx.update_entity(&h.workspace, |w, cx| w.set_layout(Layout::Minimal, cx));
+        h.pump();
+        h.shot("layout-minimal-graphite");
         paint(&mut h, "vscode-dark");
+        h.shot("layout-minimal");
+        h.cx.update_entity(&h.workspace, |w, cx| w.set_layout(Layout::Classic, cx));
+        h.pump();
     }
 
     fn dialogs(world: World) {
@@ -984,6 +996,7 @@ mod mac {
 
         h.cx.update_entity(&h.workspace, |w, cx| {
             w.comfortable = true;
+            w.set_layout(Layout::Minimal, cx);
             cx.notify();
         });
         h.shot("comfortable");
@@ -992,6 +1005,7 @@ mod mac {
         let saved = persist::load(&data).unwrap();
         assert_eq!(saved.projects[0].emoji.as_deref(), Some("🚀"));
         assert_eq!(saved.sidebar_density.as_deref(), Some("comfortable"));
+        assert_eq!(saved.layout.as_deref(), Some("minimal"));
         assert_eq!(saved.project_filter_ids, ["demo"]);
         assert_eq!(saved.last_workspace_path.as_ref(), Some(&repo_path));
         assert!(saved.keybindings.contains_key("newTab"));
