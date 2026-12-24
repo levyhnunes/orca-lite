@@ -336,6 +336,8 @@ impl Workspace {
     }
 
     /// The workspace's name, where it is and what it is doing, its actions and its tabs.
+    /// The tabs over the terminal, with the worktree's actions on the right. Where the
+    /// worktree is and what it changed sit in the bar under the terminal.
     pub fn render_minimal_header(&mut self, _: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let ui = theme::ui();
         let (count, active) = self
@@ -347,34 +349,6 @@ impl Workspace {
             .map(|ix| self.minimal_tab(ix, ix == active && !git_open, cx))
             .collect();
         let git = self.is_git();
-        let emoji = self.current_project().and_then(|p| p.emoji.clone());
-        let name = self.current_name().unwrap_or_default();
-        let branch = self.current_branch().filter(|_| git);
-        let home = std::env::var("HOME").unwrap_or_default();
-        let place = match self.current.strip_prefix(&home) {
-            Some(rest) if !home.is_empty() => format!("~{rest}"),
-            _ => self.current.clone(),
-        };
-        let (color, status) = self.minimal_presence(cx);
-        let terminals = match count {
-            1 => "1 terminal".to_string(),
-            n => format!("{n} terminals"),
-        };
-        let dot = || div().flex_none().child("·");
-        let subtitle = div()
-            .flex()
-            .min_w_0()
-            .items_center()
-            .gap(px(6.))
-            .h(px(18.))
-            .text_size(px(12.5))
-            .line_height(px(18.))
-            .text_color(ui.fg_muted)
-            .child(div().min_w_0().truncate().child(place))
-            .child(dot())
-            .child(div().flex_none().child(terminals))
-            .child(dot())
-            .child(div().flex_none().text_color(color).child(status));
         // Quiet actions in one pill, on what is open: the project's own are in the explorer.
         let action = |id: &'static str, mark: &'static str, label: &'static str| {
             div()
@@ -382,7 +356,7 @@ impl Workspace {
                 .flex()
                 .items_center()
                 .gap(px(7.))
-                .h(px(28.))
+                .h(px(26.))
                 .px(px(10.))
                 .rounded(px(6.))
                 .cursor_pointer()
@@ -428,82 +402,131 @@ impl Workspace {
                     .tip("Show this folder")
                     .on_click(move |_, _, cx| cx.reveal_path(std::path::Path::new(&folder))),
             );
-        let project = branch.is_some().then_some(name.clone());
-        let title = div()
-            .flex()
-            .min_w_0()
-            .items_center()
-            .gap_2()
-            .h(px(26.))
-            .text_size(px(19.))
-            .line_height(px(26.))
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_color(ui.fg)
-            .children(emoji)
-            .children(project.map(|project| {
-                div()
-                    .flex()
-                    .flex_none()
-                    .gap_2()
-                    .font_weight(FontWeight::NORMAL)
-                    .text_size(px(17.))
-                    .text_color(ui.fg_muted)
-                    .child(project)
-                    .child(div().text_color(ui.line).child("/"))
-            }))
-            .child(div().min_w_0().truncate().child(branch.unwrap_or(name)));
         div()
             .size_full()
             .flex()
-            .flex_col()
-            .px(px(crate::workspace::CARD_MARGIN + 6.))
-            .pt(px(16.))
+            .items_center()
+            .gap(px(8.))
+            .pl(px(crate::workspace::CARD_MARGIN + 6.))
+            .pr(px(crate::workspace::CARD_MARGIN))
+            .text_size(px(13.))
             .child(
                 div()
+                    .id("tabs")
                     .flex()
-                    .items_center()
-                    .gap_4()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .flex_1()
-                            .min_w_0()
-                            .gap(px(2.))
-                            .child(title)
-                            .child(subtitle),
-                    )
-                    .child(actions),
+                    .min_w_0()
+                    .h_full()
+                    .gap(px(18.))
+                    .overflow_x_scroll()
+                    .track_scroll(&self.tabs_scroll)
+                    .children(tabs),
             )
             .child(
-                div()
-                    .flex()
-                    .flex_none()
-                    .h(px(32.))
-                    .mt(px(8.))
-                    .items_center()
-                    .gap(px(8.))
-                    .text_size(px(13.))
-                    .child(
-                        div()
-                            .id("tabs")
-                            .flex()
-                            .min_w_0()
-                            .h_full()
-                            .gap(px(18.))
-                            .overflow_x_scroll()
-                            .track_scroll(&self.tabs_scroll)
-                            .children(tabs),
-                    )
-                    .child(
-                        ui::icon_button("new-tab", "plus", 24., false)
-                            .tip(self.tooltip("New terminal tab", "newTab"))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.hint("newTab", cx);
-                                this.open_tab(window, cx);
-                            })),
-                    ),
+                ui::icon_button("new-tab", "plus", 24., false)
+                    .tip(self.tooltip("New terminal tab", "newTab"))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.hint("newTab", cx);
+                        this.open_tab(window, cx);
+                    })),
             )
+            .child(div().flex_1())
+            .child(actions)
+            .into_any_element()
+    }
+
+    /// The bar under the terminal: branch, how far it is from its upstream, the folder
+    /// (a click copies it) and what it changed (a click opens the review).
+    pub fn render_minimal_bar(&mut self, _: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let ui = theme::ui();
+        let git = self.is_git();
+        let branch = self.current_branch().filter(|_| git);
+        let changes = self
+            .changes
+            .as_ref()
+            .filter(|(path, _)| git && *path == self.current)
+            .map(|(_, changes)| changes.clone());
+        let home = std::env::var("HOME").unwrap_or_default();
+        let place = match self.current.strip_prefix(&home) {
+            Some(rest) if !home.is_empty() => format!("~{rest}"),
+            _ => self.current.clone(),
+        };
+        let item = |id: &'static str| {
+            div()
+                .id(id)
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(px(6.))
+                .h(px(24.))
+                .px(px(8.))
+                .rounded(px(5.))
+        };
+        let clickable = |item: Stateful<Div>| {
+            item.cursor_pointer()
+                .hover(|style| style.bg(ui.fg.opacity(0.06)).text_color(ui.fg))
+        };
+        let sep = || {
+            div()
+                .flex_none()
+                .w(px(1.))
+                .h(px(14.))
+                .mx(px(2.))
+                .bg(ui.line_subtle)
+        };
+        let sync = changes.as_ref().and_then(|c| c.sync);
+        let folder = self.current.clone();
+        let path = clickable(item("bar-path").flex_shrink(1.).min_w_0())
+            .child(div().min_w_0().truncate().child(place))
+            .child(icon("copy", 12., ui.fg_muted))
+            .tip("Copy the path")
+            .on_click(cx.listener(move |this, _, _, cx| {
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string(folder.clone()));
+                this.show_toast("Path copied", cx);
+            }));
+        let changed = changes.filter(|c| c.files > 0).map(|c| {
+            let files = match c.files {
+                1 => "1 file".to_string(),
+                n => format!("{n} files"),
+            };
+            // Lines count tracked files only: a new file alone shows just the count.
+            let added = format!("+{}", c.additions);
+            let removed = format!("−{}", c.deletions);
+            clickable(item("bar-changes"))
+                .when(c.additions + c.deletions > 0, |item| {
+                    item.child(div().text_color(ui.diff_add_text).child(added))
+                        .child(div().text_color(ui.diff_del_text).child(removed))
+                        .child("·")
+                })
+                .child(files)
+                .tip("Review the changes")
+                .on_click(cx.listener(|this, _, window, cx| this.click_git(window, cx)))
+        });
+        div()
+            .size_full()
+            .flex()
+            .items_center()
+            .gap(px(2.))
+            .px(px(6.))
+            .border_t_1()
+            .border_color(ui.line_subtle)
+            .bg(ui.sidebar)
+            .text_size(px(12.))
+            .text_color(ui.fg_muted)
+            .children(branch.map(|branch| {
+                item("bar-branch")
+                    .text_color(ui.fg_secondary)
+                    .child(icon("git-branch", 13., ui.fg_muted))
+                    .child(branch)
+            }))
+            .children(sync.map(|(ahead, behind)| {
+                item("bar-sync")
+                    .child(format!("↑{ahead} ↓{behind}"))
+                    .tip("Commits ahead of and behind the upstream")
+            }))
+            .when(git, |bar| bar.child(sep()))
+            .child(path)
+            .child(div().flex_1())
+            .children(changed)
             .into_any_element()
     }
 

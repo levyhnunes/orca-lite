@@ -7,7 +7,7 @@ use crate::{
     commands::{self, *},
     comments::Comment,
     element,
-    git::{self, CreateWorktreeResult, RepoInfo, WorktreeInfo},
+    git::{self, changes::WorktreeChanges, CreateWorktreeResult, RepoInfo, WorktreeInfo},
     git_panel::{self, GitPanel, PanelEvent},
     git_watcher::{git_probe_non_git_projects, git_sync_watchers, WatchedProjectInput},
     host::{async_runtime, new_id, HostEvent, Services, State},
@@ -35,18 +35,21 @@ use std::{
         atomic::{AtomicUsize, Ordering},
         Arc,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 pub const DEFAULT_FONT_SIZE: f32 = 13.;
 pub const DEFAULT_SIDEBAR: f32 = 256.;
 const SIDEBAR_RANGE: (f32, f32) = (210., 520.);
 const ACTIVITY_BAR: f32 = 48.;
-/// The minimal layout's title bar, its header over the terminal, and the space around the
-/// card that holds the terminal.
+/// The minimal layout's title bar, its row of tabs over the terminal, the bar under the
+/// terminal, and the space around the card that holds both.
 pub const TITLE_BAR: f32 = 40.;
-pub const HEADER: f32 = 106.;
+pub const HEADER: f32 = 46.;
+pub const BAR: f32 = 34.;
 pub const CARD_MARGIN: f32 = 16.;
+/// A worktree's changes are read again after this long, at the next chance.
+const CHANGES_STALE: Duration = Duration::from_secs(2);
 /// Workspaces the back button remembers.
 const HISTORY: usize = 50;
 const TOAST: Duration = Duration::from_millis(3500);
@@ -158,6 +161,7 @@ enum Panes {
         title: Entity<Pane>,
         sidebar: Entity<Pane>,
         header: Entity<Pane>,
+        bar: Entity<Pane>,
     },
 }
 
@@ -186,6 +190,7 @@ impl Panes {
                 title: pane(Workspace::render_minimal_title),
                 sidebar: pane(Workspace::render_minimal_sidebar),
                 header: pane(Workspace::render_minimal_header),
+                bar: pane(Workspace::render_minimal_bar),
             },
         }
     }
@@ -203,6 +208,7 @@ impl Panes {
                 title,
                 sidebar,
                 header,
+                ..
             } => [title, sidebar, header],
         }
     }
@@ -263,6 +269,11 @@ pub struct Workspace {
     focus: FocusHandle,
     window_active: bool,
     spinning: bool,
+    /// What the current worktree has changed, for the minimal layout's bar, and when it
+    /// was read. Read when it is looked at, never on a timer.
+    pub changes: Option<(String, WorktreeChanges)>,
+    changes_read: Option<(String, Instant)>,
+    changes_task: Option<Task<()>>,
     /// The title bar is held down, and moving the mouse will drag the window.
     pub title_pressed: bool,
     saver: Arc<Saver>,
@@ -344,6 +355,9 @@ impl Workspace {
             focus: cx.focus_handle(),
             window_active: window.is_window_active(),
             spinning: false,
+            changes: None,
+            changes_read: None,
+            changes_task: None,
             title_pressed: false,
             saver: Arc::new(Saver::new(&data)),
             saved: String::new(),
@@ -376,6 +390,7 @@ impl Workspace {
             if this.window_active {
                 this.probe_folders();
                 this.spin(cx);
+                this.read_changes(true, cx);
             }
         })
         .detach();
@@ -401,12 +416,24 @@ impl Workspace {
             while let Some(event) = events.next().await {
                 let alive = this.update_in(cx, |this, window, cx| match event {
                     HostEvent::Agent(event) => {
-                        if let Some((_, _, tab)) = this.find_tab(&event.tab_id, cx) {
+                        if let Some((path, _, tab)) = this.find_tab(&event.tab_id, cx) {
                             tab.update(cx, |tab, cx| tab.on_hook(&event, cx));
+                            // Files change while an agent works: read them when it stops,
+                            // not at each tool call.
+                            let stopped = event.status != AgentStatus::Working;
+                            if stopped && path == this.current {
+                                this.read_changes(true, cx);
+                            }
                         }
                     }
                     HostEvent::Repo(news) => {
+                        let ours = this
+                            .current_project()
+                            .is_some_and(|p| p.id == news.project_id);
                         this.apply_repo(&news.project_id, news.repo_info, window, cx);
+                        if ours {
+                            this.read_changes(true, cx);
+                        }
                     }
                 });
                 if alive.is_err() {
@@ -451,6 +478,7 @@ impl Workspace {
         if self.layout != layout {
             self.layout = layout;
             self.panes = Panes::new(layout, cx);
+            self.read_changes(true, cx);
             cx.notify();
         }
     }
@@ -648,7 +676,36 @@ impl Workspace {
     }
 
     /// Applies what is on screen to the tabs (hidden ones never repaint) and to the focus.
+    /// Reads the current worktree's changes in the background, for the minimal layout's
+    /// bar. Without `force`, a recent reading of the same worktree is kept.
+    pub fn read_changes(&mut self, force: bool, cx: &mut Context<Self>) {
+        if self.layout != Layout::Minimal || self.current.is_empty() || !self.is_git() {
+            return;
+        }
+        let path = self.current.clone();
+        let fresh = self
+            .changes_read
+            .as_ref()
+            .is_some_and(|(read, at)| *read == path && at.elapsed() < CHANGES_STALE);
+        if fresh && !force {
+            return;
+        }
+        self.changes_read = Some((path.clone(), Instant::now()));
+        self.changes_task = Some(cx.spawn(async move |this, cx| {
+            let read = git::changes::git_worktree_changes(path.clone()).await;
+            let _ = this.update(cx, |this, cx| {
+                this.changes_task = None;
+                let news = read.ok().map(|changes| (path, changes));
+                if news.is_some() && this.changes != news {
+                    this.changes = news;
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
     fn sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.read_changes(false, cx);
         for (path, space) in &self.spaces {
             for (ix, tab) in space.tabs.iter().enumerate() {
                 let visible = self.git.is_none() && *path == self.current && ix == space.active;
@@ -1621,7 +1678,18 @@ impl Render for Workspace {
                 title,
                 sidebar: explorer,
                 header,
+                bar,
             } => {
+                let content = match opened && !reviewing {
+                    true => div()
+                        .size_full()
+                        .flex()
+                        .flex_col()
+                        .child(div().flex_1().min_h_0().child(content))
+                        .child(bar.clone().cached(row(BAR)))
+                        .into_any_element(),
+                    false => content,
+                };
                 // A rounded card when a workspace is open. Its children paint square
                 // corners, so a small inset keeps them inside the curve.
                 let content = div()

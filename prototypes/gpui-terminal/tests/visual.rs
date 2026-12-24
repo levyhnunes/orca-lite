@@ -843,11 +843,24 @@ mod mac {
         h.shot("vscode-light");
         paint(&mut h, "graphite");
         h.shot("graphite");
+        // The bar under the terminal sums up what the worktree changed.
+        let app = std::path::Path::new(&repo_path).join("app.rs");
+        let before = std::fs::read_to_string(&app).unwrap();
+        std::fs::write(
+            &app,
+            before.replacen("let x1 = 1;\n", "let y = 0;\nlet z = 0;\n", 1),
+        )
+        .unwrap();
         h.cx.update_entity(&h.workspace, |w, cx| w.set_layout(Layout::Minimal, cx));
-        h.pump();
+        h.until("the bar reads the worktree's changes", |w, _| {
+            w.changes.as_ref().is_some_and(|(path, c)| {
+                *path == repo_path && (c.files, c.additions, c.deletions, c.sync) == (1, 2, 1, None)
+            })
+        });
         h.shot("layout-minimal-graphite");
         paint(&mut h, "vscode-dark");
         h.shot("layout-minimal");
+        std::fs::write(&app, before).unwrap();
         h.cx.update_entity(&h.workspace, |w, cx| w.set_layout(Layout::Classic, cx));
         h.pump();
     }

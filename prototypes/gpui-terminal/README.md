@@ -17,9 +17,12 @@ Há dois layouts, com as mesmas funções. A escolha fica em "Color Theme" (Layo
 - Classic (padrão): o visual do app, com barra de título, barra de atividades, explorador, abas
   e barra de status (`chrome.rs` e `sidebar.rs`).
 - Minimal (`minimal.rs`): só a barra de título, com voltar, avançar e a pílula do workspace; o
-  explorador em linhas arredondadas, com os botões no rodapé; e um cabeçalho sobre o terminal com
-  "projeto / branch", "Review", "Finder" e as abas. O terminal fica num cartão, e a revisão ocupa
-  a janela abaixo da barra de título.
+  explorador em linhas arredondadas, com os botões no rodapé; as abas sobre o terminal, com
+  "Review" e "Finder" à direita. O terminal fica num cartão, com uma barra embaixo: branch,
+  ↑/↓ do upstream, a pasta (um clique copia) e +/− com os arquivos alterados (um clique abre a
+  revisão). A barra lê o Git ao trocar de worktree, ao voltar para a janela, quando o agente
+  termina uma vez e quando o repositório muda; nunca por timer. A revisão ocupa a janela abaixo
+  da barra de título.
 
 Só o layout em uso tem painéis montados. Nos dois há o que o app não tem:
 

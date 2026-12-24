@@ -10,7 +10,7 @@ use crate::{
     text_field::{FieldEvent, TextField},
     theme,
     ui::{self, Tip},
-    workspace::{Layout, Workspace, DEFAULT_FONT_SIZE},
+    workspace::{Layout, Workspace, BAR, CARD_MARGIN, DEFAULT_FONT_SIZE},
 };
 use gpui::{
     anchored, deferred, div, prelude::*, px, rgb, Anchor, AnyElement, App, Context, Div, Entity,
@@ -1240,8 +1240,11 @@ impl Workspace {
         Some(
             div()
                 .absolute()
-                .bottom_3()
-                .right_3()
+                .map(|toast| match self.layout {
+                    // Above the bar under the terminal, which it would hide.
+                    Layout::Minimal => toast.bottom(px(CARD_MARGIN + BAR + 12.)).right(px(28.)),
+                    Layout::Classic => toast.bottom_3().right_3(),
+                })
                 .flex()
                 .items_center()
                 .gap_2()
