@@ -5,6 +5,8 @@ import { WebglAddon } from "@xterm/addon-webgl";
 import { AgentSessionTracker } from "./agentSignals";
 import { IS_MAC } from "./shortcuts";
 import {
+  messagingRemoveTabs,
+  messagingSetTabTitle,
   openExternalUrl,
   ptyKill,
   ptyResize,
@@ -244,6 +246,10 @@ export type AgentStateChangeCallback = (
 interface TerminalSession {
   tabId: string;
   workspacePath: string;
+  /** Tab title, sent with each PTY spawn so agents can address the tab by name. */
+  title: string;
+  /** Typed into the first shell only (e.g. `grok\r` for an agent opened by a message). */
+  initialInput: string | null;
   ptyId: string | null;
   hostEl: HTMLDivElement;
   term: Terminal;
@@ -348,7 +354,11 @@ class TerminalSessionManager {
     }
   }
 
-  private getOrCreate(tabId: string, workspacePath: string): TerminalSession {
+  private getOrCreate(
+    tabId: string,
+    workspacePath: string,
+    title: string,
+  ): TerminalSession {
     const existing = this.sessions.get(tabId);
     if (existing && !existing.disposed) {
       return existing;
@@ -417,6 +427,8 @@ class TerminalSessionManager {
     const session: TerminalSession = {
       tabId,
       workspacePath,
+      title,
+      initialInput: null,
       ptyId: null,
       hostEl,
       term,
@@ -651,7 +663,18 @@ class TerminalSessionManager {
     const rows = Math.max(session.term.rows || 24, 5);
     session.lastSize = { cols, rows };
 
-    ptySpawn(ptyId, session.tabId, session.workspacePath, cols, rows, (event) => {
+    const initialInput = session.initialInput;
+    session.initialInput = null;
+
+    ptySpawn(
+      ptyId,
+      session.tabId,
+      session.workspacePath,
+      session.title,
+      initialInput,
+      cols,
+      rows,
+      (event) => {
       if (session.disposed || session.ptyId !== ptyId) return;
 
       if (event.kind === "data") {
@@ -682,8 +705,13 @@ class TerminalSessionManager {
     });
   }
 
-  attach(tabId: string, workspacePath: string, mountEl: HTMLElement): void {
-    const session = this.getOrCreate(tabId, workspacePath);
+  attach(
+    tabId: string,
+    workspacePath: string,
+    title: string,
+    mountEl: HTMLElement,
+  ): void {
+    const session = this.getOrCreate(tabId, workspacePath, title);
 
     if (session.hostEl.parentElement !== mountEl) {
       mountEl.replaceChildren(session.hostEl);
@@ -779,11 +807,37 @@ class TerminalSessionManager {
     }
   }
 
+  /**
+   * Starts a tab's shell without showing it, then types `initialInput` into it. Used when
+   * an agent message opens another agent: the xterm stays unopened (no DOM, no WebGL)
+   * until the user views the tab, and `attach` reuses the running PTY.
+   */
+  spawnDetached(
+    tabId: string,
+    workspacePath: string,
+    title: string,
+    initialInput: string,
+  ): void {
+    const session = this.getOrCreate(tabId, workspacePath, title);
+    if (session.ptyId) return;
+    session.initialInput = initialInput;
+    this.spawnPty(session);
+  }
+
+  /** The user renamed a tab: keep the title for the next spawn and tell the messaging hub. */
+  setTitle(tabId: string, title: string): void {
+    const session = this.sessions.get(tabId);
+    if (!session || session.disposed) return;
+    session.title = title;
+    messagingSetTabTitle(tabId, title).catch(() => {});
+  }
+
   async destroy(tabId: string): Promise<void> {
     const session = this.sessions.get(tabId);
     if (!session) return;
 
     this.sessions.delete(tabId);
+    messagingRemoveTabs([tabId]).catch(() => {});
     session.disposed = true;
     session.attached = false;
 

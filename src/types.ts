@@ -157,6 +157,16 @@ export interface WorkspaceAgentSummary {
   message?: string;
 }
 
+/** Rust asks to open an agent in a new background tab for an `orca-lite-msg send`. */
+export interface AgentLaunchRequest {
+  tabId: string;
+  workspacePath: string;
+  agentName: string;
+  title: string;
+  command: string;
+  sender: string;
+}
+
 export interface AgentHookEvent {
   tabId: string;
   ptyId?: string;

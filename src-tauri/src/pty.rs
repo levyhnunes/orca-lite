@@ -1,4 +1,5 @@
 use crate::agent_hooks::AgentHookServer;
+use crate::messaging::MessagingHub;
 use portable_pty::{native_pty_system, ChildKiller, CommandBuilder, MasterPty, PtySize};
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -100,6 +101,9 @@ struct PtySession {
     master: Mutex<Box<dyn MasterPty + Send>>,
     writer: Mutex<Box<dyn Write + Send>>,
     killer: Mutex<Box<dyn ChildKiller + Send + Sync>>,
+    /// The tab's shell. When it is the terminal's foreground process, no agent is running.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    shell_pid: Option<u32>,
 }
 
 impl PtySession {
@@ -125,6 +129,38 @@ impl PtyManager {
         self.lock_sessions().get(id).cloned()
     }
 
+    /// Writes a message into a PTY only while a program other than the shell (the agent)
+    /// owns the terminal's foreground. Blocking: call it from `spawn_blocking`.
+    pub fn write_to_agent(&self, id: &str, data: &[u8]) -> Result<(), String> {
+        // `get_session` clones the Arc and releases the map lock before any syscall.
+        let session = self
+            .get_session(id)
+            .ok_or_else(|| "terminal is closed".to_string())?;
+
+        #[cfg(unix)]
+        {
+            let foreground = session
+                .master
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .process_group_leader();
+            match (foreground, session.shell_pid) {
+                (Some(fg), Some(shell)) if i64::from(fg) != i64::from(shell) => {}
+                (Some(_), Some(_)) => return Err("the shell, not an agent, is in the foreground".into()),
+                _ => return Err("cannot tell which program is in the foreground".into()),
+            }
+        }
+
+        let mut writer = session
+            .writer
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        writer
+            .write_all(data)
+            .and_then(|()| writer.flush())
+            .map_err(|e| format!("Failed to write to PTY: {e}"))
+    }
+
     pub fn kill_all(&self) {
         let drained: Vec<Arc<PtySession>> = self
             .lock_sessions()
@@ -134,6 +170,16 @@ impl PtyManager {
         for session in drained {
             session.kill();
         }
+    }
+}
+
+/// `dir` first, then `current`, without an empty entry (which would mean the cwd).
+#[cfg(unix)]
+fn prepend_path(dir: &str, current: &str) -> String {
+    if current.is_empty() {
+        dir.to_string()
+    } else {
+        format!("{dir}:{current}")
     }
 }
 
@@ -165,12 +211,17 @@ pub async fn pty_spawn(
     id: String,
     tab_id: String,
     cwd: String,
+    title: Option<String>,
+    initial_input: Option<String>,
     cols: u16,
     rows: u16,
     on_event: Channel<InvokeResponseBody>,
     manager: State<'_, PtyManager>,
     hook_server: State<'_, AgentHookServer>,
+    messaging: State<'_, MessagingHub>,
 ) -> Result<(), String> {
+    // A new shell in this tab: any agent that ran there before is gone.
+    messaging.register_pty(&tab_id, &id, &cwd, title.as_deref());
     let sessions_map = Arc::clone(&manager.sessions);
     let hook_env = hook_server.is_enabled().then(|| {
         (
@@ -216,6 +267,16 @@ pub async fn pty_spawn(
             cmd.env("ORCA_LITE_HOOK_URL", hook_url);
             cmd.env("ORCA_LITE_HOOK_TOKEN", hook_token);
             cmd.env("ORCA_LITE_HOOK_SCRIPT", hook_script);
+            // `orca-lite-msg` lives next to the hook script (Unix only, like the script).
+            #[cfg(unix)]
+            if let Some(dir) = std::path::Path::new(hook_script).parent() {
+                let current = std::env::var("PATH").unwrap_or_default();
+                cmd.env("PATH", prepend_path(&dir.to_string_lossy(), &current));
+                cmd.env(
+                    "ORCA_LITE_MSG",
+                    dir.join(crate::agent_hooks::MSG_SCRIPT_FILENAME),
+                );
+            }
         }
         if std::env::var("LANG").is_err() {
             cmd.env("LANG", "en_US.UTF-8");
@@ -230,19 +291,28 @@ pub async fn pty_spawn(
         drop(pair.slave);
 
         let killer = child.clone_killer();
+        let shell_pid = child.process_id();
         let mut reader = pair
             .master
             .try_clone_reader()
             .map_err(|e| format!("Failed to clone PTY reader: {e}"))?;
-        let writer = pair
+        let mut writer = pair
             .master
             .take_writer()
             .map_err(|e| format!("Failed to take PTY writer: {e}"))?;
+        // e.g. `grok\r` for a tab opened by `orca-lite-msg send`: the TTY buffers it until
+        // the login shell reads its first line.
+        if let Some(input) = initial_input.as_deref().filter(|s| !s.is_empty()) {
+            let _ = writer
+                .write_all(input.as_bytes())
+                .and_then(|()| writer.flush());
+        }
 
         let session = Arc::new(PtySession {
             master: Mutex::new(pair.master),
             writer: Mutex::new(writer),
             killer: Mutex::new(killer),
+            shell_pid,
         });
 
         let previous = sessions_map
@@ -398,6 +468,13 @@ pub async fn pty_kill(id: String, manager: State<'_, PtyManager>) -> Result<(), 
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    #[test]
+    fn prepend_path_never_adds_an_empty_entry() {
+        assert_eq!(super::prepend_path("/a b/hooks", "/usr/bin:/bin"), "/a b/hooks:/usr/bin:/bin");
+        assert_eq!(super::prepend_path("/a b/hooks", ""), "/a b/hooks");
+    }
+
     use super::*;
 
     #[test]

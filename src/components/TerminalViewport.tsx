@@ -17,7 +17,9 @@ export const TerminalViewport = memo(function TerminalViewport({
     const mountEl = mountRef.current;
     if (!mountEl) return;
 
-    terminalSessions.attach(tab.id, tab.workspacePath, mountEl);
+    // The title only matters for the first spawn; later renames go through
+    // `terminalSessions.setTitle`, so it is deliberately not a dependency.
+    terminalSessions.attach(tab.id, tab.workspacePath, tab.title, mountEl);
     return () => {
       terminalSessions.detach(tab.id);
     };

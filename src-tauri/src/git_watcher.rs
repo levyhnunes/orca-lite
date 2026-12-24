@@ -727,7 +727,8 @@ mod tests {
 
         let (common_dir, info) =
             probe_non_git_project_sync(&project).expect("should detect initialized repo");
-        let expected_git_dir = std::fs::canonicalize(dir.join(".git")).expect("canonical .git");
+        let expected_git_dir =
+            crate::store::canonicalize_path_clean(&dir.join(".git")).expect("canonical .git");
         assert_eq!(common_dir, expected_git_dir);
         assert!(info.is_git_repo);
 

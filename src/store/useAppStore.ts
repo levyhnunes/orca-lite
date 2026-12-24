@@ -169,6 +169,8 @@ interface AppStore {
   showToast: (message: string) => void;
 
   addProject: (folderPath: string) => Promise<void>;
+  /** Adds the project that owns `workspacePath` without changing the active workspace. */
+  ensureProjectForWorkspace: (workspacePath: string) => Promise<void>;
   removeProject: (projectId: string) => Promise<void>;
   setProjectEmoji: (projectId: string, emoji: string | null) => void;
   toggleProjectCollapsed: (projectId: string) => void;
@@ -193,6 +195,8 @@ interface AppStore {
   cycleVisibleProject: (delta: -1 | 1) => void;
   createTab: (workspacePath: string) => void;
   closeTab: (workspacePath: string, tabId: string) => void;
+  /** Adds a tab without making it active (an agent opened by `orca-lite-msg send`). */
+  addBackgroundTab: (workspacePath: string, tabId: string, title: string) => void;
   renameTab: (workspacePath: string, tabId: string, title: string) => void;
   restartTab: (workspacePath: string, tabId: string) => void;
   markTabExited: (
@@ -282,6 +286,56 @@ function revealInFilter(filterIds: string[], projectId: string): string[] {
   return filterIds.length === 0 || filterIds.includes(projectId)
     ? filterIds
     : [...filterIds, projectId];
+}
+
+function renameKeys<T>(
+  record: Record<string, T>,
+  renames: ReadonlyMap<string, string>,
+): Record<string, T> {
+  if (renames.size === 0) return record;
+  const next = { ...record };
+  for (const [from, to] of renames) {
+    if (from === to || !Object.prototype.hasOwnProperty.call(next, from)) continue;
+    next[to] = next[from];
+    delete next[from];
+  }
+  return next;
+}
+
+/** Branch, or detached commit, identifies a worktree across a path change. */
+function worktreeIdentityKey(worktree: WorktreeInfo): string | null {
+  if (worktree.branch) return `branch:${worktree.branch}`;
+  if (worktree.isDetached && worktree.head) return `detached:${worktree.head}`;
+  return null;
+}
+
+function pairMovedWorktrees(
+  removed: WorktreeInfo[],
+  added: WorktreeInfo[],
+): { from: WorktreeInfo; to: WorktreeInfo }[] {
+  const addedByKey = new Map<string, WorktreeInfo[]>();
+  for (const worktree of added) {
+    const key = worktreeIdentityKey(worktree);
+    if (!key) continue;
+    const list = addedByKey.get(key) ?? [];
+    list.push(worktree);
+    addedByKey.set(key, list);
+  }
+
+  const pairs: { from: WorktreeInfo; to: WorktreeInfo }[] = [];
+  const used = new Set<string>();
+  for (const old of removed) {
+    const key = worktreeIdentityKey(old);
+    if (!key) continue;
+    if (removed.filter((worktree) => worktreeIdentityKey(worktree) === key).length !== 1) {
+      continue;
+    }
+    const matches = (addedByKey.get(key) ?? []).filter((worktree) => !used.has(worktree.path));
+    if (matches.length !== 1) continue;
+    used.add(matches[0].path);
+    pairs.push({ from: old, to: matches[0] });
+  }
+  return pairs;
 }
 
 function collectTabIds(
@@ -651,6 +705,56 @@ export const useAppStore = create<AppStore>((set, get) => ({
     await get().refreshProjectGit(project.id);
   },
 
+  ensureProjectForWorkspace: async (workspacePath: string) => {
+    const reveal = (projectId: string) => {
+      set((state) => ({
+        projectFilterIds: revealInFilter(state.projectFilterIds, projectId),
+      }));
+    };
+
+    const known = findProjectForWorkspace(
+      get().projects,
+      get().repoInfoByProjectId,
+      workspacePath,
+    );
+    if (known) {
+      reveal(known.id);
+      return;
+    }
+
+    let projectPath = workspacePath;
+    try {
+      const info = await gitInspectRepo(workspacePath);
+      const main = info.worktrees.find((wt) => wt.isMain);
+      if (info.isGitRepo && main?.path) projectPath = main.path;
+    } catch (err) {
+      console.error(`Failed to inspect repo ${workspacePath}:`, err);
+    }
+
+    const canonical =
+      (await canonicalizeDirectory(projectPath)) ??
+      projectPath.replace(/[\\/]+$/, "");
+    const existing = get().projects.find((p) => p.path === canonical);
+    if (existing) {
+      reveal(existing.id);
+      if (!get().repoInfoByProjectId[existing.id]) {
+        await get().refreshProjectGit(existing.id);
+      }
+      return;
+    }
+
+    const project: Project = {
+      id: `proj_${crypto.randomUUID()}`,
+      name: baseName(canonical),
+      path: canonical,
+    };
+    set((state) => ({
+      projects: [...state.projects, project],
+      projectFilterIds: revealInFilter(state.projectFilterIds, project.id),
+    }));
+    await get().refreshProjectGit(project.id);
+  },
+
   removeProject: async (projectId: string) => {
     const state = get();
     const project = state.projects.find((p) => p.id === projectId);
@@ -771,17 +875,22 @@ export const useAppStore = create<AppStore>((set, get) => ({
     const prevInfo = before.repoInfoByProjectId[projectId];
     if (areRepoInfosEqual(prevInfo, repoInfo)) return;
 
-    const prevLinked = (prevInfo?.worktrees ?? []).filter(
-      (wt) => !wt.isMain && wt.path !== project.path,
-    );
-    const nextPaths = new Set(
-      repoInfo.isGitRepo ? repoInfo.worktrees.map((wt) => wt.path) : [],
-    );
-    const removedWorktrees = prevLinked.filter(
-      (wt) => !nextPaths.has(wt.path) && !removingWorktreePaths.has(wt.path),
+    const linked = (worktrees: WorktreeInfo[]) =>
+      worktrees.filter((wt) => !wt.isMain && wt.path !== project.path);
+    const prevLinked = linked(prevInfo?.worktrees ?? []);
+    const nextLinked = repoInfo.isGitRepo ? linked(repoInfo.worktrees) : [];
+    const nextPaths = new Set(nextLinked.map((wt) => wt.path));
+    const prevPaths = new Set(prevLinked.map((wt) => wt.path));
+    const disappeared = prevLinked.filter((wt) => !nextPaths.has(wt.path));
+    const appeared = nextLinked.filter((wt) => !prevPaths.has(wt.path));
+    const moves = pairMovedWorktrees(disappeared, appeared);
+    const movedFrom = new Set(moves.map((move) => move.from.path));
+    const pathRenames = new Map(moves.map((move) => [move.from.path, move.to.path]));
+    const removedWorktrees = disappeared.filter(
+      (wt) => !movedFrom.has(wt.path) && !removingWorktreePaths.has(wt.path),
     );
 
-    if (removedWorktrees.length === 0) {
+    if (removedWorktrees.length === 0 && moves.length === 0) {
       set((current) => {
         if (!current.projects.some((p) => p.id === projectId)) return current;
         if (areRepoInfosEqual(current.repoInfoByProjectId[projectId], repoInfo)) {
@@ -813,9 +922,12 @@ export const useAppStore = create<AppStore>((set, get) => ({
 
       const currentTabIds = collectTabIds(current.tabsByWorkspace, removedPaths);
       const allRemovedTabIds = new Set([...removedTabIds, ...currentTabIds]);
-      const nextTabsByWorkspace = omitKeys(current.tabsByWorkspace, removedPaths);
+      const nextTabsByWorkspace = omitKeys(
+        renameKeys(current.tabsByWorkspace, pathRenames),
+        removedPaths,
+      );
       const nextActiveTabByWorkspace = omitKeys(
-        current.activeTabByWorkspace,
+        renameKeys(current.activeTabByWorkspace, pathRenames),
         removedPaths,
       );
       const nextAgentStateByTabId = omitKeys(
@@ -823,15 +935,23 @@ export const useAppStore = create<AppStore>((set, get) => ({
         allRemovedTabIds,
       );
       const nextAgentSummaryByWorkspace = omitKeys(
-        current.agentSummaryByWorkspace,
+        renameKeys(current.agentSummaryByWorkspace, pathRenames),
         removedPaths,
       );
 
+      const remembered = current.lastWorkspaceByProjectId[projectId];
+      const remappedRemembered = remembered
+        ? (pathRenames.get(remembered) ?? remembered)
+        : remembered;
       const nextLastWorkspace =
-        current.lastWorkspaceByProjectId[projectId] &&
-        removedPathsSet.has(current.lastWorkspaceByProjectId[projectId])
+        remappedRemembered && removedPathsSet.has(remappedRemembered)
           ? { ...current.lastWorkspaceByProjectId, [projectId]: project.path }
-          : current.lastWorkspaceByProjectId;
+          : remappedRemembered && remappedRemembered !== remembered
+            ? {
+                ...current.lastWorkspaceByProjectId,
+                [projectId]: remappedRemembered,
+              }
+            : current.lastWorkspaceByProjectId;
 
       const base = {
         repoInfoByProjectId: {
@@ -845,13 +965,20 @@ export const useAppStore = create<AppStore>((set, get) => ({
         agentSummaryByWorkspace: nextAgentSummaryByWorkspace,
       };
 
-      if (
-        current.activeWorkspacePath !== null &&
-        removedPathsSet.has(current.activeWorkspacePath)
-      ) {
+      const activePath = current.activeWorkspacePath;
+      const remappedActive = activePath
+        ? (pathRenames.get(activePath) ?? activePath)
+        : activePath;
+      if (remappedActive !== null && removedPathsSet.has(remappedActive)) {
         return {
           ...base,
           ...activateWorkspacePatch(base, project.path),
+        };
+      }
+      if (remappedActive !== null && remappedActive !== activePath) {
+        return {
+          ...base,
+          ...activateWorkspacePatch(base, remappedActive),
         };
       }
 
@@ -1124,6 +1251,26 @@ export const useAppStore = create<AppStore>((set, get) => ({
     });
   },
 
+  addBackgroundTab: (workspacePath: string, tabId: string, title: string) => {
+    set((state) => {
+      const existingTabs = state.tabsByWorkspace[workspacePath] ?? [];
+      if (existingTabs.some((t) => t.id === tabId)) return state;
+      const tab: TerminalTab = {
+        id: tabId,
+        workspacePath,
+        title,
+        status: "running",
+        exitCode: null,
+      };
+      return {
+        tabsByWorkspace: {
+          ...state.tabsByWorkspace,
+          [workspacePath]: [...existingTabs, tab],
+        },
+      };
+    });
+  },
+
   closeTab: (workspacePath: string, tabId: string) => {
     clearTabNotificationCooldown(tabId);
     void terminalSessions.destroy(tabId);
@@ -1158,6 +1305,12 @@ export const useAppStore = create<AppStore>((set, get) => ({
   renameTab: (workspacePath: string, tabId: string, title: string) => {
     const trimmed = title.trim();
     if (!trimmed) return;
+    const current = get().tabsByWorkspace[workspacePath]?.find(
+      (t) => t.id === tabId,
+    );
+    if (current && current.title !== trimmed) {
+      terminalSessions.setTitle(tabId, trimmed);
+    }
     set((state) => {
       const current = state.tabsByWorkspace[workspacePath]?.find(
         (t) => t.id === tabId,

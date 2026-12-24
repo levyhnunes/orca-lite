@@ -247,6 +247,8 @@ export function ptySpawn(
   id: string,
   tabId: string,
   cwd: string,
+  title: string,
+  initialInput: string | null,
   cols: number,
   rows: number,
   onEvent: (event: PtyEvent) => void,
@@ -271,10 +273,22 @@ export function ptySpawn(
     id,
     tabId,
     cwd,
+    title,
+    initialInput,
     cols,
     rows,
     onEvent: channel,
   });
+}
+
+/** Keeps the tab title that agents see in `orca-lite-msg list` in sync. */
+export function messagingSetTabTitle(tabId: string, title: string): Promise<void> {
+  return invoke("messaging_set_tab_title", { tabId, title });
+}
+
+/** Drops closed tabs and their queued agent messages. */
+export function messagingRemoveTabs(tabIds: string[]): Promise<void> {
+  return invoke("messaging_remove_tabs", { tabIds });
 }
 
 export function getAgentIntegrations(): Promise<AgentIntegrationInfo[]> {
