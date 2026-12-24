@@ -50,6 +50,8 @@ pub const BAR: f32 = 34.;
 pub const CARD_MARGIN: f32 = 16.;
 /// A worktree's changes are read again after this long, at the next chance.
 const CHANGES_STALE: Duration = Duration::from_secs(2);
+/// How long the terminal on screen stays quiet before its changes are read.
+const CHANGES_QUIET: Duration = Duration::from_millis(800);
 /// Workspaces the back button remembers.
 const HISTORY: usize = 50;
 const TOAST: Duration = Duration::from_millis(3500);
@@ -274,6 +276,7 @@ pub struct Workspace {
     pub changes: Option<(String, WorktreeChanges)>,
     changes_read: Option<(String, Instant)>,
     changes_task: Option<Task<()>>,
+    changes_quiet: Option<Task<()>>,
     /// The title bar is held down, and moving the mouse will drag the window.
     pub title_pressed: bool,
     saver: Arc<Saver>,
@@ -358,6 +361,7 @@ impl Workspace {
             changes: None,
             changes_read: None,
             changes_task: None,
+            changes_quiet: None,
             title_pressed: false,
             saver: Arc::new(Saver::new(&data)),
             saved: String::new(),
@@ -427,13 +431,7 @@ impl Workspace {
                         }
                     }
                     HostEvent::Repo(news) => {
-                        let ours = this
-                            .current_project()
-                            .is_some_and(|p| p.id == news.project_id);
                         this.apply_repo(&news.project_id, news.repo_info, window, cx);
-                        if ours {
-                            this.read_changes(true, cx);
-                        }
                     }
                 });
                 if alive.is_err() {
@@ -704,6 +702,21 @@ impl Workspace {
         }));
     }
 
+    /// Reads the changes once the terminal on screen has been quiet a moment: a shell
+    /// command, or an editor saving, may have changed files.
+    fn changes_after_output(&mut self, cx: &mut Context<Self>) {
+        if self.layout != Layout::Minimal {
+            return;
+        }
+        self.changes_quiet = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(CHANGES_QUIET).await;
+            let _ = this.update(cx, |this, cx| {
+                this.changes_quiet = None;
+                this.read_changes(true, cx);
+            });
+        }));
+    }
+
     fn sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.read_changes(false, cx);
         for (path, space) in &self.spaces {
@@ -737,9 +750,14 @@ impl Workspace {
             TerminalView::new(path.into(), title.into(), family, font_size, services, cx)
         });
         cx.subscribe_in(&tab, window, |this, tab, event, window, cx| {
-            if let TabEvent::Agent(before) = event {
-                this.announce(tab, before.as_ref(), window, cx);
-                this.spin(cx);
+            match event {
+                // Nothing to draw: a command may have changed files.
+                TabEvent::Output => return this.changes_after_output(cx),
+                TabEvent::Agent(before) => {
+                    this.announce(tab, before.as_ref(), window, cx);
+                    this.spin(cx);
+                }
+                TabEvent::Exited | TabEvent::Restarted => {}
             }
             cx.notify();
         })
@@ -1082,8 +1100,13 @@ impl Workspace {
         let Some(project) = self.project(id).cloned() else {
             return;
         };
+        // The first reading of the repo is what lets the bar read its changes.
+        let ours = self.current_project().is_some_and(|p| p.id == id);
         let before = self.repos.get(id);
         if before == Some(&info) {
+            if ours {
+                self.read_changes(true, cx);
+            }
             return;
         }
         let became_git = info.is_git_repo && before.is_some_and(|before| !before.is_git_repo);
@@ -1115,6 +1138,9 @@ impl Workspace {
         if self.git.is_some() && !self.is_git() {
             self.git = None;
             self.sync(window, cx);
+        }
+        if ours {
+            self.read_changes(true, cx);
         }
         cx.notify();
     }

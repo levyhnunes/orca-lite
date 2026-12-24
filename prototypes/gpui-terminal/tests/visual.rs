@@ -857,6 +857,32 @@ mod mac {
                 *path == repo_path && (c.files, c.additions, c.deletions, c.sync) == (1, 2, 1, None)
             })
         });
+        // A command in the terminal on screen may change files: the bar reads them once it
+        // is quiet.
+        let notes = std::path::Path::new(&repo_path).join("notes.md");
+        std::fs::write(&notes, "a note\n").unwrap();
+        h.cx.simulate_input(h.window, "true");
+        h.cx.simulate_keystrokes(h.window, "enter");
+        // Test time moves only when told to: past the quiet wait, as long as output comes.
+        let reread = |h: &Harness| {
+            h.cx.read(|cx| {
+                let w = h.workspace.read(cx);
+                w.changes.as_ref().is_some_and(|(_, c)| c.files == 2)
+            })
+        };
+        for _ in 0..40 {
+            if reread(&h) {
+                break;
+            }
+            h.cx.advance_clock(Duration::from_millis(300));
+            h.pump();
+        }
+        assert!(
+            reread(&h),
+            "the bar reads them again after the terminal prints"
+        );
+        println!("ok   the bar reads them again after the terminal prints");
+        std::fs::remove_file(&notes).unwrap();
         h.shot("layout-minimal-graphite");
         paint(&mut h, "vscode-dark");
         h.shot("layout-minimal");

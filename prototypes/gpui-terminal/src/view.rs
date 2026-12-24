@@ -24,7 +24,12 @@ use gpui::{
     KeyDownEvent, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
     Point, ScrollEvent, SharedString, Size, Task, UTF16Selection, Window,
 };
-use std::{ops::Range, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    ops::Range,
+    path::PathBuf,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 const BLINK: Duration = Duration::from_millis(530);
 
@@ -93,7 +98,12 @@ pub enum TabEvent {
     Restarted,
     /// Carries the agent's previous state.
     Agent(Option<AgentState>),
+    /// The tab on screen printed something. Sent at most once a second.
+    Output,
 }
+
+/// How often a busy tab on screen says it printed something.
+const OUTPUT_EVERY: Duration = Duration::from_secs(1);
 
 pub struct TerminalView {
     pub id: String,
@@ -118,6 +128,7 @@ pub struct TerminalView {
     selecting: bool,
     wheel: Wheel,
     last_report: Option<(usize, usize)>,
+    output_told: Option<Instant>,
     /// Set once the shell ends, with its code when known.
     pub exit: Option<Option<u32>>,
     error: Option<SharedString>,
@@ -170,6 +181,7 @@ impl TerminalView {
             selecting: false,
             wheel: Wheel::default(),
             last_report: None,
+            output_told: None,
             exit: None,
             error: None,
             _events: None,
@@ -297,6 +309,13 @@ impl TerminalView {
                     // open the wrong URL. The next mouse move finds it again.
                     self.link = None;
                     cx.notify();
+                    if self
+                        .output_told
+                        .is_none_or(|at| at.elapsed() >= OUTPUT_EVERY)
+                    {
+                        self.output_told = Some(Instant::now());
+                        cx.emit(TabEvent::Output);
+                    }
                 }
             }
             SessionEvent::Title(title) => self.track(cx, |agent| agent.on_title(&title)),
