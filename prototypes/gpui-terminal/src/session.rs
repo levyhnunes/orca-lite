@@ -13,7 +13,7 @@ use alacritty_terminal::{
     vte::ansi::{CursorShape, CursorStyle, Processor},
 };
 use futures::channel::mpsc::{unbounded, UnboundedReceiver, UnboundedSender};
-use portable_pty::{native_pty_system, ChildKiller, CommandBuilder, PtySize};
+use portable_pty::{native_pty_system, ChildKiller, CommandBuilder, MasterPty, PtySize};
 use std::{
     io::{Read, Write},
     path::Path,
@@ -120,6 +120,8 @@ pub struct Session {
     pty: mpsc::Sender<PtyMsg>,
     size: Arc<Mutex<GridSize>>,
     killer: Box<dyn ChildKiller + Send + Sync>,
+    master: Shared<Box<dyn MasterPty + Send>>,
+    shell_pid: Option<u32>,
 }
 
 impl Session {
@@ -169,6 +171,7 @@ impl Session {
         drop(pair.slave);
 
         let killer = child.clone_killer();
+        let shell_pid = child.process_id();
         let master = pair.master;
         let mut reader = master
             .try_clone_reader()
@@ -177,6 +180,8 @@ impl Session {
             .take_writer()
             .map_err(|e| format!("Failed to take PTY writer: {e}"))?;
 
+        // Shared with the agent messaging, which asks who is in the foreground.
+        let master: Shared<Box<dyn MasterPty + Send>> = Arc::new(Mutex::new(master));
         let (pty, pty_rx) = mpsc::channel();
         let (events, events_rx) = unbounded();
         let size = Arc::new(Mutex::new(size));
@@ -198,12 +203,13 @@ impl Session {
         let dirty = Arc::new(AtomicBool::new(false));
 
         // PTY writes and resizes may block, so they never run on the UI thread.
+        let resizer = Arc::clone(&master);
         thread::spawn(move || {
             while let Ok(msg) = pty_rx.recv() {
                 let result = match msg {
                     PtyMsg::Input(bytes) => writer.write_all(&bytes).and_then(|()| writer.flush()),
                     PtyMsg::Resize(size) => {
-                        let _ = master.resize(size);
+                        let _ = lock(&resizer).resize(size);
                         Ok(())
                     }
                 };
@@ -252,6 +258,8 @@ impl Session {
                 pty,
                 size,
                 killer,
+                master,
+                shell_pid,
             },
             events_rx,
         ))
@@ -259,6 +267,15 @@ impl Session {
 
     pub fn write(&self, bytes: impl Into<Vec<u8>>) {
         let _ = self.pty.send(PtyMsg::Input(bytes.into()));
+    }
+
+    /// What agent messaging needs to write into this terminal from another thread.
+    pub fn agent_port(&self) -> AgentPort {
+        AgentPort {
+            pty: self.pty.clone(),
+            master: Arc::clone(&self.master),
+            shell_pid: self.shell_pid,
+        }
     }
 
     /// Visible rows as plain text.
@@ -288,6 +305,39 @@ impl Session {
             self.term.lock().resize(size);
             let _ = self.pty.send(PtyMsg::Resize(size.into()));
         }
+    }
+}
+
+type Shared<T> = Arc<Mutex<T>>;
+
+fn lock<T>(shared: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    shared
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// A terminal that agent messages can be written into.
+pub struct AgentPort {
+    pty: mpsc::Sender<PtyMsg>,
+    master: Shared<Box<dyn MasterPty + Send>>,
+    shell_pid: Option<u32>,
+}
+
+impl AgentPort {
+    /// Writes only when a program other than the shell is in the foreground: pasted into
+    /// the shell, a message would run as commands. Same rule as the Tauri app.
+    pub fn write_to_agent(&self, data: &[u8]) -> Result<(), String> {
+        #[cfg(unix)]
+        match (lock(&self.master).process_group_leader(), self.shell_pid) {
+            (Some(fg), Some(shell)) if i64::from(fg) != i64::from(shell) => {}
+            (Some(_), Some(_)) => {
+                return Err("the shell, not an agent, is in the foreground".into())
+            }
+            _ => return Err("cannot tell which program is in the foreground".into()),
+        }
+        self.pty
+            .send(PtyMsg::Input(data.to_vec()))
+            .map_err(|_| "terminal is closed".to_string())
     }
 }
 

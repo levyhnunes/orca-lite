@@ -11,9 +11,11 @@ use crate::{
     git_panel::{self, GitPanel, PanelEvent},
     git_watcher::{git_probe_non_git_projects, git_sync_watchers, WatchedProjectInput},
     host::{async_runtime, new_id, HostEvent, Services, State},
+    messaging::LaunchRequest,
     modals::{AgentHooks, CreateWorktree, EmojiPicker, Modal, RemoveWorktree, Shortcuts, Themes},
     notifications::{self, Cooldown},
     persist::{self, Saver},
+    session::GridSize,
     shortcuts::{self, Keybindings},
     sidebar::SidebarEdge,
     store::{PersistedState, Project},
@@ -430,6 +432,7 @@ impl Workspace {
                             }
                         }
                     }
+                    HostEvent::Launch(launch) => this.launch(launch, window, cx),
                     HostEvent::Repo(news) => {
                         this.apply_repo(&news.project_id, news.repo_info, window, cx);
                     }
@@ -769,6 +772,80 @@ impl Workspace {
         tab
     }
 
+    /// An agent's `orca-lite-msg send` or `open` asked for another agent: adds its project
+    /// if needed and starts it in a new tab, in the background, as the Tauri app does.
+    fn launch(&mut self, launch: LaunchRequest, window: &mut Window, cx: &mut Context<Self>) {
+        let path = launch.workspace_path.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            // A worktree's project is its main checkout.
+            let info = git::git_inspect_repo(path.clone()).await.ok();
+            let main = info
+                .filter(|info| info.is_git_repo)
+                .and_then(|info| info.worktrees.into_iter().find(|w| w.is_main))
+                .map_or(path, |w| w.path);
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.open_launched(launch, main, window, cx)
+            });
+        })
+        .detach();
+    }
+
+    fn open_launched(
+        &mut self,
+        launch: LaunchRequest,
+        main: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let path = launch.workspace_path;
+        if self.owner(&path).is_none() && !self.projects.iter().any(|p| p.path == main) {
+            let project = new_project(main.clone());
+            let id = project.id.clone();
+            self.projects.push(project);
+            self.sync_watchers();
+            self.refresh_project(&id, window, cx);
+        }
+        let owner = self
+            .owner(&path)
+            .or_else(|| self.projects.iter().find(|p| p.path == main));
+        if let Some(id) = owner.map(|p| p.id.clone()) {
+            if !self.filter.is_empty() && !self.filter.contains(&id) {
+                self.filter.push(id);
+            }
+        }
+        // The tab stays in the background: what is on screen keeps the focus.
+        let shown = self.spaces.get(&path).map(|space| space.active);
+        let size = self
+            .active_tab()
+            .and_then(|tab| tab.read(cx).geometry.grid_size());
+        let size = size.unwrap_or(GridSize {
+            cols: 100,
+            rows: 30,
+            cell_width: 8,
+            cell_height: 17,
+        });
+        let title = match launch.title.is_empty() {
+            true => launch.agent_name.to_string(),
+            false => launch.title,
+        };
+        let tab = self.add_tab(&path, window, cx);
+        if let (Some(shown), Some(space)) = (shown, self.spaces.get_mut(&path)) {
+            space.active = shown;
+        }
+        tab.update(cx, |tab, cx| {
+            tab.id = launch.tab_id;
+            tab.title = title.clone().into();
+            tab.prefill = Some(format!("{}\r", launch.command));
+            tab.start(size, cx);
+        });
+        let text = format!(
+            "{title} opened in a new tab for a message from {}.",
+            launch.sender
+        );
+        self.show_toast(text, cx);
+        self.sync(window, cx);
+    }
+
     /// Desktop notification for an agent that needs its user, unless its tab is in view.
     fn announce(
         &mut self,
@@ -939,6 +1016,9 @@ impl Workspace {
         let tab = self.spaces.get(&self.current).map(|s| &s.tabs);
         if let Some(tab) = tab.and_then(|tabs| tabs.get(rename.tab)) {
             if keep && !title.is_empty() {
+                // Agents address each other by tab title.
+                let id = tab.read(cx).id.clone();
+                self.services.hub.set_title(&id, &title);
                 tab.update(cx, |tab, _| tab.title = title.into());
             }
         }

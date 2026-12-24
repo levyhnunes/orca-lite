@@ -277,6 +277,8 @@ mod tests {
             reason: None,
             agent_name: Some("Claude Code".into()),
             message: None,
+            prompt_submitted: false,
+            session_ended: false,
         }
     }
 

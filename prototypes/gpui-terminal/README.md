@@ -45,8 +45,10 @@ Só o layout em uso tem painéis montados. Nos dois há o que o app não tem:
 
 ## O que vem do app Tauri
 
-- `agent_hooks.rs`, `git.rs`, `git_watcher.rs` e `store.rs` são os mesmos arquivos, compilados
-  aqui sem cópia: o `build.rs` só troca o Tauri por `src/host.rs`.
+- `agent_hooks.rs`, `git.rs`, `git_watcher.rs`, `messaging.rs` e `store.rs` são os mesmos
+  arquivos, compilados aqui sem cópia: o `build.rs` só troca o Tauri por `src/host.rs`, que
+  também faz o papel do `PtyManager` para as mensagens entre agentes (`orca-lite-msg`). Um agente
+  aberto por mensagem começa numa aba em segundo plano, como no app.
 - Os temas vêm do `index.css` e do `themes.ts`; os emojis, do `emoji.ts`. Um teste confere os
   ids e as teclas padrão dos atalhos contra o `shortcuts.ts`.
 - A primeira execução parte do `state.json` do app, que nunca é gravado. Daí em diante o

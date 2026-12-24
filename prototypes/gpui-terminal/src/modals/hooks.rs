@@ -42,7 +42,9 @@ impl AgentHooks {
     ) -> Self {
         let server = Arc::clone(&services);
         let found =
-            async_runtime::spawn(async move { get_agent_integrations(State(&server.hooks)).await });
+            async_runtime::spawn(
+                async move { get_agent_integrations(State(&*server.hooks)).await },
+            );
         cx.spawn(async move |this, cx| {
             let found = found.await.unwrap_or_else(|e| Err(e.to_string()));
             let _ = this.update(cx, |this, cx| this.loaded(found, cx));
@@ -90,7 +92,7 @@ impl AgentHooks {
             agent.installed,
         );
         let work = async_runtime::spawn(async move {
-            let server = State(&server.hooks);
+            let server = State(&*server.hooks);
             if installed {
                 uninstall_agent_hook(id, server).await
             } else {

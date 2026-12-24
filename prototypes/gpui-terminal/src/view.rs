@@ -40,7 +40,7 @@ pub struct Geometry {
 }
 
 impl Geometry {
-    fn grid_size(&self) -> Option<GridSize> {
+    pub fn grid_size(&self) -> Option<GridSize> {
         let cols = (self.bounds.size.width / self.cell.width).floor();
         let rows = (self.bounds.size.height / self.cell.height).floor();
         (cols >= 2. && rows >= 2.).then(|| GridSize {
@@ -160,6 +160,14 @@ impl TerminalView {
                 break;
             }
         });
+        // Closed tabs leave the messaging hub, and their PTY can no longer be written to.
+        cx.on_release(|view: &mut Self, _| {
+            view.services.ptys.unregister(&view.pty);
+            view.services
+                .hub
+                .remove_tabs(std::slice::from_ref(&view.id));
+        })
+        .detach();
         Self {
             id: new_id("term"),
             pty: String::new(),
@@ -210,13 +218,30 @@ impl TerminalView {
         if self.exit.is_some() {
             return;
         }
-        self.pty = new_id("pty");
+        self.start(size, cx);
+    }
+
+    /// Spawns the shell. Tabs on screen start at their first paint, at their real size;
+    /// an agent opened for a message starts at once, in the background.
+    pub fn start(&mut self, size: GridSize, cx: &mut Context<Self>) {
+        if self.session.is_some() {
+            return;
+        }
+        let previous = std::mem::replace(&mut self.pty, new_id("pty"));
+        self.services.ptys.unregister(&previous);
         let env = self.services.shell_env(&self.id, &self.pty, &self.cwd);
+        // A new shell in this tab: any agent that ran there before is gone.
+        let cwd = self.cwd.to_string_lossy();
+        let title = Some(self.title.as_ref());
+        self.services
+            .hub
+            .register_pty(&self.id, &self.pty, &cwd, title);
         match Session::spawn(&self.cwd, size, env) {
             Ok((session, mut events)) => {
                 if let Some(command) = self.prefill.take() {
                     session.write(command);
                 }
+                self.services.ptys.register(&self.pty, session.agent_port());
                 self.session = Some(session);
                 self._events = Some(cx.spawn(async move |this, cx| {
                     while let Some(event) = events.next().await {

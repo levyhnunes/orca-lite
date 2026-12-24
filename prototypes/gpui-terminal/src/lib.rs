@@ -36,4 +36,4 @@ macro_rules! shared {
         }
     )*};
 }
-shared! { agent_hooks git git_watcher store }
+shared! { agent_hooks git git_watcher messaging store }

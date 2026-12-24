@@ -1,21 +1,33 @@
-//! What the shared modules of `src-tauri` need from Tauri: folders, events, background tasks.
+//! What the shared modules of `src-tauri` need from Tauri: folders, events, managed state,
+//! background tasks, and the PTYs that agent messages are written into.
 
 use crate::{
     agent_hooks::{AgentHookServer, AgentStatusEvent},
     git_watcher::{GitRepoUpdatedPayload, GitWatcher},
+    messaging::{LaunchRequest, MessagingHub},
+    session::AgentPort,
 };
 use futures::channel::mpsc::{unbounded, UnboundedReceiver, UnboundedSender};
 use std::{
+    collections::HashMap,
     convert::Infallible,
     ops::Deref,
     path::{Path, PathBuf},
-    sync::{Arc, LazyLock},
+    sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError},
 };
 
 /// Something a background module wants the window to know.
 pub enum HostEvent {
     Agent(AgentStatusEvent),
     Repo(GitRepoUpdatedPayload),
+    /// An agent asked for another agent in a new tab.
+    Launch(LaunchRequest),
+}
+
+impl From<&LaunchRequest> for HostEvent {
+    fn from(launch: &LaunchRequest) -> Self {
+        Self::Launch(launch.clone())
+    }
 }
 
 impl From<&AgentStatusEvent> for HostEvent {
@@ -34,6 +46,65 @@ impl From<GitRepoUpdatedPayload> for HostEvent {
 pub struct AppHandle {
     folders: Arc<Folders>,
     events: UnboundedSender<HostEvent>,
+    managed: Arc<Managed>,
+}
+
+/// What Tauri would keep with `manage`.
+#[derive(Default)]
+struct Managed {
+    hooks: OnceLock<Arc<AgentHookServer>>,
+    hub: Arc<MessagingHub>,
+    ptys: Arc<PtyManager>,
+}
+
+/// Something `AppHandle::state` hands out.
+pub trait ManagedState {
+    fn get(app: &AppHandle) -> Arc<Self>;
+}
+
+impl ManagedState for AgentHookServer {
+    fn get(app: &AppHandle) -> Arc<Self> {
+        Arc::clone(app.managed.hooks.get().expect("hook server started"))
+    }
+}
+
+impl ManagedState for MessagingHub {
+    fn get(app: &AppHandle) -> Arc<Self> {
+        Arc::clone(&app.managed.hub)
+    }
+}
+
+impl ManagedState for PtyManager {
+    fn get(app: &AppHandle) -> Arc<Self> {
+        Arc::clone(&app.managed.ptys)
+    }
+}
+
+/// The terminals that agent messages can be written into, by PTY id.
+#[derive(Default)]
+pub struct PtyManager {
+    ports: Mutex<HashMap<String, Arc<AgentPort>>>,
+}
+
+impl PtyManager {
+    fn ports(&self) -> std::sync::MutexGuard<'_, HashMap<String, Arc<AgentPort>>> {
+        self.ports.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub fn register(&self, pty_id: &str, port: AgentPort) {
+        self.ports().insert(pty_id.to_string(), Arc::new(port));
+    }
+
+    pub fn unregister(&self, pty_id: &str) {
+        self.ports().remove(pty_id);
+    }
+
+    pub fn write_to_agent(&self, pty_id: &str, data: &[u8]) -> Result<(), String> {
+        // The map lock is let go before asking who is in the foreground.
+        let port = self.ports().get(pty_id).cloned();
+        port.ok_or_else(|| "terminal is closed".to_string())?
+            .write_to_agent(data)
+    }
 }
 
 pub struct Folders {
@@ -60,6 +131,10 @@ impl AppHandle {
     #[allow(clippy::result_unit_err)]
     pub fn emit(&self, _name: &str, event: impl Into<HostEvent>) -> Result<(), ()> {
         self.events.unbounded_send(event.into()).map_err(|_| ())
+    }
+
+    pub fn state<T: ManagedState>(&self) -> Arc<T> {
+        T::get(self)
     }
 }
 
@@ -113,8 +188,11 @@ pub mod async_runtime {
 /// Everything that runs behind the window, started once.
 pub struct Services {
     pub app: AppHandle,
-    pub hooks: AgentHookServer,
+    pub hooks: Arc<AgentHookServer>,
     pub watcher: GitWatcher,
+    /// Which agent runs in which tab, for agents that message each other.
+    pub hub: Arc<MessagingHub>,
+    pub ptys: Arc<PtyManager>,
 }
 
 impl Services {
@@ -127,15 +205,19 @@ impl Services {
                 home: home.to_path_buf(),
             }),
             events,
+            managed: Arc::default(),
         };
         // Agent status is optional: terminals work without it.
         let hooks = AgentHookServer::start(&app).unwrap_or_else(|error| {
             eprintln!("Agent status hooks disabled: {error}");
             AgentHookServer::disabled(&app)
         });
+        let hooks = Arc::clone(app.managed.hooks.get_or_init(|| Arc::new(hooks)));
         // `notify` and the coordinator need the runtime's context.
         let watcher = GitWatcher::start(&app);
         let services = Self {
+            hub: app.state(),
+            ptys: app.state(),
             app,
             hooks,
             watcher,
@@ -157,6 +239,19 @@ impl Services {
                 ("ORCA_LITE_HOOK_TOKEN", self.hooks.token().to_string()),
                 ("ORCA_LITE_HOOK_SCRIPT", script.into_owned()),
             ]);
+            // `orca-lite-msg` lives next to the hook script (Unix only, like the script).
+            if let Some(dir) = self.hooks.script_path().parent().filter(|_| cfg!(unix)) {
+                let current = std::env::var("PATH").unwrap_or_default();
+                let path = match current.is_empty() {
+                    true => dir.to_string_lossy().into_owned(),
+                    false => format!("{}:{current}", dir.to_string_lossy()),
+                };
+                let msg = dir.join(crate::agent_hooks::MSG_SCRIPT_FILENAME);
+                env.extend([
+                    ("PATH", path),
+                    ("ORCA_LITE_MSG", msg.to_string_lossy().into_owned()),
+                ]);
+            }
         }
         env
     }
