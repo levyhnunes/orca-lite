@@ -28,33 +28,28 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Setup pnpm
-        uses: pnpm/action-setup@v4
-        with:
-          version: 12
-
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
           node-version: 22
-          cache: pnpm
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
 
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: src-tauri -> target
 
-      - name: Install frontend dependencies
-        run: pnpm install --frozen-lockfile
+      - name: Check formatting
+        run: cargo fmt --check
 
-      - name: Typecheck and build frontend
-        run: pnpm build
+      - name: Lint
+        run: cargo clippy --all-targets -- -D warnings
 
-      - name: Run Rust test suite
-        run: cargo test --manifest-path src-tauri/Cargo.toml
+      # The tests in `tests/` need a Mac with a screen: run them locally.
+      - name: Run Rust unit tests
+        run: cargo test --lib
 
       - name: Run release script tests
         run: node --test .github/scripts/release-version.test.mjs

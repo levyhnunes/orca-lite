@@ -51,16 +51,10 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Setup pnpm
-        uses: pnpm/action-setup@v4
-        with:
-          version: 12
-
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
           node-version: 22
-          cache: pnpm
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -69,17 +63,9 @@ jobs:
 
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: src-tauri -> target
 
-      - name: Install frontend dependencies
-        run: pnpm install --frozen-lockfile
-
-      - name: Verify frontend build
-        run: pnpm build
-
-      - name: Run Rust test suite
-        run: cargo test --manifest-path src-tauri/Cargo.toml
+      - name: Run Rust unit tests
+        run: cargo test --lib
 
       - name: Apply release version to manifests
         env:
@@ -87,13 +73,13 @@ jobs:
         run: node .github/scripts/release-version.mjs apply "$VERSION"
 
       - name: Build unsigned macOS Apple Silicon .dmg
-        run: pnpm tauri build --target aarch64-apple-darwin --bundles dmg
+        run: packaging/macos.sh
 
       - name: Upload macOS .dmg artifact
         uses: actions/upload-artifact@v4
         with:
           name: macos-dmg
-          path: src-tauri/target/aarch64-apple-darwin/release/bundle/dmg/*.dmg
+          path: target/bundle/*.dmg
           if-no-files-found: error
           retention-days: 1
 
@@ -106,16 +92,10 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Setup pnpm
-        uses: pnpm/action-setup@v4
-        with:
-          version: 12
-
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
           node-version: 22
-          cache: pnpm
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -124,17 +104,9 @@ jobs:
 
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: src-tauri -> target
 
-      - name: Install frontend dependencies
-        run: pnpm install --frozen-lockfile
-
-      - name: Verify frontend build
-        run: pnpm build
-
-      - name: Run Rust test suite
-        run: cargo test --manifest-path src-tauri/Cargo.toml
+      - name: Run Rust unit tests
+        run: cargo test --lib
 
       - name: Apply release version to manifests
         env:
@@ -142,13 +114,17 @@ jobs:
         run: node .github/scripts/release-version.mjs apply "$env:VERSION"
 
       - name: Build unsigned Windows x64 .msi
-        run: pnpm tauri build --target x86_64-pc-windows-msvc --bundles msi
+        shell: bash
+        run: |
+          cargo install cargo-packager --version 0.11.8 --locked
+          cargo build --release
+          cargo packager --release
 
       - name: Upload Windows .msi artifact
         uses: actions/upload-artifact@v4
         with:
           name: windows-msi
-          path: src-tauri/target/x86_64-pc-windows-msvc/release/bundle/msi/*.msi
+          path: target/bundle/*.msi
           if-no-files-found: error
           retention-days: 1
 
@@ -209,10 +185,9 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
           node .github/scripts/release-version.mjs apply "$VERSION" --dmg-file "${dmg_files[0]}"
-          cargo update --manifest-path src-tauri/Cargo.toml --workspace --offline \
-            || cargo update --manifest-path src-tauri/Cargo.toml -p orca-lite
+          cargo update --workspace --offline || cargo update -p orca-lite
 
-          git add package.json src-tauri/tauri.conf.json src-tauri/Cargo.toml src-tauri/Cargo.lock Casks/orca-lite.rb
+          git add Cargo.toml Cargo.lock Casks/orca-lite.rb
           git commit -m "chore(release): ${TAG}"
 
           if ! git push origin HEAD:main; then

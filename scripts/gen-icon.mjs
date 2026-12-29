@@ -96,7 +96,7 @@ const png = Buffer.concat([
   chunk("IEND", Buffer.alloc(0)),
 ]);
 
-const outPath = path.resolve("src-tauri/icons/source.png");
+const outPath = path.resolve("assets/app-icon/source.png");
 fs.mkdirSync(path.dirname(outPath), { recursive: true });
 fs.writeFileSync(outPath, png);
 console.log("Generated", outPath);

@@ -1,0 +1,33 @@
+//! Orca Lite: workspaces, terminals and Git worktrees on GPUI. See README.md.
+
+pub mod agent;
+pub mod agent_hooks;
+pub mod boxes;
+pub mod chrome;
+pub mod commands;
+pub mod comments;
+pub mod diff;
+pub mod element;
+pub mod git;
+pub mod git_panel;
+pub mod git_watcher;
+pub mod host;
+pub mod icons;
+pub mod keys;
+pub mod links;
+pub mod messaging;
+pub mod minimal;
+pub mod modals;
+pub mod notifications;
+pub mod osc;
+pub mod persist;
+pub mod session;
+pub mod shortcuts;
+pub mod sidebar;
+pub mod store;
+pub mod text_field;
+pub mod theme;
+pub mod ui;
+pub mod view;
+pub mod wheel;
+pub mod workspace;

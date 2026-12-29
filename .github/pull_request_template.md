@@ -8,8 +8,7 @@
 
 ## Checklist
 
-- [ ] `pnpm build` passes without warnings
-- [ ] `cargo test --manifest-path src-tauri/Cargo.toml` passes
-- [ ] `cargo build --manifest-path src-tauri/Cargo.toml` has no warnings
+- [ ] `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings` pass
+- [ ] `cargo test` passes (on macOS it includes the window tests)
 - [ ] Commits follow [Conventional Commits](https://www.conventionalcommits.org/) (`feat` and `fix` publish a release)
 - [ ] No added background work or slowdown in the terminal

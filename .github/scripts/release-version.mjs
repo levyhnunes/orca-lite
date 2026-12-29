@@ -244,10 +244,8 @@ export function analyzeRepository({ cwd = process.cwd(), beforeSha = "", headRef
     baseVersion = latest.version;
     rangeArgs = [`${latest.tag}..${headRef}`];
   } else {
-    const pkgPath = join(cwd, "package.json");
-    const pkg = JSON.parse(readFileSync(pkgPath, "utf8"));
-    parseSemver(pkg.version);
-    baseVersion = pkg.version;
+    baseVersion = readCargoTomlVersion(readFileSync(join(cwd, "Cargo.toml"), "utf8"));
+    parseSemver(baseVersion);
     if (gitCommitExists(beforeSha, cwd)) {
       rangeArgs = [`${beforeSha}..${headRef}`];
     } else {
@@ -278,39 +276,32 @@ export function analyzeRepository({ cwd = process.cwd(), beforeSha = "", headRef
   };
 }
 
-export function patchJsonVersion(content, version) {
-  parseSemver(version);
-  const hadTrailingNewline = content.endsWith("\n");
-  const parsed = JSON.parse(content);
-  parsed.version = version;
-  return `${JSON.stringify(parsed, null, 2)}${hadTrailingNewline ? "\n" : ""}`;
+const CARGO_VERSION_RE = /^(\s*version\s*=\s*)"([^"]*)"/;
+
+function findPackageVersionLine(lines) {
+  let inPackageSection = false;
+  for (let i = 0; i < lines.length; i += 1) {
+    const trimmed = lines[i].trim();
+    if (/^\[/.test(trimmed)) {
+      inPackageSection = trimmed === "[package]";
+    } else if (inPackageSection && CARGO_VERSION_RE.test(lines[i])) {
+      return i;
+    }
+  }
+  throw new Error("Could not find [package] version field in Cargo.toml");
+}
+
+export function readCargoTomlVersion(content) {
+  const lines = content.split(/\r?\n/);
+  return CARGO_VERSION_RE.exec(lines[findPackageVersionLine(lines)])[2];
 }
 
 export function patchCargoTomlVersion(content, version) {
   parseSemver(version);
   const lineEnding = content.includes("\r\n") ? "\r\n" : "\n";
   const lines = content.split(/\r?\n/);
-
-  let inPackageSection = false;
-  let updated = false;
-
-  for (let i = 0; i < lines.length; i += 1) {
-    const trimmed = lines[i].trim();
-    if (/^\[/.test(trimmed)) {
-      inPackageSection = trimmed === "[package]";
-      continue;
-    }
-    if (inPackageSection && /^version\s*=\s*"[^"]*"/.test(trimmed)) {
-      lines[i] = lines[i].replace(/^(\s*version\s*=\s*)"[^"]*"/, `$1"${version}"`);
-      updated = true;
-      break;
-    }
-  }
-
-  if (!updated) {
-    throw new Error("Could not find [package] version field in Cargo.toml");
-  }
-
+  const index = findPackageVersionLine(lines);
+  lines[index] = lines[index].replace(CARGO_VERSION_RE, `$1"${version}"`);
   return lines.join(lineEnding);
 }
 
@@ -351,27 +342,15 @@ export function patchHomebrewCask(content, { version, sha256 }) {
 export function applyVersion(version, { cwd = process.cwd(), dmgFile = null, dmgSha256 = null } = {}) {
   parseSemver(version);
 
-  const packageJsonPath = join(cwd, "package.json");
-  const tauriConfPath = join(cwd, "src-tauri", "tauri.conf.json");
-  const cargoTomlPath = join(cwd, "src-tauri", "Cargo.toml");
+  const cargoTomlPath = join(cwd, "Cargo.toml");
 
-  writeFileSync(
-    packageJsonPath,
-    patchJsonVersion(readFileSync(packageJsonPath, "utf8"), version),
-    "utf8"
-  );
-  writeFileSync(
-    tauriConfPath,
-    patchJsonVersion(readFileSync(tauriConfPath, "utf8"), version),
-    "utf8"
-  );
   writeFileSync(
     cargoTomlPath,
     patchCargoTomlVersion(readFileSync(cargoTomlPath, "utf8"), version),
     "utf8"
   );
 
-  const files = [packageJsonPath, tauriConfPath, cargoTomlPath];
+  const files = [cargoTomlPath];
 
   if (dmgFile || dmgSha256) {
     const resolvedSha256 = dmgSha256

@@ -7,7 +7,7 @@ Thanks for your interest in improving Orca Lite!
 - **Bugs and small fixes:** open a pull request directly.
 - **New features or larger changes:** open an issue first, so we can agree on the approach before you write the code.
 
-The main goal of this project is **high runtime performance with low resource use** (RAM, CPU, GPU, DOM nodes, and IPC). Changes that add background work or slow down the terminal are unlikely to be accepted, even when they add convenience.
+The main goal of this project is **high runtime performance with low resource use** (RAM, CPU, and GPU). Changes that add background work or slow down the terminal are unlikely to be accepted, even when they add convenience.
 
 ## Set up
 
@@ -16,8 +16,7 @@ Install the [prerequisites](README.md#prerequisites), fork the repository, and t
 ```bash
 git clone https://github.com/<your-username>/orca-lite.git
 cd orca-lite
-pnpm install
-pnpm tauri dev
+cargo run
 ```
 
 [AGENTS.md](AGENTS.md) describes the code layout and the architecture rules to preserve. Read it before changing the terminal, PTY, or agent messaging code. It applies to people as well as coding agents.
@@ -27,12 +26,12 @@ pnpm tauri dev
 Run these commands and make sure they pass without warnings:
 
 ```bash
-pnpm build
-cargo test --manifest-path src-tauri/Cargo.toml
-cargo build --manifest-path src-tauri/Cargo.toml
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test
 ```
 
-Add or update Rust unit tests when you change backend behavior. CI runs the frontend build and the tests on macOS and Windows for every pull request.
+Add or update tests when you change behavior. CI runs the linter and the unit tests on macOS and Windows for every pull request. The tests in `tests/` need a Mac with a screen, so CI skips them: if you change the window or the terminal and have a Mac, run them there.
 
 ## Commit messages
 
