@@ -1,6 +1,6 @@
 [package]
 name = "orca-lite"
-version = "0.2.3"
+version = "0.3.0"
 description = "Lightweight desktop workspace, tabbed terminal, and Git Worktree manager"
 authors = ["levyhnunes"]
 license = "MIT"

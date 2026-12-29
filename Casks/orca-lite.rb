@@ -1,6 +1,6 @@
 cask "orca-lite" do
-  version "0.2.3"
-  sha256 "6718e4f8dfbe89b25a66bd3dd1a36f09fe2ccc68f04ee0105c31d565510630f9"
+  version "0.3.0"
+  sha256 "7b05d17e0e6fb3e374a002d53dd1f6c2d6d9e6860103b8617e0d8d25b6cc726e"
 
   url "https://github.com/levyhnunes/orca-lite/releases/download/v#{version}/Orca.Lite_#{version}_aarch64.dmg"
   name "Orca Lite"
