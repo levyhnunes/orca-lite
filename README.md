@@ -60,6 +60,14 @@ xattr -cr "/Applications/Orca Lite.app"
 1. Download and run the `.msi` installer from the latest release.
 2. If Windows Defender SmartScreen displays a warning, click **More info** and then **Run anyway**.
 
+### Linux (Debian/Ubuntu x64 — `.deb`)
+
+Requires Ubuntu 24.04+ or a distribution with glibc 2.39+. Download the `.deb` from the latest release and install it from the download folder:
+
+```bash
+sudo apt install ./Orca.Lite_*_amd64.deb
+```
+
 ---
 
 ## Keyboard Shortcuts (macOS)
@@ -82,7 +90,7 @@ xattr -cr "/Applications/Orca Lite.app"
 ## Tech Stack & Architecture
 
 ### Backend (Rust + Tauri v2)
-- **Desktop Framework:** [Tauri v2](https://v2.tauri.app/) using the OS native WebView (WKWebView on macOS, WebView2 on Windows) for a much smaller memory footprint than Electron.
+- **Desktop Framework:** [Tauri v2](https://v2.tauri.app/) using the OS native WebView (WKWebView on macOS, WebView2 on Windows, WebKitGTK on Linux) for a much smaller memory footprint than Electron.
 - **Native PTY Emulation:** `portable-pty` with raw binary streaming over `tauri::ipc::Channel` (zero Base64 overhead), adaptive output coalescing (0ms latency when idle, bounded burst batching), per-session locking, and automatic child process cleanup on tab close or app exit.
 - **Git Integration:** Non-blocking `git` CLI wrappers for worktree management (`list`/`add`/`remove`), branch listing, working tree status, commit history, and bounded diffs.
 - **Agent Hook Server:** Local loopback HTTP listener (`tokio`) receiving structured lifecycle events from CLI agent hooks and forwarding them to the UI.
@@ -102,6 +110,7 @@ xattr -cr "/Applications/Orca Lite.app"
 - **Git** available in `PATH`
 - **macOS:** Xcode Command Line Tools (`xcode-select --install`)
 - **Windows:** [Microsoft C++ Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/) and [WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/) (pre-installed on Windows 11)
+- **Linux (Debian/Ubuntu):** `sudo apt install build-essential curl pkg-config libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev libssl-dev`
 
 ---
 
@@ -122,7 +131,7 @@ cargo check --manifest-path src-tauri/Cargo.toml
 
 ---
 
-## Building Installers (`.dmg` and `.exe`)
+## Building Installers (`.dmg`, `.exe`, and `.deb`)
 
 Tauri builds native installers for the operating system on which the build is executed.
 
@@ -164,6 +173,17 @@ pnpm tauri build --bundles nsis
 Generated artifacts:
 - `src-tauri\target\release\bundle\nsis\Orca Lite_0.1.0_x64-setup.exe`
 - `src-tauri\target\release\bundle\msi\Orca Lite_0.1.0_x64_en-US.msi`
+
+### Linux (`.deb`)
+
+Run on Linux:
+
+```bash
+pnpm tauri build --bundles deb
+```
+
+Generated artifact:
+- `src-tauri/target/release/bundle/deb/Orca Lite_0.1.0_amd64.deb`
 
 ---
 

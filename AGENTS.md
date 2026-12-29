@@ -105,7 +105,7 @@ pnpm build
 cargo test --manifest-path src-tauri/Cargo.toml
 cargo check --manifest-path src-tauri/Cargo.toml
 
-# Production bundle (.app / .dmg on macOS; .exe / .msi on Windows)
+# Production bundle (.app / .dmg on macOS; .exe / .msi on Windows; .deb on Linux)
 pnpm tauri build
 ```
 

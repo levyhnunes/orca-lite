@@ -138,7 +138,7 @@ test("determineBump selects highest precedence across multiple commits", () => {
   assert.equal(majorResult.bump, "major");
 });
 
-test("buildReleaseNotes groups commits and includes unsigned macOS and Windows instructions", () => {
+test("buildReleaseNotes groups commits and includes unsigned macOS, Windows, and Linux instructions", () => {
   const { parsedCommits } = determineBump([
     { hash: "111111111", subject: "chore(release): v0.1.0" },
     { hash: "222222222", subject: "feat(cd): add automated releases" },
@@ -162,6 +162,7 @@ test("buildReleaseNotes groups commits and includes unsigned macOS and Windows i
   assert.match(notes, /brew install --cask orca-lite/);
   assert.match(notes, /xattr -cr "\/Applications\/Orca Lite\.app"/);
   assert.match(notes, /Windows Defender SmartScreen/);
+  assert.match(notes, /sudo apt install \.\/Orca\.Lite_0\.2\.0_amd64\.deb/);
 });
 
 test("patchCargoTomlVersion only updates [package] version and preserves dependencies", () => {

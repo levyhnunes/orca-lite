@@ -198,7 +198,13 @@ fn default_shell() -> String {
         std::env::var("SHELL")
             .ok()
             .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| "/bin/zsh".to_string())
+            .unwrap_or_else(|| {
+                if cfg!(target_os = "macos") {
+                    "/bin/zsh".to_string()
+                } else {
+                    "/bin/sh".to_string()
+                }
+            })
     }
     #[cfg(windows)]
     {
