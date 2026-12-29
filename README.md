@@ -164,3 +164,13 @@ pnpm tauri build --bundles nsis
 Generated artifacts:
 - `src-tauri\target\release\bundle\nsis\Orca Lite_0.1.0_x64-setup.exe`
 - `src-tauri\target\release\bundle\msi\Orca Lite_0.1.0_x64_en-US.msi`
+
+---
+
+## Contributing
+
+Pull requests are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md) for setup, checks, and commit message rules.
+
+## License
+
+[MIT](LICENSE)

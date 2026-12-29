@@ -3,6 +3,7 @@ name = "orca-lite"
 version = "0.2.3"
 description = "Lightweight Rust + Tauri workspace & terminal manager with Git Worktree support"
 authors = ["levyhnunes"]
+license = "MIT"
 edition = "2021"
 
 [lib]
