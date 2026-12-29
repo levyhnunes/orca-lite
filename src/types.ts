@@ -1,6 +1,7 @@
 export type ThemeId =
   | "vscode-dark"
   | "vscode-light"
+  | "graphite"
   | "midnight"
   | "obsidian"
   | "nordic"

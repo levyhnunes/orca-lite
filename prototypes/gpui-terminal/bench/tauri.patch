@@ -1,0 +1,84 @@
+--- a/src/main.tsx
++++ b/src/main.tsx
+@@ -8,3 +8,38 @@
+     <App />
+   </React.StrictMode>,
+ );
++
++// --- bench only: mirrors run_bench() in the GPUI prototype ---
++import { useAppStore } from "./store/useAppStore";
++import { invoke } from "@tauri-apps/api/core";
++import { terminalSessions } from "./lib/terminalSessions";
++{
++  const t0 = performance.now();
++  const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
++  const active = () =>
++    [...(terminalSessions as any).sessions.values()].find((s: any) => s.attached)?.term;
++  let frames = 0;
++  const hooked = new WeakSet();
++  setInterval(() => {
++    const term = active();
++    if (term && !hooked.has(term)) {
++      hooked.add(term);
++      term.onRender(() => (frames += 1));
++    }
++    void invoke("bench_log", { line: `frames ${frames} ${document.visibilityState} ${term?.cols}x${term?.rows} webgl=${!!document.querySelector(".xterm canvas")}` });
++  }, 1000);
++  void (async () => {
++    while (!useAppStore.getState().activeWorkspacePath) await sleep(50);
++    const ws = useAppStore.getState().activeWorkspacePath!;
++    for (let i = 1; i < 5; i++) {
++      await sleep(500);
++      useAppStore.getState().createTab(ws);
++    }
++    await sleep(20000 - (performance.now() - t0));
++    while (performance.now() - t0 < 30000) {
++      await sleep(16);
++      active()?.scrollLines(-3);
++    }
++    active()?.scrollToBottom();
++  })();
++}
+--- a/src-tauri/src/lib.rs
++++ b/src-tauri/src/lib.rs
+@@ -29,6 +29,11 @@
+     }
+ }
+ 
++#[tauri::command]
++fn bench_log(line: String) {
++    eprintln!("{line}");
++}
++
+ #[cfg_attr(mobile, tauri::mobile_entry_point)]
+ pub fn run() {
+     tauri::Builder::default()
+@@ -72,6 +77,7 @@
+             agent_hooks::install_agent_hook,
+             agent_hooks::uninstall_agent_hook,
+             open_emoji_picker,
++            bench_log,
+         ])
+         .build(tauri::generate_context!())
+         .expect("error while building tauri application")
+--- a/src-tauri/tauri.conf.json
++++ b/src-tauri/tauri.conf.json
+@@ -21,7 +21,10 @@
+         "resizable": true,
+         "titleBarStyle": "Overlay",
+         "hiddenTitle": true,
+-        "backgroundColor": "#181818"
++        "backgroundColor": "#181818",
++        "alwaysOnTop": true,
++        "visibleOnAllWorkspaces": true,
++        "focus": false
+       }
+     ],
+     "security": {
+@@ -39,4 +42,4 @@
+       "icons/icon.ico"
+     ]
+   }
+-}
++}
+\ No newline at end of file

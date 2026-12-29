@@ -1112,6 +1112,69 @@ fn synthesize_untracked_diff(
     })
 }
 
+/// A worktree's changes in brief. Only the GPUI app reads them so far.
+#[allow(dead_code)]
+pub mod changes {
+    use super::{parse_status_porcelain_z, run_git, spawn_git_task};
+
+    /// What a worktree has changed, for a one-line summary.
+    #[derive(Clone, Debug, Default, PartialEq, Eq)]
+    pub struct WorktreeChanges {
+        /// Changed files, untracked ones included, as the review lists them.
+        pub files: usize,
+        /// Lines added and removed in tracked files, against HEAD.
+        pub additions: u32,
+        pub deletions: u32,
+        /// Commits ahead of and behind the upstream, when the branch has one.
+        pub sync: Option<(u32, u32)>,
+    }
+
+    /// Sums `git diff --numstat`; binary files (`-`) count no lines.
+    pub(super) fn parse_numstat(output: &str) -> (u32, u32) {
+        output.lines().fold((0, 0), |(added, removed), line| {
+            let mut fields = line.split('\t');
+            let mut count = || {
+                fields
+                    .next()
+                    .and_then(|n| n.parse::<u32>().ok())
+                    .unwrap_or(0)
+            };
+            let (a, r) = (count(), count());
+            (added.saturating_add(a), removed.saturating_add(r))
+        })
+    }
+
+    /// Reads `git rev-list --left-right --count HEAD...@{upstream}`: ahead, then behind.
+    pub(super) fn parse_left_right(output: &str) -> Option<(u32, u32)> {
+        let mut counts = output.split_whitespace().map(|n| n.parse::<u32>().ok());
+        Some((counts.next()??, counts.next()??))
+    }
+
+    fn worktree_changes_sync(path: &str) -> Result<WorktreeChanges, String> {
+        let status = run_git(path, &["status", "--porcelain=v1", "-uall", "-z"])?;
+        // No HEAD yet, or no upstream: those parts stay empty.
+        let (additions, deletions) = run_git(path, &["diff", "HEAD", "--numstat"])
+            .map(|out| parse_numstat(&out))
+            .unwrap_or_default();
+        let sync = run_git(
+            path,
+            &["rev-list", "--left-right", "--count", "HEAD...@{upstream}"],
+        )
+        .ok()
+        .and_then(|out| parse_left_right(&out));
+        Ok(WorktreeChanges {
+            files: parse_status_porcelain_z(&status).len(),
+            additions,
+            deletions,
+            sync,
+        })
+    }
+
+    pub async fn git_worktree_changes(path: String) -> Result<WorktreeChanges, String> {
+        spawn_git_task("worktree changes", move || worktree_changes_sync(&path)).await
+    }
+}
+
 #[tauri::command]
 pub async fn git_pending_changes(repo_path: String) -> Result<Vec<GitFileChange>, String> {
     spawn_git_task("pending changes", move || {
@@ -1300,6 +1363,20 @@ pub async fn git_commit_diff(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn numstat_sums_lines_and_skips_binary_files() {
+        let out = "12\t3\tsrc/a.rs\n-\t-\tlogo.png\n0\t7\tsrc/b.rs\n";
+        assert_eq!(changes::parse_numstat(out), (12, 10));
+        assert_eq!(changes::parse_numstat(""), (0, 0));
+    }
+
+    #[test]
+    fn left_right_reads_ahead_then_behind() {
+        assert_eq!(changes::parse_left_right("9\t0\n"), Some((9, 0)));
+        assert_eq!(changes::parse_left_right(""), None);
+        assert_eq!(changes::parse_left_right("fatal"), None);
+    }
+
     use super::*;
     use std::io::Cursor;
 
