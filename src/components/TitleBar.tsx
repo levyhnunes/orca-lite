@@ -1,6 +1,6 @@
 import { memo } from "react";
 import { FolderPlus, PanelLeft, PanelRight } from "lucide-react";
-import { formatTooltip } from "../lib/shortcuts";
+import { formatTooltip, IS_MAC } from "../lib/shortcuts";
 import { useAppStore } from "../store/useAppStore";
 import { ProjectFilterMenu } from "./ProjectFilterMenu";
 
@@ -30,7 +30,9 @@ export const TitleBar = memo(function TitleBar({
   return (
     <header
       data-tauri-drag-region
-      className="flex h-[35px] shrink-0 select-none items-center justify-between gap-2 border-b border-line-subtle bg-titlebar pl-[78px] pr-2"
+      className={`flex h-[35px] shrink-0 select-none items-center justify-between gap-2 border-b border-line-subtle bg-titlebar pr-2 ${
+        IS_MAC ? "pl-[78px]" : "pl-2"
+      }`}
     >
       {/* Left drag spacer balancing right-side layout controls */}
       <div

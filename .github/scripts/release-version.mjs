@@ -171,6 +171,13 @@ export function buildReleaseNotes({ version, parsedCommits, previousTag = null }
     "### Windows (x64 — `.msi`)",
     "1. Run the `.msi` installer.",
     "2. If Windows Defender SmartScreen displays a warning, click **More info** and then **Run anyway**.",
+    "",
+    "### Linux (Debian/Ubuntu x64 — `.deb`)",
+    "Requires Ubuntu 24.04+ or a distribution with glibc 2.39+. From the download folder:",
+    "",
+    "```bash",
+    `sudo apt install ./Orca.Lite_${version}_amd64.deb`,
+    "```",
     ""
   );
 

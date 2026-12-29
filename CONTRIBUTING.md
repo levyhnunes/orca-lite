@@ -32,7 +32,7 @@ cargo test --manifest-path src-tauri/Cargo.toml
 cargo build --manifest-path src-tauri/Cargo.toml
 ```
 
-Add or update Rust unit tests when you change backend behavior. CI runs the frontend build and the tests on macOS and Windows for every pull request.
+Add or update Rust unit tests when you change backend behavior. CI runs the frontend build and the tests on macOS, Windows, and Linux for every pull request.
 
 ## Commit messages
 

@@ -152,12 +152,73 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
+  build-linux:
+    name: Build Linux (x64 .deb)
+    needs: analyze
+    if: needs.analyze.outputs.should_release == 'true'
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev libssl-dev
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 12
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-gnu
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Verify frontend build
+        run: pnpm build
+
+      - name: Run Rust test suite
+        run: cargo test --manifest-path src-tauri/Cargo.toml
+
+      - name: Apply release version to manifests
+        env:
+          VERSION: ${{ needs.analyze.outputs.version }}
+        run: node .github/scripts/release-version.mjs apply "$VERSION"
+
+      - name: Build unsigned Linux x64 .deb
+        run: pnpm tauri build --target x86_64-unknown-linux-gnu --bundles deb
+
+      - name: Upload Linux .deb artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-deb
+          path: src-tauri/target/x86_64-unknown-linux-gnu/release/bundle/deb/*.deb
+          if-no-files-found: error
+          retention-days: 1
+
   publish:
     name: Sync Version & Publish GitHub Release
     needs:
       - analyze
       - build-macos
       - build-windows
+      - build-linux
     if: needs.analyze.outputs.should_release == 'true'
     runs-on: ubuntu-latest
     steps:
@@ -188,6 +249,12 @@ jobs:
           name: windows-msi
           path: release-artifacts
 
+      - name: Download Linux .deb artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: linux-deb
+          path: release-artifacts
+
       - name: Synchronize version manifests, Homebrew Cask, commit, and tag
         env:
           VERSION: ${{ needs.analyze.outputs.version }}
@@ -198,9 +265,10 @@ jobs:
 
           dmg_files=(release-artifacts/*.dmg)
           msi_files=(release-artifacts/*.msi)
+          deb_files=(release-artifacts/*.deb)
 
-          if [ "${#dmg_files[@]}" -ne 1 ] || [ "${#msi_files[@]}" -eq 0 ]; then
-            echo "Expected 1 .dmg and at least 1 .msi release artifact, found:" >&2
+          if [ "${#dmg_files[@]}" -ne 1 ] || [ "${#msi_files[@]}" -eq 0 ] || [ "${#deb_files[@]}" -eq 0 ]; then
+            echo "Expected 1 .dmg and at least 1 .msi and 1 .deb release artifact, found:" >&2
             ls -la release-artifacts >&2
             exit 1
           fi
@@ -239,15 +307,16 @@ jobs:
 
           dmg_files=(release-artifacts/*.dmg)
           msi_files=(release-artifacts/*.msi)
+          deb_files=(release-artifacts/*.deb)
 
-          if [ "${#dmg_files[@]}" -eq 0 ] || [ "${#msi_files[@]}" -eq 0 ]; then
-            echo "Expected both .dmg and .msi release artifacts, found:" >&2
+          if [ "${#dmg_files[@]}" -eq 0 ] || [ "${#msi_files[@]}" -eq 0 ] || [ "${#deb_files[@]}" -eq 0 ]; then
+            echo "Expected .dmg, .msi, and .deb release artifacts, found:" >&2
             ls -la release-artifacts >&2
             exit 1
           fi
 
           node -e 'const fs = require("node:fs"); fs.writeFileSync("release-notes.md", process.env.RELEASE_NOTES || "", "utf8");'
 
-          gh release create "$TAG" "${dmg_files[@]}" "${msi_files[@]}" \
+          gh release create "$TAG" "${dmg_files[@]}" "${msi_files[@]}" "${deb_files[@]}" \
             --title "$TAG" \
             --notes-file release-notes.md
