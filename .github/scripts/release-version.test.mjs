@@ -18,7 +18,7 @@ import {
   parseSemver,
   patchCargoTomlVersion,
   patchHomebrewCask,
-  patchJsonVersion,
+  readCargoTomlVersion,
 } from "./release-version.mjs";
 
 const SCRIPT_PATH = resolve(fileURLToPath(new URL("./release-version.mjs", import.meta.url)));
@@ -29,7 +29,6 @@ function createTempRepo({ version = "0.1.0" } = {}) {
   execFileSync("git", ["config", "user.name", "Test Bot"], { cwd: dir, stdio: "ignore" });
   execFileSync("git", ["config", "user.email", "bot@example.com"], { cwd: dir, stdio: "ignore" });
 
-  mkdirSync(join(dir, "src-tauri"), { recursive: true });
   mkdirSync(join(dir, "Casks"), { recursive: true });
   writeFileSync(
     join(dir, "Casks", "orca-lite.rb"),
@@ -46,17 +45,7 @@ function createTempRepo({ version = "0.1.0" } = {}) {
     "utf8"
   );
   writeFileSync(
-    join(dir, "package.json"),
-    `${JSON.stringify({ name: "orca-lite", version }, null, 2)}\n`,
-    "utf8"
-  );
-  writeFileSync(
-    join(dir, "src-tauri", "tauri.conf.json"),
-    `${JSON.stringify({ productName: "Orca Lite", version }, null, 2)}\n`,
-    "utf8"
-  );
-  writeFileSync(
-    join(dir, "src-tauri", "Cargo.toml"),
+    join(dir, "Cargo.toml"),
     [
       "[package]",
       'name = "orca-lite"',
@@ -172,7 +161,7 @@ test("patchCargoTomlVersion only updates [package] version and preserves depende
     'edition = "2021"',
     "",
     "[build-dependencies]",
-    'tauri-build = { version = "2", features = [] }',
+    'embed-resource = "3"',
     "",
     "[dependencies]",
     'serde = { version = "1", features = ["derive"] }',
@@ -182,18 +171,13 @@ test("patchCargoTomlVersion only updates [package] version and preserves depende
 
   const output = patchCargoTomlVersion(input, "0.2.0");
   assert.match(output, /\[package\]\nname = "orca-lite"\nversion = "0\.2\.0"/);
-  assert.match(output, /tauri-build = \{ version = "2", features = \[\] \}/);
+  assert.match(output, /embed-resource = "3"/);
   assert.match(output, /serde = \{ version = "1", features = \["derive"\] \}/);
   assert.match(output, /\[dependencies\]\nserde = \{ version = "1", features = \["derive"\] \}\nversion = "9\.9\.9"/);
-});
 
-test("patchJsonVersion updates version and preserves trailing newline behavior", () => {
-  const withNewline = '{\n  "name": "orca-lite",\n  "version": "0.1.0"\n}\n';
-  const withoutNewline = '{\n  "name": "orca-lite",\n  "version": "0.1.0"\n}';
-
-  assert.equal(patchJsonVersion(withNewline, "1.2.3").endsWith("\n"), true);
-  assert.equal(patchJsonVersion(withoutNewline, "1.2.3").endsWith("\n"), false);
-  assert.equal(JSON.parse(patchJsonVersion(withNewline, "1.2.3")).version, "1.2.3");
+  assert.equal(readCargoTomlVersion(input), "0.1.0");
+  assert.equal(readCargoTomlVersion(output.replaceAll("\n", "\r\n")), "0.2.0");
+  assert.throws(() => readCargoTomlVersion('[dependencies]\nversion = "1.0.0"\n'), /Could not find/);
 });
 
 test("patchHomebrewCask updates version and sha256 and validates inputs", () => {
@@ -228,12 +212,7 @@ test("applyVersion updates manifests and optionally updates Homebrew Cask from -
   try {
     applyVersion("0.3.1", { cwd: dir });
 
-    assert.equal(JSON.parse(readFileSync(join(dir, "package.json"), "utf8")).version, "0.3.1");
-    assert.equal(
-      JSON.parse(readFileSync(join(dir, "src-tauri", "tauri.conf.json"), "utf8")).version,
-      "0.3.1"
-    );
-    const cargoToml = readFileSync(join(dir, "src-tauri", "Cargo.toml"), "utf8");
+    const cargoToml = readFileSync(join(dir, "Cargo.toml"), "utf8");
     assert.match(cargoToml, /\[package\]\nname = "orca-lite"\nversion = "0\.3\.1"/);
     assert.match(cargoToml, /serde = \{ version = "1"/);
     // Without dmgFile/dmgSha256, Cask stays untouched
@@ -266,7 +245,7 @@ test("analyzeRepository handles initial no-tag baseline, tagged bumps, and non-r
     const firstSha = gitCommit(dir, "chore: initial scaffold");
     gitCommit(dir, "feat: add continuous delivery");
 
-    // No v* tag yet -> starts from package.json (0.1.0) across beforeSha..HEAD
+    // No v* tag yet -> starts from Cargo.toml (0.1.0) across beforeSha..HEAD
     const initial = analyzeRepository({ cwd: dir, beforeSha: firstSha });
     assert.equal(initial.shouldRelease, true);
     assert.equal(initial.previousTag, null);

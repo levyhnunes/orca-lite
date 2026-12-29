@@ -4,31 +4,34 @@ Guidance for coding agents working in this repository.
 
 ## Mission & Core Priority
 
-**Orca Lite** is a lightweight desktop workspace, tabbed terminal, and Git Worktree manager built with **Rust + Tauri v2 + React + xterm.js**.
+**Orca Lite** is a lightweight desktop workspace, tabbed terminal, and Git Worktree manager built with **Rust + GPUI + `alacritty_terminal`**.
 
-The **primary goal** of this project is **extreme runtime performance and low resource footprint** (minimal RAM, CPU, GPU VRAM, DOM nodes, and IPC overhead) while keeping the codebase small and maintainable. Never trade away hot-path performance or introduce redundant background work for convenience.
+The **primary goal** of this project is **extreme runtime performance and low resource footprint** (minimal RAM, CPU, and GPU use) while keeping the codebase small and maintainable. Never trade away hot-path performance or introduce redundant background work for convenience.
 
 ---
 
 ## Tech Stack & Layout
 
-- **Backend (`src-tauri/src/`)**: Rust (edition 2021), Tauri v2, `portable-pty`, `tokio` (`time`), `serde`/`serde_json`, `notify`, `tauri-plugin-dialog`, `tauri-plugin-opener`.
-  - `src-tauri/src/lib.rs` — Tauri builder, plugin registration, `PtyManager` state, clean `kill_all()` on `RunEvent::Exit`.
-  - `src-tauri/src/pty.rs` — `PtyManager`, per-session locking (`Arc<PtySession>`), binary IPC channel streaming, and `CoalesceBuffer` adaptive batching.
-  - `src-tauri/src/git.rs` — `git` CLI wrappers (`git_inspect_repo`, `git_list_branches`, `git_create_worktree`, `git_remove_worktree`) and porcelain worktree parser.
-  - `src-tauri/src/store.rs` — `state.json` persistence in `app_data_dir()` and `canonicalize_directory`.
-  - `src-tauri/src/git_watcher.rs` — `notify`-based watchers (200ms debounce) that push branch/worktree changes to the UI instead of polling Git.
-  - `src-tauri/src/agent_hooks.rs` — Agent status hooks: loopback HTTP hook server (also serving the `/msg/*` routes), the `orca-hook.sh` and `orca-lite-msg` scripts, `AGENT_SPECS` (Claude Code, Codex CLI, Antigravity CLI, Grok CLI) and install/uninstall into each agent's config.
-  - `src-tauri/src/messaging.rs` — `MessagingHub`: tab registry, per-tab message queues, threads and target resolution for agent-to-agent messaging; `dispatch` writes deliveries off the async runtime.
-- **Frontend (`src/`)**: React 19, TypeScript (strict), Vite 6, Tailwind CSS v4, Zustand v5, `@xterm/xterm` (+ `addon-fit`, `addon-web-links`, `addon-webgl`), `lucide-react`.
-  - `src/lib/terminalSessions.ts` — Imperative `TerminalSessionManager` singleton owning all `xterm.js` instances and PTY sessions outside React.
-  - `src/lib/tauri.ts` — Typed Tauri `invoke` wrappers and binary `Channel<ArrayBuffer>` decoder.
-  - `src/lib/shortcuts.ts` — Single source of truth for global `Cmd` keyboard shortcuts.
-  - `src/lib/paths.ts` — Shared path helpers (`baseName`).
-  - `src/lib/agentSignals.ts` / `agentNotifications.ts` — Turn hook events into per-tab agent state and desktop notifications.
-  - `src/store/useAppStore.ts` — Zustand store + single serialized reactive persistence subscription.
-  - `src/components/TerminalViewport.tsx` — Thin React mount point attaching/detaching the single active `TerminalSession`.
-  - `src/components/Sidebar.tsx`, `TabBar.tsx`, `Modal.tsx`, `CreateWorktreeModal.tsx`, `RemoveWorktreeModal.tsx`, `EmptyState.tsx`, `Toast.tsx`, `AgentHooksModal.tsx`, `AgentStatusBadge.tsx`, `GitPanel.tsx`, `GitDiffView.tsx`, and others in `src/components/`.
+A single Rust crate (edition 2021): one native process, no WebView and no IPC. `gpui` and `gpui_platform` are pinned to an exact version, because they break between releases.
+
+- **Window**
+  - `src/main.rs` — Opens the window. Arguments: `[[--claude] <folder>]...`.
+  - `src/workspace.rs` — `Workspace`: the window's state and every action on it.
+  - `src/chrome.rs`, `src/sidebar.rs` — Classic layout: title bar, activity bar, tabs, status bar, explorer. `src/minimal.rs` — Minimal layout. Only the layout in use has panels mounted.
+  - `src/git_panel.rs`, `src/diff.rs`, `src/comments.rs` — Changes, history, full-window review, and review comments for agents.
+  - `src/modals/` — Dialogs, each its own view. `src/ui.rs`, `src/text_field.rs`, `src/icons.rs` — Shared pieces.
+  - `src/theme.rs` — Themes, read from `assets/themes.json`. `src/shortcuts.rs` — Configurable shortcuts. `src/commands.rs` — Fixed commands and the menu bar.
+- **Terminal**
+  - `src/session.rs` — `Session`: one PTY (`portable-pty`) and its grid (`alacritty_terminal`), with a reader and a writer thread.
+  - `src/view.rs` — `TerminalView`: keyboard, IME, mouse, scrolling, selection, links. `src/element.rs` — Paints the visible grid. `src/boxes.rs`, `src/keys.rs`, `src/links.rs`, `src/wheel.rs` — Helpers.
+  - `src/agent.rs`, `src/osc.rs`, `src/notifications.rs` — Per-tab agent state and desktop notifications.
+- **Behind the window**
+  - `src/host.rs` — `Services` and `AppHandle` (folders, events to the window, hook server, messaging hub, `PtyManager`), and `async_runtime`, the single-worker Tokio runtime for background work.
+  - `src/git.rs` — `git` CLI wrappers and porcelain parsers. `src/git_watcher.rs` — `notify`-based watchers (200ms debounce) that push branch/worktree changes instead of polling Git.
+  - `src/agent_hooks.rs` — Agent status hooks: loopback HTTP hook server (also serving the `/msg/*` routes), the `orca-hook.sh` and `orca-lite-msg` scripts, `AGENT_SPECS` (Claude Code, Codex CLI, Antigravity CLI, Grok CLI) and install/uninstall into each agent's config.
+  - `src/messaging.rs` — `MessagingHub`: tab registry, per-tab message queues, threads and target resolution for agent-to-agent messaging; `dispatch` writes deliveries off the async runtime.
+  - `src/store.rs` — Shape of the saved state, and path normalization. `src/persist.rs` — Reads and writes it.
+- **Around the crate:** `packaging/` (macOS script, Windows WiX template and icon), `bench/` (performance runs, macOS), `tests/` (macOS only: they drive a real window).
 
 ---
 
@@ -36,30 +39,27 @@ The **primary goal** of this project is **extreme runtime performance and low re
 
 Preserve these invariants when making changes:
 
-1. **Terminal Lifecycle Lives Outside React (`TerminalSessionManager`)**
-   - `src/lib/terminalSessions.ts` is the sole owner of `Terminal` instances, `FitAddon`, `WebglAddon`, `ResizeObserver`, and PTY lifecycle (`attach`, `detach`, `restart`, `destroy`, `destroyMany`).
-   - `App.tsx` must render **at most 1** `<TerminalViewport>` in the DOM. Inactive tabs are detached (`hostEl.remove()`), never kept mounted with `display: none`.
-   - Every PTY spawn mints a fresh `ptyId` (`pty_<uuid>`); restarting a tab reuses the existing `Terminal` instance without destroying DOM or recreating WebGL.
+1. **PTY Output Never Goes Through the UI Thread**
+   - The reader thread in `session.rs` parses bytes straight into the grid. It wakes the view at most once until the next frame clears `dirty`, so bursts need no batching.
+   - Background tabs keep parsing but never call `cx.notify()`. Only the visible terminal is painted.
+   - PTY writes and resizes can block, so they run on the session's writer thread.
 
-2. **At Most One Active WebGL Context**
-   - `WebglAddon` is attached only when a session is active (`attach`) and disposed immediately on `detach` (with fallback to the default renderer on `onContextLoss` or error). Never allocate WebGL contexts for background tabs.
+2. **Short Locks**
+   - `element.rs` holds the terminal lock only while it copies the visible cells.
+   - `PtyManager` never holds its map lock across a PTY call: clone the `Arc<AgentPort>` first.
 
-3. **Zero-Base64 Binary PTY Streaming & Adaptive Coalescing**
-   - PTY output streams over `tauri::ipc::Channel<InvokeResponseBody>` using raw binary frames:
-     - `0` (`FRAME_DATA`) + raw PTY bytes
-     - `1` (`FRAME_EXIT`) + optional 4-byte little-endian `u32` exit code
-   - `CoalesceBuffer` in `pty.rs` sends immediately (0ms delay) when idle (`>= 16ms`) for crisp typing latency, coalesces bursts up to `4ms` or `64 KB`, and flushes strictly before `FRAME_EXIT` under a single lock to guarantee FIFO ordering.
-   - On the JS side, active tabs flush output on `requestAnimationFrame`; detached background tabs flush on a `120ms` timer and flush immediately on `attach`.
+3. **Nothing Blocks the UI Thread**
+   - Subprocesses and filesystem work run through `host::async_runtime::spawn_blocking` or GPUI's background executor.
 
-4. **Non-Blocking Rust Commands & Per-Session Locking**
-   - All Tauri commands performing subprocesses, filesystem I/O, or PTY syscalls must be `pub async fn` using `tauri::async_runtime::spawn_blocking`.
-   - Never hold `PtyManager.sessions`'s map mutex across blocking PTY `write_all`/`flush`/`resize`/`kill` calls; clone the `Arc<PtySession>` and release the map guard first.
+4. **No Idle Work**
+   - No polling timers. Git state is read when a worktree is selected, when the window gets focus, when an agent finishes, and when the watcher reports a change.
+   - Animations are stepped (the "working" spinner runs at 8 steps per second), because a 60 Hz animation would redraw the window the whole time an agent works.
 
 5. **Single Sources of Truth**
-   - **Global shortcuts:** Defined once in `src/lib/shortcuts.ts` and intercepted once in `App.tsx` via a capture-phase `window` `keydown` listener (disabled when a modal is open or focus is in a non-terminal form control). Never duplicate global shortcut lists inside xterm's `attachCustomKeyEventHandler` or check private xterm CSS classes.
-   - **Persistence:** `state.json` is written exclusively via the single `useAppStore.subscribe` queue in `src/store/useAppStore.ts` (active after `initialized`). Do not scatter imperative `savePersistedState` calls inside store actions.
-   - **Paths & Worktree layout:** Canonicalize directory paths at the Rust boundary (`canonicalize_directory`) so workspace keys match Git's output. The default worktree directory convention (`../<repo>.worktrees/<sanitized_branch>`) is owned by Rust (`git.rs`) and exposed to the UI via `RepoInfo.worktreesDir`.
-   - **Render isolation:** Keep store subscriptions narrow (`useShallow`), isolate ephemeral UI state (like `Toast`), memoize layout components (`Sidebar`, `TabBar`, `TerminalViewport`), and avoid passing unstable inline closures to memoized children.
+   - **Shortcuts:** defined once in `src/shortcuts.rs`. Their ids are saved in users' state: do not rename them.
+   - **Persistence:** `persist::Saver` is the only writer of `state.gpui.json`, and renames the file into place. `state.json` belongs to version 0.2 and earlier: it is only read, on the first run.
+   - **App data folder and identifier:** `dev.arcadesunlabs.orca-lite`, and the MSI `UpgradeCode` in `packaging/windows.wxs`. Changing any of them breaks updates or loses the user's state.
+   - **Paths & worktree layout:** normalize paths with `store::normalize_path_clean` so workspace keys match Git's output. The default worktree directory (`../<repo>.worktrees/<sanitized_branch>`) is owned by `git.rs` and exposed through `RepoInfo`.
 
 6. **Agent Status Comes From Hooks, Not From Parsing the Screen**
    - Each PTY gets `ORCA_LITE_HOOK_URL`, `ORCA_LITE_HOOK_TOKEN`, `ORCA_LITE_TAB_ID` and `ORCA_LITE_PTY_ID`. The agent CLI runs `orca-hook.sh` on its lifecycle events; the script POSTs to the loopback hook server, and `parse_hook_event` maps the event to `idle` / `working` / `waiting` / `done`.
@@ -74,15 +74,15 @@ Preserve these invariants when making changes:
 Agents of different vendors running in Orca Lite tabs (Claude Code, Codex, Antigravity, Grok) can message each other within one project, with no cost while idle. Requirements: `openspec/specs/agent-messaging/spec.md`; design and decisions: `openspec/changes/archive/2026-12-21-agent-messaging/design.md`.
 
 - **Command:** every Orca Lite terminal has `orca-lite-msg` on `PATH` (and its absolute path in `ORCA_LITE_MSG`): `list`, `send --to <tab id | agent name | tab title> <message>`, `open --agent <name> [--cwd <path>] [--command <program and flags>] [--title <name>] [message]`, `reply <message-id> <message>`, `--json`, `-` to read the message from stdin. It is a `sh` + `curl` script written next to `orca-hook.sh`, and it talks to the same loopback server and token (`POST /msg/list|send|open|reply`).
-- **Registry and queues (`messaging.rs`):** Rust keeps, per tab, the PTY, workspace, title, agent and last hook status, plus a queue (max 20) and thread counts (max 10 messages per thread). The title and workspace arrive with `pty_spawn`; renames and closes come from `TerminalSessionManager`. `list` shows agent tabs in every open workspace. `send --to <agent name>` stays inside the sender's git project (main checkout and linked worktrees, `git::project_workspace_paths`) and opens a missing agent there. `send --to` a tab id or title can reach a tab in another project.
+- **Registry and queues (`messaging.rs`):** Rust keeps, per tab, the PTY, workspace, title, agent and last hook status, plus a queue (max 20) and thread counts (max 10 messages per thread). The title and workspace arrive when `TerminalView::start` registers the PTY; renames and closes come from `Workspace`. `list` shows agent tabs in every open workspace. `send --to <agent name>` stays inside the sender's git project (main checkout and linked worktrees, `git::project_workspace_paths`) and opens a missing agent there. `send --to` a tab id or title can reach a tab in another project.
 - **Delivery:** only while the target's hook status is `idle`/`done`; one message per turn end; the target is marked `working` right after a write. Written from Rust as bracketed paste, then Enter about 150 ms later, through `PtyManager::write_to_agent`, which refuses when the tab's shell (not an agent) holds the terminal foreground, so a stale status can never turn a message into shell commands. If the agent does not report the prompt as submitted within 2 s, Enter is written once more. The pause exists because Claude Code can absorb an Enter that arrives in the same write as the paste.
-- **Opening missing agents:** `send --to <agent>` with no such tab in the project registers a *launching* tab in the hub (message queued on it, later sends reuse it) and emits `agent-launch-requested`. `App.tsx` adds the tab without activating it, `TerminalSessionManager.spawnDetached` starts its PTY with `initialInput` (the agent's `AgentLaunch.command` + `\r`) and no DOM/WebGL, and a toast tells the user. Only agents with installed hooks are opened. Claude Code, Codex CLI and Grok CLI get the queued message once `SessionStart` reports idle. Antigravity CLI has no `SessionStart`, so it starts with the message as its first prompt (`FirstMessage::AsInitialPrompt`): the hook server writes it to a `0600` file under `<hooks dir>/messages/` and types `agy -i "$(cat <file> && rm -f <file>)"`, because macOS cuts a line typed before the shell starts at 1024 bytes. `list` names the agents `send` can open. Design: `openspec/changes/archive/2026-12-21-antigravity-launch/design.md`.
+- **Opening missing agents:** `send --to <agent>` with no such tab in the project registers a *launching* tab in the hub (message queued on it, later sends reuse it) and emits `HostEvent::Launch`. `Workspace::launch` adds the tab without activating it and starts its PTY in the background with the agent's command typed in, and a toast tells the user. Only agents with installed hooks are opened. Claude Code, Codex CLI and Grok CLI get the queued message once `SessionStart` reports idle. Antigravity CLI has no `SessionStart`, so it starts with the message as its first prompt (`FirstMessage::AsInitialPrompt`): the hook server writes it to a `0600` file under `<hooks dir>/messages/` and types `agy -i "$(cat <file> && rm -f <file>)"`, because macOS cuts a line typed before the shell starts at 1024 bytes. `list` names the agents `send` can open. Design: `openspec/changes/archive/2026-12-21-antigravity-launch/design.md`.
 - **Opening a chosen session:** `open --agent` always starts a new tab, even when that agent is already open. `--cwd` resolves to the worktree or folder root of any existing directory, including another repository; `--command` may only be a program name and flags (wrappers such as `claude-trilogo --dangerously-skip-permissions`); `--title` names the tab. An optional message is queued like `send`. If that project is not in the sidebar yet, the UI adds it without changing the active workspace.
 - **Skill:** installing an agent's hooks also writes an English `orca-lite` skill (`SKILL_CONTENT` in `agent_hooks.rs`) to the folder where that agent reads user skills: Claude Code `~/.claude/skills` (profiles: `<profile>/skills`), Codex CLI `~/.agents/skills`, Grok CLI `~/.grok/skills`, Antigravity CLI `~/.gemini/config/skills`. App start refreshes it for every config holding Orca Lite hooks; removing the hooks removes it. Only a `SKILL.md` with the "Managed by Orca Lite" line is ever written or deleted, so a user's own `orca-lite` skill is safe. Update the skill whenever `orca-lite-msg` changes.
 - **Safety:** control characters are stripped from bodies and titles; bodies over 64 KB are rejected (`413`), never cut; launch commands reject shell metacharacters; only processes holding the per-launch token (Orca Lite terminals) can send.
 
 Rejected, and why:
-- **Reading replies off the terminal screen:** only xterm (JS side) holds the rendered screen; Rust sees raw ANSI bytes. It would need a VT parser per session in the hot path, or IPC round trips.
+- **Reading replies off the terminal screen:** each agent draws its replies differently and redraws them at will, so there is no reliable way to tell where a reply starts and ends.
 - **MCP server for messaging:** agents only pull from MCP, so an idle agent never notices a new message and still has to be woken through its PTY; stdio MCP also costs one process per agent.
 - **Headless subprocess (`<agent> -p`):** cold start on every message, no shared context, invisible to the user. Fine only for one-off tasks.
 - **A2A protocol:** none of these CLIs speak it natively.
@@ -92,27 +92,28 @@ Rejected, and why:
 ## Commands
 
 ```bash
-# Install dependencies (pnpm v12; allowBuilds for esbuild is in pnpm-workspace.yaml)
-pnpm install
+# Run the app (add --release to judge performance)
+cargo run
 
-# Run desktop app in development
-pnpm tauri dev
+# Unit tests, plus the window tests on macOS
+cargo test
 
-# Typecheck + production frontend build (must succeed with 0 warnings)
-pnpm build
+# Lint and format
+cargo clippy --all-targets -- -D warnings
+cargo fmt
 
-# Rust tests & check
-cargo test --manifest-path src-tauri/Cargo.toml
-cargo check --manifest-path src-tauri/Cargo.toml
+# Release script tests
+node --test .github/scripts/release-version.test.mjs
 
-# Production bundle (.app / .dmg on macOS; .exe / .msi on Windows)
-pnpm tauri build
+# Installers, in target/bundle
+packaging/macos.sh                                      # .app and .dmg
+cargo build --release && cargo packager --release       # .msi (cargo install cargo-packager)
 ```
 
 ---
 
 ## Verification Before Finishing Any Change
 
-1. Run `pnpm build` — confirm TypeScript strict check (`tsc`) and Vite chunk build pass with **0 errors and 0 warnings**.
-2. Run `cargo test --manifest-path src-tauri/Cargo.toml` — confirm all Rust unit tests pass (add/update unit tests for changes to `git.rs` or `pty.rs` coalescing logic).
-3. Run `cargo build --manifest-path src-tauri/Cargo.toml` — confirm clean linking with **0 compiler warnings**.
+1. Run `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings`.
+2. Run `cargo test` — add or update unit tests for the behavior you change. On macOS this also runs `tests/visual.rs` (real shell and vim, drawn off screen; images in `target/visual`) and `tests/window.rs` (opens a window). CI only runs `cargo test --lib`.
+3. Code behind `cfg(unix)` or `cfg(target_os = "macos")` is not even compiled on the other systems: CI checks macOS and Windows, so wait for both.
