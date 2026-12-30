@@ -804,7 +804,7 @@ struct MessageReply {
 /// Serves `orca-lite-msg`: plain text for agents, JSON with `X-Orca-Format: json`.
 /// `hooks_installed` may read the disk, so callers run this on a blocking thread.
 /// A returned delivery is written by the caller through `dispatch`, and a returned
-/// launch is emitted to the frontend.
+/// launch is emitted to the window.
 fn handle_message_request(
     req: &ParsedHttpRequest,
     sender_tab: &str,
@@ -3148,7 +3148,7 @@ mod tests {
         assert_eq!(
             serde_json::to_value(&launch).unwrap()["workspacePath"],
             "/repo",
-            "the frontend reads camelCase fields"
+            "launch fields are serialized in camelCase"
         );
     }
 

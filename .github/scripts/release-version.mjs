@@ -11,14 +11,6 @@ const TAG_RE = /^v(\d+)\.(\d+)\.(\d+)$/;
 const SHA256_RE = /^[a-f0-9]{64}$/i;
 const CONVENTIONAL_HEADER_RE = /^([a-zA-Z0-9_-]+)(?:\(([^)]+)\))?(!)?:\s+(.+)$/;
 const BREAKING_FOOTER_RE = /^BREAKING[ -]CHANGE:\s*/m;
-const ALL_ZERO_SHA_RE = /^0+$/;
-
-const BUMP_RANK = {
-  none: 0,
-  patch: 1,
-  minor: 2,
-  major: 3,
-};
 
 export function parseSemver(version) {
   const match = SEMVER_RE.exec(String(version).trim());
@@ -32,20 +24,18 @@ export function parseSemver(version) {
   };
 }
 
-export function bumpSemver(baseVersion, bump) {
-  const { major, minor, patch } = parseSemver(baseVersion);
-  switch (bump) {
-    case "major":
-      return `${major + 1}.0.0`;
-    case "minor":
-      return `${major}.${minor + 1}.0`;
-    case "patch":
-      return `${major}.${minor}.${patch + 1}`;
-    case "none":
-      return null;
-    default:
-      throw new Error(`Unknown bump level: "${bump}"`);
+export function parseVersionTag(tag) {
+  const match = TAG_RE.exec(String(tag).trim());
+  if (!match) {
+    throw new Error(`Invalid release tag: "${tag}" (expected vMAJOR.MINOR.PATCH)`);
   }
+  return `${match[1]}.${match[2]}.${match[3]}`;
+}
+
+export function compareSemver(a, b) {
+  const left = parseSemver(a);
+  const right = parseSemver(b);
+  return left.major - right.major || left.minor - right.minor || left.patch - right.patch;
 }
 
 export function parseConventionalCommit({ hash = "", subject = "", body = "" }) {
@@ -53,7 +43,6 @@ export function parseConventionalCommit({ hash = "", subject = "", body = "" }) 
   const match = CONVENTIONAL_HEADER_RE.exec(trimmedSubject);
 
   if (!match) {
-    const isBreaking = BREAKING_FOOTER_RE.test(body);
     return {
       hash,
       subject: trimmedSubject,
@@ -61,9 +50,8 @@ export function parseConventionalCommit({ hash = "", subject = "", body = "" }) 
       type: null,
       scope: null,
       description: trimmedSubject,
-      breaking: isBreaking,
+      breaking: BREAKING_FOOTER_RE.test(body),
       isReleaseCommit: false,
-      bump: isBreaking ? "major" : "none",
     };
   }
 
@@ -72,17 +60,6 @@ export function parseConventionalCommit({ hash = "", subject = "", body = "" }) 
   const scope = rawScope ? rawScope.trim() : null;
   const isReleaseCommit = type === "chore" && scope === "release";
   const breaking = !isReleaseCommit && (Boolean(bang) || BREAKING_FOOTER_RE.test(body));
-
-  let bump = "none";
-  if (!isReleaseCommit) {
-    if (breaking) {
-      bump = "major";
-    } else if (type === "feat") {
-      bump = "minor";
-    } else if (type === "fix") {
-      bump = "patch";
-    }
-  }
 
   return {
     hash,
@@ -93,21 +70,7 @@ export function parseConventionalCommit({ hash = "", subject = "", body = "" }) 
     description: description.trim(),
     breaking,
     isReleaseCommit,
-    bump,
   };
-}
-
-export function determineBump(commits) {
-  let highest = "none";
-  const parsedCommits = commits.map(parseConventionalCommit);
-
-  for (const commit of parsedCommits) {
-    if (BUMP_RANK[commit.bump] > BUMP_RANK[highest]) {
-      highest = commit.bump;
-    }
-  }
-
-  return { bump: highest, parsedCommits };
 }
 
 function formatCommitBullet(commit) {
@@ -185,29 +148,16 @@ function runGit(args, cwd) {
   });
 }
 
-function gitCommitExists(sha, cwd) {
-  if (!sha || ALL_ZERO_SHA_RE.test(sha)) return false;
-  try {
-    execFileSync("git", ["cat-file", "-e", `${sha}^{commit}`], {
-      cwd,
-      stdio: "ignore",
-    });
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-export function findLatestVersionTag(cwd, headRef = "HEAD") {
+/** Highest version tag reachable from `tag`, other than `tag` itself. */
+export function findPreviousVersionTag(cwd, tag) {
   const output = runGit(
-    ["tag", "--merged", headRef, "--list", "v[0-9]*.[0-9]*.[0-9]*", "--sort=-v:refname"],
+    ["tag", "--merged", tag, "--list", "v[0-9]*.[0-9]*.[0-9]*", "--sort=-v:refname"],
     cwd
   );
   for (const line of output.split(/\r?\n/)) {
-    const tag = line.trim();
-    const match = TAG_RE.exec(tag);
-    if (match) {
-      return { tag, version: `${match[1]}.${match[2]}.${match[3]}` };
+    const candidate = line.trim();
+    if (candidate !== tag && TAG_RE.test(candidate)) {
+      return candidate;
     }
   }
   return null;
@@ -233,46 +183,24 @@ export function readCommitsInRange(cwd, rangeArgs) {
   return commits;
 }
 
-export function analyzeRepository({ cwd = process.cwd(), beforeSha = "", headRef = "HEAD" } = {}) {
-  const latest = findLatestVersionTag(cwd, headRef);
-  let baseVersion;
-  let previousTag = null;
-  let rangeArgs;
-
-  if (latest) {
-    previousTag = latest.tag;
-    baseVersion = latest.version;
-    rangeArgs = [`${latest.tag}..${headRef}`];
-  } else {
-    baseVersion = readCargoTomlVersion(readFileSync(join(cwd, "Cargo.toml"), "utf8"));
-    parseSemver(baseVersion);
-    if (gitCommitExists(beforeSha, cwd)) {
-      rangeArgs = [`${beforeSha}..${headRef}`];
-    } else {
-      rangeArgs = ["-n", "1", headRef];
-    }
+export function analyzeTag(tag, { cwd = process.cwd() } = {}) {
+  const version = parseVersionTag(tag);
+  const previousTag = findPreviousVersionTag(cwd, tag);
+  if (previousTag && compareSemver(version, parseVersionTag(previousTag)) <= 0) {
+    throw new Error(`Release tag ${tag} must be higher than the previous release, ${previousTag}`);
   }
 
-  const rawCommits = readCommitsInRange(cwd, rangeArgs);
-  const { bump, parsedCommits } = determineBump(rawCommits);
-  const nextVersion = bumpSemver(baseVersion, bump);
-  const shouldRelease = nextVersion !== null;
-
+  const commits = readCommitsInRange(cwd, [previousTag ? `${previousTag}..${tag}` : tag]);
   return {
-    shouldRelease,
-    bump,
-    baseVersion,
+    version,
+    tag,
     previousTag,
-    version: nextVersion,
-    tag: shouldRelease ? `v${nextVersion}` : null,
-    commitCount: rawCommits.length,
-    notes: shouldRelease
-      ? buildReleaseNotes({
-          version: nextVersion,
-          parsedCommits,
-          previousTag,
-        })
-      : "",
+    commitCount: commits.length,
+    notes: buildReleaseNotes({
+      version,
+      parsedCommits: commits.map(parseConventionalCommit),
+      previousTag,
+    }),
   };
 }
 
@@ -415,23 +343,17 @@ function main(argv) {
   const cwd = flags.cwd ? resolve(flags.cwd) : process.cwd();
 
   if (command === "analyze") {
-    const result = analyzeRepository({
-      cwd,
-      beforeSha: typeof flags.before === "string" ? flags.before : "",
-      headRef: typeof flags.head === "string" ? flags.head : "HEAD",
-    });
-
-    if (typeof flags["notes-file"] === "string" && result.shouldRelease) {
-      writeFileSync(resolve(flags["notes-file"]), result.notes, "utf8");
+    const tag = rest[0];
+    if (!tag) {
+      throw new Error(
+        "Usage: release-version.mjs analyze <vMAJOR.MINOR.PATCH> [--cwd <dir>] [--github-output <path>]"
+      );
     }
+    const result = analyzeTag(tag, { cwd });
 
     if (typeof flags["github-output"] === "string") {
       writeGithubOutput(resolve(flags["github-output"]), {
-        should_release: result.shouldRelease ? "true" : "false",
-        bump: result.bump,
-        version: result.version ?? "",
-        tag: result.tag ?? "",
-        previous_tag: result.previousTag ?? "",
+        version: result.version,
         notes: result.notes,
       });
     }
@@ -457,7 +379,7 @@ function main(argv) {
   }
 
   throw new Error(
-    "Usage: release-version.mjs <analyze [--before <sha>] [--head <ref>] [--notes-file <path>] [--github-output <path>] | apply <version> [--dmg-file <path> | --dmg-sha256 <hex>]> [--cwd <dir>]"
+    "Usage: release-version.mjs <analyze <tag> [--github-output <path>] | apply <version> [--dmg-file <path> | --dmg-sha256 <hex>]> [--cwd <dir>]"
   );
 }
 

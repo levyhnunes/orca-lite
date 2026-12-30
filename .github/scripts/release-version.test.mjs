@@ -8,14 +8,14 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 
 import {
-  analyzeRepository,
+  analyzeTag,
   applyVersion,
   buildReleaseNotes,
-  bumpSemver,
+  compareSemver,
   computeFileSha256,
-  determineBump,
   parseConventionalCommit,
   parseSemver,
+  parseVersionTag,
   patchCargoTomlVersion,
   patchHomebrewCask,
   readCargoTomlVersion,
@@ -75,65 +75,51 @@ function gitCommit(cwd, subject, body = "") {
   return execFileSync("git", ["rev-parse", "HEAD"], { cwd, encoding: "utf8" }).trim();
 }
 
-test("parseSemver and bumpSemver enforce strict numeric MAJOR.MINOR.PATCH", () => {
-  assert.deepEqual(parseSemver("0.1.0"), { major: 0, minor: 1, patch: 0 });
-  assert.equal(bumpSemver("0.1.0", "patch"), "0.1.1");
-  assert.equal(bumpSemver("0.1.0", "minor"), "0.2.0");
-  assert.equal(bumpSemver("0.2.1", "major"), "1.0.0");
-  assert.equal(bumpSemver("0.1.0", "none"), null);
+function gitTag(cwd, tag) {
+  execFileSync("git", ["tag", tag], { cwd, stdio: "ignore" });
+}
 
+test("versions and release tags are strict numeric MAJOR.MINOR.PATCH", () => {
+  assert.deepEqual(parseSemver("0.1.0"), { major: 0, minor: 1, patch: 0 });
   assert.throws(() => parseSemver("0.1.0-alpha.1"), /Invalid numeric SemVer/);
   assert.throws(() => parseSemver("v0.1.0"), /Invalid numeric SemVer/);
+
+  assert.equal(parseVersionTag("v0.4.0"), "0.4.0");
+  for (const tag of ["0.4.0", "v0.4", "v0.4.0-beta.1", "vnext"]) {
+    assert.throws(() => parseVersionTag(tag), /Invalid release tag/);
+  }
+
+  assert.ok(compareSemver("0.10.0", "0.9.9") > 0);
+  assert.ok(compareSemver("0.3.1", "1.0.0") < 0);
+  assert.equal(compareSemver("1.2.3", "1.2.3"), 0);
 });
 
-test("parseConventionalCommit classifies feat, fix, breaking, and non-releasable commits", () => {
-  assert.equal(parseConventionalCommit({ subject: "feat: add release workflow" }).bump, "minor");
-  assert.equal(parseConventionalCommit({ subject: "fix(win): quote worktree path" }).bump, "patch");
-  assert.equal(parseConventionalCommit({ subject: "feat!: drop legacy state format" }).bump, "major");
+test("parseConventionalCommit reads type, scope, breaking changes and release commits", () => {
+  const feat = parseConventionalCommit({ subject: "feat(cd): release from tags" });
+  assert.equal(feat.type, "feat");
+  assert.equal(feat.scope, "cd");
+  assert.equal(feat.description, "release from tags");
+  assert.equal(feat.breaking, false);
+
+  assert.equal(parseConventionalCommit({ subject: "feat!: drop legacy state" }).breaking, true);
   assert.equal(
     parseConventionalCommit({
       subject: "refactor(store): migrate schema",
       body: "BREAKING CHANGE: state.json v1 is no longer supported",
-    }).bump,
-    "major"
+    }).breaking,
+    true
   );
-
-  for (const subject of [
-    "chore: update deps",
-    "chore(release): v0.2.0",
-    "docs: clarify README",
-    "ci: cache cargo target",
-    "refactor: tidy parser",
-    "style: format code",
-    "test: add unit tests",
-  ]) {
-    assert.equal(parseConventionalCommit({ subject }).bump, "none", `Expected none for: ${subject}`);
-  }
-});
-
-test("determineBump selects highest precedence across multiple commits", () => {
-  const minorResult = determineBump([
-    { hash: "aaaaaaa", subject: "chore: update docs" },
-    { hash: "bbbbbbb", subject: "fix: handle empty diff" },
-    { hash: "ccccccc", subject: "feat: add branch filter" },
-  ]);
-  assert.equal(minorResult.bump, "minor");
-
-  const majorResult = determineBump([
-    { hash: "aaaaaaa", subject: "fix: minor tweak" },
-    { hash: "bbbbbbb", subject: "feat!: remove old CLI flag" },
-    { hash: "ccccccc", subject: "feat: add search" },
-  ]);
-  assert.equal(majorResult.bump, "major");
+  assert.equal(parseConventionalCommit({ subject: "chore(release): v0.2.0" }).isReleaseCommit, true);
+  assert.equal(parseConventionalCommit({ subject: "Merge pull request #1" }).type, null);
 });
 
 test("buildReleaseNotes groups commits and includes unsigned macOS and Windows instructions", () => {
-  const { parsedCommits } = determineBump([
+  const parsedCommits = [
     { hash: "111111111", subject: "chore(release): v0.1.0" },
     { hash: "222222222", subject: "feat(cd): add automated releases" },
     { hash: "333333333", subject: "fix: resolve Windows path quoting" },
     { hash: "444444444", subject: "docs: add setup notes" },
-  ]);
+  ].map(parseConventionalCommit);
 
   const notes = buildReleaseNotes({
     version: "0.2.0",
@@ -239,61 +225,41 @@ test("applyVersion updates manifests and optionally updates Homebrew Cask from -
   }
 });
 
-test("analyzeRepository handles initial no-tag baseline, tagged bumps, and non-releasable skips", () => {
-  const dir = createTempRepo({ version: "0.1.0" });
+test("analyzeTag takes the version from the tag and the notes from the commits since the last one", () => {
+  const dir = createTempRepo();
   try {
-    const firstSha = gitCommit(dir, "chore: initial scaffold");
-    gitCommit(dir, "feat: add continuous delivery");
+    gitCommit(dir, "feat: first feature");
+    gitTag(dir, "v0.2.0");
+    const first = analyzeTag("v0.2.0", { cwd: dir });
+    assert.equal(first.previousTag, null);
+    assert.equal(first.version, "0.2.0");
+    assert.match(first.notes, /first feature/);
 
-    // No v* tag yet -> starts from Cargo.toml (0.1.0) across beforeSha..HEAD
-    const initial = analyzeRepository({ cwd: dir, beforeSha: firstSha });
-    assert.equal(initial.shouldRelease, true);
-    assert.equal(initial.previousTag, null);
-    assert.equal(initial.baseVersion, "0.1.0");
-    assert.equal(initial.version, "0.2.0");
-    assert.equal(initial.tag, "v0.2.0");
-
-    // Simulate release commit & tag v0.2.0
-    applyVersion("0.2.0", { cwd: dir });
+    // The release commit lands on main after the tag.
     gitCommit(dir, "chore(release): v0.2.0");
-    execFileSync("git", ["tag", "v0.2.0"], { cwd: dir, stdio: "ignore" });
-
-    // Non-releasable commit after tag -> skip release
     gitCommit(dir, "docs: update README");
-    const skipped = analyzeRepository({ cwd: dir });
-    assert.equal(skipped.shouldRelease, false);
-    assert.equal(skipped.previousTag, "v0.2.0");
-    assert.equal(skipped.version, null);
+    gitTag(dir, "v0.10.0");
+    gitCommit(dir, "fix: not released yet");
 
-    // Fix commit after tag -> patch bump 0.2.1
-    gitCommit(dir, "fix: prevent duplicate tab");
-    const patch = analyzeRepository({ cwd: dir });
-    assert.equal(patch.shouldRelease, true);
-    assert.equal(patch.bump, "patch");
-    assert.equal(patch.version, "0.2.1");
-    assert.equal(patch.tag, "v0.2.1");
+    const second = analyzeTag("v0.10.0", { cwd: dir });
+    assert.equal(second.previousTag, "v0.2.0");
+    assert.equal(second.commitCount, 2);
+    assert.match(second.notes, /update README/);
+    assert.doesNotMatch(second.notes, /first feature|not released yet|chore\(release\)/);
 
-    // Breaking commit -> major bump 1.0.0
-    gitCommit(dir, "feat!: new workspace config format");
-    const major = analyzeRepository({ cwd: dir });
-    assert.equal(major.shouldRelease, true);
-    assert.equal(major.bump, "major");
-    assert.equal(major.version, "1.0.0");
-
-    // Verify CLI --github-output and --notes-file flags
     const outFile = join(dir, "github-output.txt");
-    const notesFile = join(dir, "notes.md");
     execFileSync(
       process.execPath,
-      [SCRIPT_PATH, "analyze", "--cwd", dir, "--github-output", outFile, "--notes-file", notesFile],
+      [SCRIPT_PATH, "analyze", "v0.10.0", "--cwd", dir, "--github-output", outFile],
       { encoding: "utf8" }
     );
     const ghOut = readFileSync(outFile, "utf8");
-    assert.match(ghOut, /should_release=true/);
-    assert.match(ghOut, /version=1\.0\.0/);
-    assert.match(ghOut, /tag=v1\.0\.0/);
+    assert.match(ghOut, /^version=0\.10\.0$/m);
     assert.match(ghOut, /notes<<EOF_notes_/);
-    assert.match(readFileSync(notesFile, "utf8"), /## What's Changed in v1\.0\.0/);
+
+    // A version lower than one already released is a typo.
+    gitTag(dir, "v0.9.0");
+    assert.throws(() => analyzeTag("v0.9.0", { cwd: dir }), /must be higher than .* v0\.10\.0/);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

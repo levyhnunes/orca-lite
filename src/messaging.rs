@@ -52,7 +52,7 @@ pub struct Listing {
     pub can_open: Vec<&'static str>,
 }
 
-/// Asks the frontend to open `command` in a new background tab of `workspace`.
+/// Asks the window to open `command` in a new background tab of `workspace`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LaunchRequest {
@@ -518,7 +518,7 @@ impl HubState {
         })
     }
 
-    /// Registers a launching tab and returns what the frontend must open.
+    /// Registers a launching tab and returns what the window must open.
     fn open_agent_tab(
         &mut self,
         sender: &str,
@@ -1373,7 +1373,7 @@ mod tests {
         let second = hub.send("a", "grok", b"and git.rs", &all_hooks).unwrap();
         assert_eq!(second.launch, None);
 
-        // The frontend spawns the tab's PTY: the queue survives, nothing is written yet.
+        // The window spawns the tab's PTY: the queue survives, nothing is written yet.
         hub.register_pty(&launch.tab_id, "pty_new", WS, Some("Grok CLI"));
         let d = hub
             .on_status(

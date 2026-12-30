@@ -12,7 +12,7 @@ context: |
   - No polling timers and no 60 Hz animations.
   - Keep single sources of truth for shortcuts (src/shortcuts.rs), persistence (persist::Saver), and canonical paths/worktree layout (store.rs, git.rs).
   - Target macOS primarily while keeping cross-platform compatibility (Windows/Linux) intact.
-  Changes archived before 2026-12-29 describe the previous Tauri + React app.
+  Changes archived before 2026-12-29, and 2026-12-30-reactive-worktrees, describe the previous Tauri + React app.
 
 rules:
   proposal:

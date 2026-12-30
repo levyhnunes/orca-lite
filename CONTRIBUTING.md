@@ -35,16 +35,21 @@ Add or update tests when you change behavior. CI runs the linter and the unit te
 
 ## Commit messages
 
-Use [Conventional Commits](https://www.conventionalcommits.org/). Merging to `main` can publish a release automatically, and the commit messages decide the version:
-
-| Commit | Release |
-| --- | --- |
-| `fix: ...` | Patch |
-| `feat: ...` | Minor |
-| `feat!: ...`, or a `BREAKING CHANGE:` footer | Major |
-| `docs:`, `chore:`, `ci:`, `refactor:`, `test:`, ... | None |
+Use [Conventional Commits](https://www.conventionalcommits.org/) (`feat`, `fix`, `docs`, ...): the release notes group commits by type.
 
 Do not change version numbers or `Casks/orca-lite.rb`; the release workflow updates them.
+
+## Releases
+
+Merging to `main` does not publish anything. A maintainer publishes a release by pushing a version tag on a commit of `main`:
+
+```bash
+git switch main && git pull
+git tag v0.4.0
+git push origin v0.4.0
+```
+
+The version comes from the tag, and it must be higher than the last release. The workflow tests and builds both installers, commits the new version to `main`, and publishes the GitHub Release.
 
 ## License
 
