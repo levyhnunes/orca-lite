@@ -10,5 +10,5 @@
 
 - [ ] `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings` pass
 - [ ] `cargo test` passes (on macOS it includes the window tests)
-- [ ] Commits follow [Conventional Commits](https://www.conventionalcommits.org/) (`feat` and `fix` publish a release)
+- [ ] Commits follow [Conventional Commits](https://www.conventionalcommits.org/) (release notes are built from them)
 - [ ] No added background work or slowdown in the terminal

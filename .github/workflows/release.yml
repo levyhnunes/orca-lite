@@ -2,25 +2,22 @@ name: Release CD
 
 on:
   push:
-    branches:
-      - main
+    tags:
+      - "v[0-9]+.[0-9]+.[0-9]+"
 
 permissions:
   contents: write
 
 concurrency:
-  group: release-main
+  group: release
   cancel-in-progress: false
 
 jobs:
   analyze:
-    name: Analyze Commits & Version
+    name: Check Tag & Write Notes
     runs-on: ubuntu-latest
     outputs:
-      should_release: ${{ steps.version.outputs.should_release }}
-      bump: ${{ steps.version.outputs.bump }}
       version: ${{ steps.version.outputs.version }}
-      tag: ${{ steps.version.outputs.tag }}
       notes: ${{ steps.version.outputs.notes }}
     steps:
       - name: Checkout repository
@@ -33,19 +30,22 @@ jobs:
         with:
           node-version: 22
 
-      - name: Compute next release version and notes
-        id: version
-        env:
-          BEFORE_SHA: ${{ github.event.before }}
+      - name: Require the tag to be on main
         run: |
-          node .github/scripts/release-version.mjs analyze \
-            --before "$BEFORE_SHA" \
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "Tag $GITHUB_REF_NAME is not on main: merge it before releasing." >&2
+            exit 1
+          fi
+
+      - name: Read version and notes from the tag
+        id: version
+        run: |
+          node .github/scripts/release-version.mjs analyze "$GITHUB_REF_NAME" \
             --github-output "$GITHUB_OUTPUT"
 
   build-macos:
     name: Build macOS (Apple Silicon .dmg)
     needs: analyze
-    if: needs.analyze.outputs.should_release == 'true'
     runs-on: macos-latest
     steps:
       - name: Checkout repository
@@ -86,7 +86,6 @@ jobs:
   build-windows:
     name: Build Windows (x64 .msi)
     needs: analyze
-    if: needs.analyze.outputs.should_release == 'true'
     runs-on: windows-latest
     steps:
       - name: Checkout repository
@@ -134,13 +133,12 @@ jobs:
       - analyze
       - build-macos
       - build-windows
-    if: needs.analyze.outputs.should_release == 'true'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
-          ref: ${{ github.sha }}
+          ref: main
           fetch-depth: 0
           token: ${{ secrets.GITHUB_TOKEN }}
 
@@ -164,10 +162,10 @@ jobs:
           name: windows-msi
           path: release-artifacts
 
-      - name: Synchronize version manifests, Homebrew Cask, commit, and tag
+      - name: Update version manifests and Homebrew Cask on main
         env:
           VERSION: ${{ needs.analyze.outputs.version }}
-          TAG: ${{ needs.analyze.outputs.tag }}
+          TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
           shopt -s nullglob
@@ -188,6 +186,10 @@ jobs:
           cargo update --workspace --offline || cargo update -p orca-lite
 
           git add Cargo.toml Cargo.lock Casks/orca-lite.rb
+          # Nothing changes when this job is run again after pushing.
+          if git diff --cached --quiet; then
+            exit 0
+          fi
           git commit -m "chore(release): ${TAG}"
 
           if ! git push origin HEAD:main; then
@@ -200,13 +202,10 @@ jobs:
             git push origin HEAD:main
           fi
 
-          git tag "$TAG" HEAD
-          git push origin "$TAG"
-
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ needs.analyze.outputs.tag }}
+          TAG: ${{ github.ref_name }}
           RELEASE_NOTES: ${{ needs.analyze.outputs.notes }}
         run: |
           set -euo pipefail
@@ -223,6 +222,6 @@ jobs:
 
           node -e 'const fs = require("node:fs"); fs.writeFileSync("release-notes.md", process.env.RELEASE_NOTES || "", "utf8");'
 
-          gh release create "$TAG" "${dmg_files[@]}" "${msi_files[@]}" \
+          gh release create "$TAG" --verify-tag "${dmg_files[@]}" "${msi_files[@]}" \
             --title "$TAG" \
             --notes-file release-notes.md
