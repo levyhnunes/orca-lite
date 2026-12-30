@@ -9,7 +9,7 @@ Designed for minimal RAM, CPU, and GPU use while running multiple shells and CLI
 ## Features
 
 - **Project & Workspace Management:** Add, filter, and remove project folders from a resizable, collapsible sidebar. Customize projects with per-project emojis, go back and forward between workspaces, and reveal a workspace in the file manager.
-- **Persistent Background Terminal Tabs:** Switch between tabs, projects, and worktrees without killing running shells, dev servers, builds, or CLI agents. Double-click any tab title to rename it, or restart exited sessions in place.
+- **Persistent Background Terminal Tabs:** Switch between tabs, projects, and worktrees without killing running shells, dev servers, builds, or CLI agents. Double-click any tab title to rename it, or restart exited sessions in place. On macOS, shells and agents also keep running when you quit or update the app, and their tabs come back when you reopen it. Closing a tab ends its shell.
 - **Integrated Git Worktrees:** Automatically detects Git repositories, lists existing worktrees, creates new worktrees from any branch (defaulting to `../<repo>.worktrees/<branch>`), and removes worktrees with optional `--force` and local branch deletion.
 - **Git Changes, History & Review:** Inspect pending changes, browse commit history, and read diffs side by side or unified. The full-window review marks each file as reviewed, and drops the mark when the file changes again.
 - **Review Comments for Agents:** Comment on diff lines as in a GitHub pull request, then paste every comment, with its lines, into the agent's tab. Nothing is submitted for you: Enter stays with you.
@@ -82,10 +82,10 @@ xattr -cr "/Applications/Orca Lite.app"
 
 ## Tech Stack & Architecture
 
-One native process, with no WebView, JavaScript, or IPC:
+Native code, with no WebView or JavaScript:
 
 - **UI:** [GPUI](https://www.gpui.rs/), drawn on the GPU (Metal on macOS, Direct3D 11 on Windows).
-- **Terminal:** `portable-pty` and `alacritty_terminal`. Each tab's reader thread parses output straight into its grid, so background tabs do no work on the UI thread. Only visible rows are painted.
+- **Terminal:** `portable-pty` and `alacritty_terminal`. Each tab's reader thread parses output straight into its grid, so background tabs do no work on the UI thread. Only visible rows are painted. On macOS a small separate process owns the shells, so they outlive the window.
 - **Git Integration:** Non-blocking `git` CLI wrappers for worktree management (`list`/`add`/`remove`), branch listing, working tree status, commit history, and bounded diffs. `notify` watches repository metadata, so there is no polling.
 - **Agent Hook Server:** Local loopback HTTP listener (`tokio`) receiving structured lifecycle events from CLI agent hooks and messages between agents.
 - **Persistence:** `serde_json` state in `state.gpui.json` inside the app data directory. The first run imports the `state.json` of version 0.2 and earlier, and never writes to it.

@@ -21,14 +21,16 @@ mod mac {
     use objc2_app_kit::{NSEvent, NSEventModifierFlags, NSEventType};
     use objc2_foundation::{NSPoint, NSString};
     use orca_lite::{
-        agent::AgentStatus,
+        agent::{AgentStatus, AgentStatusEvent},
         commands,
         comments::Comment,
         diff::Kind,
         element::FRAMES,
         host::Services,
         modals::Modal,
-        persist, shortcuts,
+        persist,
+        pty_host::{client::HostClient, PtyHost},
+        shortcuts,
         store::{PersistedState, Project},
         view::{TerminalInput, TerminalView},
         workspace::{Layout, TabSpec, Workspace, PANE_RENDERS},
@@ -203,13 +205,14 @@ mod mac {
     pub fn run() {
         let part = match std::env::var("ORCA_VISUAL_PART") {
             Ok(part) => part,
-            Err(_) => return run_parts(&["terminal", "worktrees", "dialogs"]),
+            Err(_) => return run_parts(&["terminal", "worktrees", "dialogs", "restart"]),
         };
         let mut world = setup(&part);
         match part.as_str() {
             "terminal" => terminal(&mut world.h),
             "worktrees" => worktrees(world),
             "dialogs" => dialogs(world),
+            "restart" => restart(world),
             _ => panic!("no such part: {part}"),
         }
     }
@@ -237,6 +240,17 @@ mod mac {
             }
         }
         assert!(failed.is_empty(), "failed: {failed:?}");
+    }
+
+    /// Terminals outlive the window in the "restart" part only. In the temporary folder
+    /// because the path of a socket has to be short.
+    fn pty_host(part: &str) -> PtyHost {
+        if part != "restart" {
+            return PtyHost::default();
+        }
+        let dir = std::env::temp_dir().join(format!("olv-{}", std::process::id()));
+        let app = env!("CARGO_BIN_EXE_orca-lite");
+        PtyHost::with_client(HostClient::new(dir, app.into()))
     }
 
     struct World {
@@ -302,7 +316,7 @@ mod mac {
 
         let data = home.join("data");
         let _ = std::fs::remove_dir_all(&data);
-        let services = Services::start(&data, &home);
+        let services = Services::start(&data, &home, pty_host(part));
         let mut cx = VisualTestAppContext::new(gpui_platform::current_platform(false));
         cx.update(commands::init);
         let mut workspace = None;
@@ -887,8 +901,249 @@ mod mac {
         paint(&mut h, "vscode-dark");
         h.shot("layout-minimal");
         std::fs::write(&app, before).unwrap();
+        agent_tabs(&mut h, &home, &paint);
         h.cx.update_entity(&h.workspace, |w, cx| w.set_layout(Layout::Classic, cx));
         h.pump();
+    }
+
+    /// A program the system takes for Claude Code, with a title as it writes them.
+    fn fake_claude(home: &Path) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let claude = home.join("claude");
+        let script = "#!/bin/sh\nprintf '\\033]0;\u{2733} Abas do Minimal\\007'\nsleep 600\n";
+        std::fs::write(&claude, script).unwrap();
+        std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+        claude
+    }
+
+    fn hook(tab: &TerminalView, agent: &str, status: AgentStatus) -> AgentStatusEvent {
+        AgentStatusEvent {
+            tab_id: tab.id.clone(),
+            pty_id: None,
+            status,
+            reason: None,
+            agent_name: Some(agent.into()),
+            message: None,
+            prompt_submitted: false,
+            session_ended: false,
+        }
+    }
+
+    /// Lets test time pass until an agent is, or is no longer, seen in a tab.
+    fn until_agent(h: &mut Harness, tab: &Entity<TerminalView>, what: &str, name: Option<&str>) {
+        for _ in 0..100 {
+            h.cx.advance_clock(Duration::from_millis(300));
+            h.pump();
+            if h.cx.read(|cx| tab.read(cx).agent.name() == name) {
+                return println!("ok   {what}");
+            }
+        }
+        h.shot("failure");
+        panic!("timed out: {what}");
+    }
+
+    /// The minimal layout's tabs: who runs in each, and what is new there.
+    fn agent_tabs(h: &mut Harness, home: &Path, paint: &dyn Fn(&mut Harness, &'static str)) {
+        let claude = fake_claude(home);
+        let tab = h.view();
+        h.cx.simulate_input(h.window, &claude.display().to_string());
+        h.cx.simulate_keystrokes(h.window, "enter");
+        until_agent(
+            h,
+            &tab,
+            "the tab knows its agent without hooks",
+            Some("Claude Code"),
+        );
+        h.until("and is named after its work", |_, cx| {
+            tab.read(cx).label() == "Abas do Minimal"
+        });
+
+        let open = h.cx.read(|cx| {
+            let w = h.workspace.read(cx);
+            w.spaces[&w.current].tabs.len()
+        });
+        let news = [
+            ("Claude Code", AgentStatus::Working),
+            ("Codex CLI", AgentStatus::Waiting),
+            ("Grok CLI", AgentStatus::Done),
+            ("Antigravity CLI", AgentStatus::Idle),
+        ];
+        for (agent, status) in news {
+            h.cx.simulate_keystrokes(h.window, "cmd-t");
+            h.pump();
+            let view = h.view();
+            h.cx.update_entity(&view, |view, cx| {
+                view.on_hook(&hook(view, agent, status), cx);
+            });
+        }
+        h.cx.simulate_keystrokes(h.window, "cmd-t");
+        h.until("a tab for each agent", |w, _| {
+            w.spaces[&w.current].tabs.len() == open + 5
+        });
+        h.shot("minimal-tabs");
+        let (over, none) = (point(px(350.), px(63.)), Modifiers::default());
+        h.cx.simulate_mouse_move(h.window, over, None, none);
+        h.pump();
+        h.shot("minimal-tabs-hover");
+        let panes = PANE_RENDERS.load(Ordering::Relaxed);
+        let frames = FRAMES.load(Ordering::Relaxed);
+        for _ in 0..40 {
+            h.cx.advance_clock(Duration::from_millis(17));
+            h.pump();
+        }
+        let panes = PANE_RENDERS.load(Ordering::Relaxed) - panes;
+        let frames = FRAMES.load(Ordering::Relaxed) - frames;
+        assert!(panes >= 10, "the spinner turns: {panes}");
+        // The cursor may blink meanwhile.
+        assert!(frames <= 2, "a spinner repainted the terminal: {frames}");
+        println!("ok   a spinner never repaints the terminal");
+        paint(h, "vscode-light");
+        h.shot("minimal-tabs-light");
+        paint(h, "vscode-dark");
+        for ix in (open..open + 5).rev() {
+            h.cx.update_window(h.window, |_, window, cx| {
+                h.workspace.update(cx, |w, cx| w.close_tab(ix, window, cx));
+            })
+            .unwrap();
+        }
+        h.cx.update_window(h.window, |_, window, cx| {
+            h.workspace.update(cx, |w, cx| {
+                let ix = w.spaces[&w.current].tabs.iter().position(|t| *t == tab);
+                w.activate(ix.unwrap(), window, cx);
+            });
+        })
+        .unwrap();
+        h.pump();
+        h.cx.simulate_keystrokes(h.window, "ctrl-c");
+        until_agent(h, &tab, "the mark goes away with the agent", None);
+        assert_eq!(h.cx.read(|cx| tab.read(cx).label()), "Terminal 1");
+    }
+
+    /// Closes the window with shells running, and opens another one on the saved state.
+    fn restart(world: World) {
+        let World {
+            mut h, home, data, ..
+        } = world;
+        h.run_line("X=alive; echo first-$X");
+        h.wait("the first shell runs", |s| s.contains("first-alive"));
+        h.cx.simulate_keystrokes(h.window, "cmd-t");
+        h.wait("a second tab opens", |s| s.trim_end().ends_with('$'));
+        h.run_line("X=second; echo now-$X");
+        h.wait("the second shell runs", |s| s.contains("now-second"));
+        h.cx.update_entity(&h.view(), |tab, _| tab.rename("servidor".into()));
+        let claude = fake_claude(&home);
+        h.run_line(&claude.display().to_string());
+        let view = h.view();
+        until_agent(&mut h, &view, "an agent runs in it", Some("Claude Code"));
+        h.cx.update_entity(&view, |tab, cx| {
+            tab.on_hook(&hook(tab, "Claude Code", AgentStatus::Working), cx)
+        });
+        let second = h.cx.read(|cx| view.read(cx).id.clone());
+        drop(view);
+        h.cx.simulate_keystrokes(h.window, "cmd-1");
+        h.until("the first tab is shown", |w, _| {
+            w.spaces[&w.current].active == 0
+        });
+        h.pump();
+
+        let host = pty_host("restart");
+        let listed = |host: &PtyHost| host.running().unwrap();
+        assert_eq!(listed(&host).len(), 2);
+        let Harness {
+            mut cx,
+            window,
+            workspace,
+            out,
+        } = h;
+        drop(workspace);
+        cx.update_window(window, |_, window, _| window.remove_window())
+            .unwrap();
+        let start = Instant::now();
+        while listed(&host).iter().any(|terminal| terminal.attached) {
+            assert!(start.elapsed() < Duration::from_secs(10), "never let go");
+            cx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let endpoints = || {
+            let dirs = std::fs::read_dir(data.join("hooks")).unwrap().flatten();
+            let dirs = dirs.filter(|d| d.file_name().to_string_lossy().starts_with("endpoints"));
+            dirs.flat_map(|d| std::fs::read_dir(d.path()).unwrap().flatten())
+                .filter(|file| !file.file_name().to_string_lossy().ends_with(".last"))
+                .count()
+        };
+        assert_eq!(endpoints(), 0);
+        // With no window open, the agent of the second tab asks something.
+        let script = data.join("hooks/orca-hook.sh");
+        let second = listed(&host).into_iter().find(|t| t.tab == second).unwrap();
+        let dir = std::fs::read_dir(data.join("hooks")).unwrap().flatten();
+        let mut dirs = dir.filter(|d| d.file_name().to_string_lossy().starts_with("endpoints"));
+        let endpoint = dirs.next().unwrap().path().join(&second.pty);
+        let asked = std::process::Command::new(&script)
+            .args(["--agent", "claude", "--event", "PermissionRequest", "{}"])
+            .env("ORCA_LITE_HOOK_ENDPOINT", endpoint)
+            .env("ORCA_LITE_TAB_ID", &second.tab)
+            .status();
+        assert!(asked.unwrap().success());
+        println!("ok   closing the window leaves both shells running");
+
+        let state = persist::load(&data).unwrap();
+        let services = Services::start(&data, &home, host.clone());
+        let mut workspace = None;
+        let window = cx
+            .open_offscreen_window(size(px(1200.), px(720.)), |window, cx| {
+                let entity = cx.new(|cx| Workspace::new(services, state, vec![], window, cx));
+                workspace = Some(entity.clone());
+                entity
+            })
+            .unwrap();
+        let mut h = Harness {
+            cx,
+            window: window.into(),
+            workspace: workspace.unwrap(),
+            out,
+        };
+        h.until("both tabs are back, the first one shown", |w, cx| {
+            let space = &w.spaces[&w.current];
+            space.tabs.len() == 2 && space.active == 0 && space.tabs[1].read(cx).title == "servidor"
+        });
+        h.wait("with what was on screen", |s| s.contains("first-alive"));
+        h.run_line("echo still-$X");
+        h.wait("and the same shell", |s| s.contains("still-alive"));
+        h.shot("restarted");
+
+        // The shell still has the address of the app that started it, which is gone.
+        let script = data.join("hooks/orca-hook.sh");
+        let event = r#"{"hook_event_name":"PermissionRequest","message":"Posso editar?"}"#;
+        h.run_line(&format!(
+            "echo '{event}' | sh '{}' --agent claude",
+            script.display()
+        ));
+        h.until("its agent reports to the new window", |w, cx| {
+            w.active_tab().unwrap().read(cx).agent.status() == AgentStatus::Waiting
+        });
+
+        h.cx.simulate_keystrokes(h.window, "cmd-2");
+        let view = h.view();
+        let status = |h: &Harness| h.cx.read(|cx| view.read(cx).agent.status());
+        assert_eq!(status(&h), AgentStatus::Waiting);
+        for _ in 0..8 {
+            h.cx.advance_clock(Duration::from_millis(300));
+            h.pump();
+        }
+        assert_eq!(status(&h), AgentStatus::Waiting);
+        println!("ok   what an agent asked while the app was closed is shown");
+        h.cx.simulate_keystrokes(h.window, "ctrl-c");
+        until_agent(&mut h, &view, "an agent that dies is forgotten", None);
+        assert_eq!(status(&h), AgentStatus::Idle);
+        h.run_line("echo and-$X");
+        h.wait("the other tab works too", |s| s.contains("and-second"));
+        for left in [1, 0] {
+            h.cx.simulate_keystrokes(h.window, "cmd-w");
+            let what = format!("closing a tab ends its shell, {left} left");
+            h.until(&what, |_, _| listed(&host).len() == left);
+        }
+        let dir = std::env::temp_dir().join(format!("olv-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     fn dialogs(world: World) {

@@ -354,7 +354,7 @@ impl GitPanel {
             return;
         }
         cx.spawn(async move |this, cx| loop {
-            cx.background_executor().timer(ui::SPIN_EVERY).await;
+            cx.background_executor().timer(ui::until_spin()).await;
             let busy = this.update(cx, |this, cx| {
                 this.spinning = this.busy();
                 cx.notify();

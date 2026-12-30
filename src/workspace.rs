@@ -15,10 +15,11 @@ use crate::{
     modals::{AgentHooks, CreateWorktree, EmojiPicker, Modal, RemoveWorktree, Shortcuts, Themes},
     notifications::{self, Cooldown},
     persist::{self, Saver},
+    pty_host::RunningTerminal,
     session::GridSize,
     shortcuts::{self, Keybindings},
     sidebar::SidebarEdge,
-    store::{PersistedState, Project},
+    store::{PersistedState, PersistedTab, Project},
     text_field::{FieldEvent, TextField},
     theme, ui,
     view::{TabEvent, TerminalView},
@@ -199,21 +200,21 @@ impl Panes {
         }
     }
 
-    /// The panes that show a spinner while an agent works.
-    fn spinning(&self) -> [&Entity<Pane>; 3] {
+    /// The panes that show every agent's spinner, then the one with the open tabs only.
+    fn spinning(&self) -> ([&Entity<Pane>; 2], &Entity<Pane>) {
         match self {
             Panes::Classic {
                 sidebar,
                 tabs,
                 status,
                 ..
-            } => [sidebar, tabs, status],
+            } => ([sidebar, status], tabs),
             Panes::Minimal {
                 title,
                 sidebar,
                 header,
                 ..
-            } => [title, sidebar, header],
+            } => ([title, sidebar], header),
         }
     }
 }
@@ -371,13 +372,36 @@ impl Workspace {
             panes,
         };
 
+        let mut shown = HashMap::new();
+        let running = this.services.left_running();
+        for (terminal, saved) in restore_order(state.terminal_tabs, running) {
+            let path = terminal.workspace.clone();
+            let tab = this.add_tab(&path, window, cx);
+            let space = this.spaces.get_mut(&path).unwrap();
+            let active = saved.as_ref().is_some_and(|saved| saved.active);
+            // `add_tab` shows the tab it adds; only the saved one should be.
+            space.active = match active {
+                true => space.tabs.len() - 1,
+                false => shown.get(&path).copied().unwrap_or(0),
+            };
+            shown.insert(path, space.active);
+            tab.update(cx, |tab, cx| {
+                if let Some(saved) = saved {
+                    tab.title = saved.title.into();
+                }
+                tab.restore(terminal, cx);
+            });
+        }
+
         let mut first = None;
+        let mut opened = HashMap::new();
         for spec in specs {
             let path = persist::canonical(&spec.cwd)
                 .unwrap_or_else(|| spec.cwd.to_string_lossy().into_owned());
             let tab = this.add_tab(&path, window, cx);
             tab.update(cx, |tab, _| tab.prefill = spec.prefill);
-            this.spaces.get_mut(&path).unwrap().active = 0;
+            let space = this.spaces.get_mut(&path).unwrap();
+            space.active = *opened.entry(path.clone()).or_insert(space.tabs.len() - 1);
             first.get_or_insert(path);
         }
         let first = first
@@ -389,6 +413,7 @@ impl Workspace {
         }
         this.inspect_all(window, cx);
         this.sync_watchers();
+        this.spin(cx);
         this.listen(events, window, cx);
 
         cx.observe_window_activation(window, |this, window, cx| {
@@ -400,11 +425,11 @@ impl Workspace {
             }
         })
         .detach();
-        this.saved = this.snapshot();
+        this.saved = this.snapshot(cx);
         cx.observe_self(Self::save).detach();
-        cx.on_release(|this, _| this.saver.write()).detach();
+        cx.on_release(|this, _| this.leave()).detach();
         cx.on_app_quit(|this, _| {
-            this.saver.write();
+            this.leave();
             async {}
         })
         .detach();
@@ -454,7 +479,34 @@ impl Workspace {
         });
     }
 
-    fn snapshot(&self) -> String {
+    /// The window is going away. Its hosted terminals keep running.
+    fn leave(&self) {
+        self.saver.write();
+        self.services.hooks.shutdown();
+    }
+
+    /// The tabs to bring back, for terminals that outlive the app.
+    fn saved_tabs(&self, cx: &App) -> Vec<PersistedTab> {
+        if !self.services.pty_host.is_detached() {
+            return Vec::new();
+        }
+        let mut spaces: Vec<_> = self.spaces.iter().collect();
+        spaces.sort_by_key(|(path, _)| *path);
+        let tabs = spaces.into_iter().flat_map(|(path, space)| {
+            space.tabs.iter().enumerate().filter_map(|(ix, tab)| {
+                let tab = tab.read(cx);
+                tab.exit.is_none().then(|| PersistedTab {
+                    id: tab.id.clone(),
+                    workspace_path: path.clone(),
+                    title: tab.title.to_string(),
+                    active: ix == space.active,
+                })
+            })
+        });
+        tabs.collect()
+    }
+
+    fn snapshot(&self, cx: &App) -> String {
         let not_default = |value: f32, default: f32| (value != default).then_some(value);
         let state = PersistedState {
             projects: self.projects.clone(),
@@ -470,6 +522,7 @@ impl Workspace {
             keybindings: self.keybindings.clone(),
             shortcut_hints: (!self.shortcut_hints).then_some(false),
             layout: (self.layout != Layout::Classic).then(|| self.layout.id().into()),
+            terminal_tabs: self.saved_tabs(cx),
         };
         serde_json::to_string_pretty(&state).expect("plain data")
     }
@@ -486,7 +539,7 @@ impl Workspace {
 
     /// Runs after every change; most do not touch what is saved.
     fn save(&mut self, cx: &mut Context<Self>) {
-        let state = self.snapshot();
+        let state = self.snapshot(cx);
         if state == self.saved {
             return;
         }
@@ -520,14 +573,14 @@ impl Workspace {
         let agents = space.tabs.iter().enumerate().filter_map(|(ix, tab)| {
             let tab = tab.read(cx);
             let (name, at) = tab.agent.seen().filter(|_| tab.exit.is_none())?;
-            let name = name.map_or_else(|| tab.title.clone(), |name| name.to_string().into());
+            let name = name.map_or_else(|| tab.label(), |name| name.to_string().into());
             Some((at, ix, name))
         });
         match agents.max_by_key(|(at, ..)| *at) {
             Some((_, ix, name)) => Some((ix, name, true)),
             None => {
                 let tab = space.tabs.get(space.active)?;
-                Some((space.active, tab.read(cx).title.clone(), false))
+                Some((space.active, tab.read(cx).label(), false))
             }
         }
     }
@@ -760,7 +813,7 @@ impl Workspace {
                     this.announce(tab, before.as_ref(), window, cx);
                     this.spin(cx);
                 }
-                TabEvent::Exited | TabEvent::Restarted => {}
+                TabEvent::Exited | TabEvent::Restarted | TabEvent::Renamed => {}
             }
             cx.notify();
         })
@@ -878,7 +931,7 @@ impl Workspace {
             }
             None => persist::base_name(&path).into(),
         };
-        let body = notifications::body(&name, &view.title, state.message.as_deref());
+        let body = notifications::body(&name, &view.label(), state.message.as_deref());
         cx.show_system_notification(SystemNotification {
             // Clicking it comes back with this tag.
             tag: view.id.clone().into(),
@@ -889,12 +942,20 @@ impl Workspace {
     }
 
     fn should_spin(&self, cx: &App) -> bool {
-        let working = |summary: Summary| summary.state.status == AgentStatus::Working;
+        // Each open tab has its own spinner; elsewhere, only the most urgent agent shows.
+        let working = |path: &String| {
+            self.summary(std::iter::once(path.as_str()), cx)
+                .is_some_and(|summary| summary.state.status == AgentStatus::Working)
+        };
         self.window_active
-            && self.spaces.keys().any(|path| {
-                self.summary(std::iter::once(path.as_str()), cx)
-                    .is_some_and(working)
-            })
+            && (self.is_working(&self.current, cx) || self.spaces.keys().any(working))
+    }
+
+    fn is_working(&self, path: &str, cx: &App) -> bool {
+        self.spaces.get(path).is_some_and(|space| {
+            let mut tabs = space.tabs.iter();
+            tabs.any(|tab| tab.read(cx).agent.status() == AgentStatus::Working)
+        })
     }
 
     /// Turns the spinners while an agent works and someone may be looking.
@@ -904,10 +965,13 @@ impl Workspace {
         }
         self.spinning = true;
         cx.spawn(async move |this, cx| loop {
-            cx.background_executor().timer(ui::SPIN_EVERY).await;
+            cx.background_executor().timer(ui::until_spin()).await;
             let spinning = this.update(cx, |this, cx| {
                 this.spinning = this.should_spin(cx);
-                for pane in this.panes.spinning() {
+                let (everywhere, tabs) = this.panes.spinning();
+                // Unless it just stopped there: then the last spinner has to go away.
+                let here = this.is_working(&this.current, cx) || !this.spinning;
+                for pane in everywhere.into_iter().chain(here.then_some(tabs)) {
                     pane.update(cx, |_, cx| cx.notify());
                 }
                 this.spinning
@@ -935,7 +999,8 @@ impl Workspace {
         if index >= space.tabs.len() {
             return;
         }
-        space.tabs.remove(index);
+        let closed = space.tabs.remove(index);
+        closed.read(cx).close();
         if index < space.active {
             space.active -= 1;
         }
@@ -981,7 +1046,7 @@ impl Workspace {
         let Some(view) = self.spaces.get(&self.current).and_then(|s| s.tabs.get(tab)) else {
             return;
         };
-        let title = view.read(cx).title.clone();
+        let title = view.read(cx).label();
         let field = cx.new(|cx| {
             let mut field = TextField::new("", cx);
             field.set_text(title, cx);
@@ -1015,11 +1080,9 @@ impl Workspace {
         let title = rename.field.read(cx).text().trim().to_string();
         let tab = self.spaces.get(&self.current).map(|s| &s.tabs);
         if let Some(tab) = tab.and_then(|tabs| tabs.get(rename.tab)) {
-            if keep && !title.is_empty() {
-                // Agents address each other by tab title.
-                let id = tab.read(cx).id.clone();
-                self.services.hub.set_title(&id, &title);
-                tab.update(cx, |tab, _| tab.title = title.into());
+            // Left as it was, the name still follows what the agent works on.
+            if keep && !title.is_empty() && title != tab.read(cx).label().as_ref() {
+                tab.update(cx, |tab, _| tab.rename(title.into()));
             }
         }
         self.sync(window, cx);
@@ -1234,7 +1297,9 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         for path in paths {
-            self.spaces.remove(path);
+            for tab in self.spaces.remove(path).iter().flat_map(|s| &s.tabs) {
+                tab.read(cx).close();
+            }
             self.last_space.retain(|_, last| last != path);
             if self.current == path {
                 self.select(&project.path, window, cx);
@@ -1347,7 +1412,11 @@ impl Workspace {
         self.repos.remove(id);
         self.collapsed.remove(id);
         self.last_space.remove(id);
-        self.spaces.retain(|path, _| !spaces.contains(path));
+        for path in &spaces {
+            for tab in self.spaces.remove(path).iter().flat_map(|s| &s.tabs) {
+                tab.read(cx).close();
+            }
+        }
         self.sync_watchers();
         if spaces.contains(&self.current) {
             self.git = None;
@@ -1681,6 +1750,24 @@ impl Workspace {
     }
 }
 
+/// Which terminals to bring back, and in what order. The host knows which are alive; saved
+/// tabs only add order, titles and which one was shown. One that was never saved still gets
+/// a tab, so no process is left running out of reach.
+fn restore_order(
+    saved: Vec<PersistedTab>,
+    mut running: Vec<RunningTerminal>,
+) -> Vec<(RunningTerminal, Option<PersistedTab>)> {
+    let mut order = Vec::new();
+    for tab in saved {
+        if let Some(ix) = running.iter().position(|terminal| terminal.tab == tab.id) {
+            order.push((running.remove(ix), Some(tab)));
+        }
+    }
+    running.sort_by(|a, b| a.pty.cmp(&b.pty));
+    order.extend(running.into_iter().map(|terminal| (terminal, None)));
+    order
+}
+
 fn new_project(path: String) -> Project {
     Project {
         id: new_id("proj"),
@@ -1721,7 +1808,11 @@ impl Render for Workspace {
         let column = |width: f32| StyleRefinement::default().h_full().w(px(width)).flex_none();
         let content = match (&self.git, self.active_tab()) {
             (Some(panel), _) => panel.clone().into_any_element(),
-            (None, Some(tab)) => tab.clone().into_any_element(),
+            // Cached, or every step of a spinner would draw the whole grid again.
+            (None, Some(tab)) => tab
+                .clone()
+                .cached(StyleRefinement::default().size_full())
+                .into_any_element(),
             (None, None) => self.render_empty(cx),
         };
         let opened = !self.current.is_empty();
@@ -1862,10 +1953,14 @@ impl Render for Workspace {
 /// Scripted run measured by `bench/run.py`:
 /// open `tabs` tabs, two per second, then scroll the last one at a fixed 60 Hz.
 pub fn run_bench(tabs: usize, workspace: Entity<Workspace>, window: &mut Window, cx: &mut App) {
+    // The window never takes the focus, and spinners only turn in an active one.
+    workspace.update(cx, |this, _| this.window_active = true);
     window
         .spawn(cx, async move |cx| loop {
             cx.background_executor().timer(Duration::from_secs(1)).await;
-            eprintln!("frames {}", element::FRAMES.load(Ordering::Relaxed));
+            let frames = element::FRAMES.load(Ordering::Relaxed);
+            let panes = PANE_RENDERS.load(Ordering::Relaxed);
+            eprintln!("frames {frames} panes {panes}");
         })
         .detach();
 
@@ -1899,4 +1994,45 @@ pub fn run_bench(tabs: usize, workspace: Entity<Workspace>, window: &mut Window,
 
 pub fn bench_tabs() -> Option<usize> {
     std::env::var("ORCA_BENCH_TABS").ok()?.parse().ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn restores_running_terminals_in_their_saved_order() {
+        let running = |tab: &str| RunningTerminal {
+            pty: format!("pty_{tab}"),
+            tab: tab.into(),
+            workspace: "/repo".into(),
+            attached: false,
+        };
+        let saved = |id: &str| PersistedTab {
+            id: id.into(),
+            workspace_path: "/repo".into(),
+            title: id.to_uppercase(),
+            active: false,
+        };
+        let order = restore_order(
+            vec![saved("b"), saved("ended"), saved("a")],
+            vec![running("z"), running("a"), running("new"), running("b")],
+        );
+        let order: Vec<_> = order
+            .iter()
+            .map(|(terminal, saved)| {
+                let title = saved.as_ref().map(|saved| saved.title.as_str());
+                (terminal.tab.as_str(), title)
+            })
+            .collect();
+        assert_eq!(
+            order,
+            [
+                ("b", Some("B")),
+                ("a", Some("A")),
+                ("new", None),
+                ("z", None)
+            ]
+        );
+    }
 }

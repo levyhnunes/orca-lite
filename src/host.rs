@@ -2,9 +2,10 @@
 //! that agent messages are written into.
 
 use crate::{
-    agent_hooks::{AgentHookServer, AgentStatusEvent},
+    agent_hooks::{AgentHookServer, AgentStatusEvent, LastStatus},
     git_watcher::{GitRepoUpdatedPayload, GitWatcher},
     messaging::{LaunchRequest, MessagingHub},
+    pty_host::{PtyHost, RunningTerminal},
     session::AgentPort,
 };
 use futures::channel::mpsc::{unbounded, UnboundedReceiver, UnboundedSender};
@@ -151,11 +152,20 @@ pub struct Services {
     /// Which agent runs in which tab, for agents that message each other.
     pub hub: Arc<MessagingHub>,
     pub ptys: Arc<PtyManager>,
+    /// Where new terminals run.
+    pub pty_host: PtyHost,
+    /// What agents do, not yet written for the next launch.
+    news: Mutex<HashMap<String, Option<LastStatus>>>,
+    writing_news: Mutex<()>,
 }
 
 impl Services {
     /// `data` is the app's own folder, `home` where the agents keep their settings.
-    pub fn start(data: &Path, home: &Path) -> (Arc<Self>, UnboundedReceiver<HostEvent>) {
+    pub fn start(
+        data: &Path,
+        home: &Path,
+        pty_host: PtyHost,
+    ) -> (Arc<Self>, UnboundedReceiver<HostEvent>) {
         let (events, received) = unbounded();
         let app = AppHandle(Arc::new(Shared {
             data: data.to_path_buf(),
@@ -179,6 +189,9 @@ impl Services {
             app,
             hooks,
             watcher,
+            pty_host,
+            news: Mutex::default(),
+            writing_news: Mutex::default(),
         };
         (Arc::new(services), received)
     }
@@ -197,6 +210,11 @@ impl Services {
                 ("ORCA_LITE_HOOK_TOKEN", self.hooks.token().to_string()),
                 ("ORCA_LITE_HOOK_SCRIPT", script.into_owned()),
             ]);
+            if self.pty_host.is_detached() {
+                let endpoint = self.hooks.endpoint_path(pty);
+                let endpoint = endpoint.to_string_lossy().into_owned();
+                env.push(("ORCA_LITE_HOOK_ENDPOINT", endpoint));
+            }
             // `orca-lite-msg` lives next to the hook script (Unix only, like the script).
             #[cfg(unix)]
             if let Some(dir) = self.hooks.script_path().parent() {
@@ -213,6 +231,55 @@ impl Services {
             }
         }
         env
+    }
+
+    /// The agent hooks of this terminal report here from now on, even if it was started by
+    /// an earlier launch.
+    pub fn publish(self: &Arc<Self>, pty: &str) {
+        if self.pty_host.is_detached() {
+            let (services, pty) = (Arc::clone(self), pty.to_string());
+            async_runtime::spawn_blocking(move || services.hooks.publish(&pty));
+        }
+    }
+
+    pub fn withdraw(self: &Arc<Self>, pty: &str) {
+        if self.pty_host.is_detached() && !pty.is_empty() {
+            let (services, pty) = (Arc::clone(self), pty.to_string());
+            async_runtime::spawn_blocking(move || services.hooks.withdraw(&pty));
+        }
+    }
+
+    fn news(&self) -> std::sync::MutexGuard<'_, HashMap<String, Option<LastStatus>>> {
+        self.news.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Keeps what a terminal's agent does, for when the app opens again.
+    pub fn remember(self: &Arc<Self>, pty: &str, last: Option<LastStatus>) {
+        if !self.pty_host.is_detached() || pty.is_empty() {
+            return;
+        }
+        self.news().insert(pty.to_string(), last);
+        let services = Arc::clone(self);
+        async_runtime::spawn_blocking(move || {
+            // One writer at a time, each with what is new by then: the latest is written last.
+            let _writing = services.writing_news.lock();
+            for (pty, last) in std::mem::take(&mut *services.news()) {
+                services.hooks.write_last(&pty, last.as_ref());
+            }
+        });
+    }
+
+    /// Terminals that an earlier window left running.
+    pub fn left_running(&self) -> Vec<RunningTerminal> {
+        let Some(mut running) = self.pty_host.running() else {
+            return Vec::new();
+        };
+        if self.pty_host.is_detached() {
+            self.hooks
+                .keep_endpoints(|pty| running.iter().any(|terminal| terminal.pty == pty));
+        }
+        running.retain(|terminal| !terminal.attached);
+        running
     }
 }
 
