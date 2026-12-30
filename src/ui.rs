@@ -42,23 +42,35 @@ pub trait Tip: StatefulInteractiveElement + Sized {
 }
 impl<E: StatefulInteractiveElement> Tip for E {}
 
-/// Steps of a spinner's turn, and how long each lasts. Coarse on purpose: a smooth one would
-/// redraw the window at the display's rate for as long as an agent works.
-const SPIN_STEPS: u128 = 8;
-pub const SPIN_EVERY: Duration = Duration::from_millis(125);
+/// How long a spinner takes to turn once, and how many times a second it moves.
+const SPIN_TURN: Duration = Duration::from_secs(1);
+const SPIN_FPS: u128 = 60;
+
+static SPIN_START: LazyLock<Instant> = LazyLock::new(Instant::now);
 
 /// Turns only when its view is redrawn; see `Workspace::spin` and `animate`.
 pub fn spinner(size: f32, color: impl Into<Hsla>) -> Svg {
-    static START: LazyLock<Instant> = LazyLock::new(Instant::now);
-    let step = START.elapsed().as_millis() / SPIN_EVERY.as_millis() % SPIN_STEPS;
-    let turn = percentage(step as f32 / SPIN_STEPS as f32);
-    icon("loader-circle", size, color).with_transformation(Transformation::rotate(turn))
+    let into_turn = SPIN_START.elapsed().as_nanos() % SPIN_TURN.as_nanos();
+    let turn = into_turn as f32 / SPIN_TURN.as_nanos() as f32;
+    icon("loader-circle", size, color).with_transformation(Transformation::rotate(percentage(turn)))
+}
+
+/// Time left until spinners move again. Counted from a fixed start, so the time spent
+/// drawing never slows them down.
+pub fn until_spin() -> Duration {
+    until_step(SPIN_START.elapsed())
+}
+
+fn until_step(elapsed: Duration) -> Duration {
+    let next = elapsed.as_nanos() * SPIN_FPS / 1_000_000_000 + 1;
+    let at = (next * 1_000_000_000).div_ceil(SPIN_FPS);
+    Duration::from_nanos((at - elapsed.as_nanos()) as u64)
 }
 
 /// Redraws a dialog until `busy` says it has nothing left to spin.
 pub fn animate<T: 'static>(busy: fn(&T) -> bool, cx: &mut Context<T>) {
     cx.spawn(async move |this, cx| loop {
-        cx.background_executor().timer(SPIN_EVERY).await;
+        cx.background_executor().timer(until_spin()).await;
         let busy = this.update(cx, |this, cx| {
             cx.notify();
             busy(this)
@@ -339,4 +351,21 @@ pub fn dialog(
                 .child(div().p_4().child(body)),
         )
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spinners_move_sixty_times_a_second_however_long_drawing_takes() {
+        let mut now = Duration::from_secs(100_000);
+        let end = now + Duration::from_secs(1);
+        let mut steps = 0;
+        while now < end {
+            now += until_step(now) + Duration::from_millis(5);
+            steps += 1;
+        }
+        assert_eq!(steps, 60);
+    }
 }

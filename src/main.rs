@@ -9,11 +9,24 @@ use orca_lite::{
     commands,
     host::Services,
     persist,
+    pty_host::PtyHost,
     workspace::{bench_tabs, run_bench, TabSpec, Workspace},
 };
 use std::path::PathBuf;
 
 fn main() {
+    #[cfg(unix)]
+    {
+        use orca_lite::pty_host::{server, HOST_FLAG};
+        let mut args = std::env::args_os().skip(1);
+        if args.next().is_some_and(|arg| arg == HOST_FLAG) {
+            let Some(dir) = args.next() else {
+                eprintln!("{HOST_FLAG} needs a folder");
+                std::process::exit(2);
+            };
+            std::process::exit(server::run(dir.as_ref()));
+        }
+    }
     // usage: [[--claude] <folder>]...
     let mut tabs = Vec::new();
     let mut claude = false;
@@ -35,7 +48,12 @@ fn main() {
         eprintln!("{error}");
         Default::default()
     });
-    let services = Services::start(&data, &home);
+    // A measured run must not leave shells behind.
+    let pty_host = match bench {
+        Some(_) => PtyHost::default(),
+        None => PtyHost::detached(&data),
+    };
+    let services = Services::start(&data, &home, pty_host);
 
     gpui_platform::application().run(move |cx: &mut App| {
         commands::init(cx);

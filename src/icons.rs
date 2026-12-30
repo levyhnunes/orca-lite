@@ -1,4 +1,5 @@
-//! The Lucide icons the app uses, embedded (ISC, see `assets/icons/LICENSE`).
+//! The Lucide icons the app uses, embedded (ISC, see `assets/icons/LICENSE`), and the agents'
+//! marks (see `assets/icons/LICENSE-agents`).
 
 use gpui::{prelude::*, px, svg, Hsla, Svg};
 
@@ -14,6 +15,7 @@ macro_rules! icons {
 }
 
 icons! {
+    "agent-antigravity" "agent-claude" "agent-codex" "agent-grok"
     "arrow-down-to-line" "ban" "bell" "bell-off" "bot" "check" "chevron-down" "chevron-left" "chevron-right"
     "circle-check" "cloud" "columns-2" "copy" "ellipsis" "file-code-2" "file-warning" "files" "fold-vertical"
     "folder" "folder-git-2" "folder-open" "folder-plus" "git-branch" "git-branch-plus"

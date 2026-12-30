@@ -2,7 +2,7 @@
 //! without them, from terminal signals (OSC 9, OSC 777, title spinner, bell).
 
 pub use crate::agent_hooks::{AgentStatus, AgentStatusEvent, AgentStatusReason};
-use crate::osc::Osc;
+use crate::{agent_hooks::LastStatus, foreground::Foreground, osc::Osc};
 use std::time::{Duration, Instant};
 
 /// A bell this soon after a key is the shell's own (tab completion, empty backspace).
@@ -88,7 +88,7 @@ fn classify(text: &str) -> AgentState {
     }
 }
 
-/// One shell's agent. Every method returns whether `state` changed.
+/// One shell's agent. Every method returns whether what it shows changed.
 #[derive(Default)]
 pub struct AgentTracker {
     state: Option<AgentState>,
@@ -123,6 +123,47 @@ impl AgentTracker {
         self.seen.as_ref().map(|(name, at)| (name.as_deref(), *at))
     }
 
+    /// The agent that runs in this shell, when known by name.
+    pub fn name(&self) -> Option<&str> {
+        self.seen.as_ref()?.0.as_deref()
+    }
+
+    /// What the next launch of the app should know. Terminal signals come again by themselves.
+    pub fn last(&self) -> Option<LastStatus> {
+        let state = self.state.as_ref().filter(|s| s.source == Source::Hook);
+        Some(LastStatus {
+            agent: self.name()?.to_string(),
+            status: state.map_or(AgentStatus::Idle, |state| state.status),
+            message: state.and_then(|state| state.message.clone()),
+        })
+    }
+
+    /// The system told what is in the terminal's foreground.
+    pub fn on_foreground(&mut self, found: Foreground) -> bool {
+        match found {
+            Foreground::Agent(name) => self.meet(name),
+            // Only an agent known by name has a program that can be missed.
+            Foreground::Shell if self.name().is_some() => {
+                self.seen = None;
+                // It died without a word: nothing will end what it was doing. Work that
+                // was done stays news.
+                if matches!(self.status(), AgentStatus::Working | AgentStatus::Waiting) {
+                    self.reset();
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn meet(&mut self, name: &str) -> bool {
+        let new = self.name() != Some(name);
+        if new {
+            self.seen = Some((Some(name.to_string()), Instant::now()));
+        }
+        new
+    }
+
     /// The shell is gone, and its agent with it.
     pub fn forget(&mut self) -> bool {
         self.seen = None;
@@ -146,7 +187,19 @@ impl AgentTracker {
 
     pub fn on_hook(&mut self, event: &AgentStatusEvent) -> bool {
         if event.status == AgentStatus::Idle {
-            return self.reset();
+            let told = match event.agent_name.as_deref() {
+                // An agent that another one started may end: this one is still there.
+                Some(name) if event.session_ended => {
+                    let ended = self.name() == Some(name);
+                    if ended {
+                        self.seen = None;
+                    }
+                    ended
+                }
+                Some(name) => self.meet(name),
+                None => false,
+            };
+            return self.reset() || told;
         }
         self.hooked = true;
         self.set(Some(AgentState {
@@ -359,6 +412,50 @@ mod tests {
         );
         tracker.forget();
         assert!(tracker.seen().is_none());
+    }
+
+    #[test]
+    fn an_agent_is_known_from_its_start_to_its_end() {
+        let mut tracker = AgentTracker::default();
+        assert!(tracker.on_hook(&hook(AgentStatus::Idle)), "it started");
+        assert_eq!(tracker.name(), Some("Claude Code"));
+        assert!(!tracker.on_hook(&hook(AgentStatus::Idle)), "nothing new");
+        let mut end = hook(AgentStatus::Idle);
+        end.session_ended = true;
+        end.agent_name = Some("Codex CLI".into());
+        assert!(!tracker.on_hook(&end), "another one's end");
+        end.agent_name = Some("Claude Code".into());
+        assert!(tracker.on_hook(&end));
+        assert_eq!(tracker.name(), None);
+    }
+
+    #[test]
+    fn the_foreground_tells_an_agent_without_hooks() {
+        let mut tracker = AgentTracker::default();
+        assert!(!tracker.on_foreground(Foreground::Shell));
+        assert!(tracker.on_foreground(Foreground::Agent("Codex CLI")));
+        assert!(!tracker.on_foreground(Foreground::Agent("Codex CLI")));
+        assert!(!tracker.on_foreground(Foreground::Other), "it runs a tool");
+        assert_eq!(tracker.name(), Some("Codex CLI"));
+        assert_eq!(tracker.status(), AgentStatus::Idle);
+        assert!(tracker.on_foreground(Foreground::Shell));
+        assert_eq!(tracker.name(), None);
+    }
+
+    #[test]
+    fn an_agent_that_died_leaves_no_work_behind() {
+        for (status, left) in [
+            (AgentStatus::Working, AgentStatus::Idle),
+            (AgentStatus::Waiting, AgentStatus::Idle),
+            (AgentStatus::Done, AgentStatus::Done),
+        ] {
+            let mut tracker = AgentTracker::default();
+            tracker.on_hook(&hook(status));
+            assert_eq!(tracker.last().unwrap().status, status);
+            assert!(tracker.on_foreground(Foreground::Shell));
+            assert_eq!(tracker.status(), left);
+            assert!(tracker.last().is_none());
+        }
     }
 
     #[test]

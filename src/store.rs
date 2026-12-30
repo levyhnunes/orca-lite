@@ -13,6 +13,17 @@ pub struct Project {
     pub emoji: Option<String>,
 }
 
+/// A terminal tab, brought back if its shell is still running in the PTY host.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PersistedTab {
+    pub id: String,
+    pub workspace_path: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub active: bool,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PersistedState {
@@ -49,6 +60,9 @@ pub struct PersistedState {
     /// Window layout ("classic" | "minimal"); absent = "classic".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub layout: Option<String>,
+    /// Terminal tabs in display order, by workspace.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub terminal_tabs: Vec<PersistedTab>,
 }
 
 /// Strips Windows extended-length verbatim prefixes (`\\?\C:\...` -> `C:\...`,
@@ -162,6 +176,7 @@ mod tests {
         assert!(state.keybindings.is_empty());
         assert_eq!(state.shortcut_hints, None);
         assert_eq!(state.layout, None);
+        assert!(state.terminal_tabs.is_empty());
     }
 
     #[test]
@@ -196,6 +211,12 @@ mod tests {
             ]),
             shortcut_hints: Some(false),
             layout: None,
+            terminal_tabs: vec![PersistedTab {
+                id: "term_1".into(),
+                workspace_path: "/tmp/orca-lite".into(),
+                title: "claude".into(),
+                active: true,
+            }],
         };
 
         let json = serde_json::to_string(&state).expect("should serialize");
@@ -230,6 +251,7 @@ mod tests {
         );
         assert_eq!(parsed.keybindings.get("toggleGitPanel"), Some(&None));
         assert_eq!(parsed.shortcut_hints, Some(false));
+        assert_eq!(parsed.terminal_tabs, state.terminal_tabs);
     }
 
     #[test]

@@ -8,16 +8,28 @@ use crate::{
     git::WorktreeInfo,
     icons::icon,
     shortcuts,
-    sidebar::{badge, status_color, worktree_label, Place, SidebarEdge},
+    sidebar::{agent_dot, describe, status_color, worktree_label, SidebarEdge},
     store::Project,
     theme,
     ui::{self, Tip},
     workspace::{Workspace, DEFAULT_SIDEBAR},
 };
 use gpui::{
-    div, point, prelude::*, px, rgb, AnyElement, App, ClickEvent, Context, Div, EmptyView,
-    FontWeight, SharedString, Stateful, Window,
+    div, point, prelude::*, px, rgb, AnyElement, ClickEvent, Context, Div, EmptyView, FontWeight,
+    SharedString, Stateful, Window,
 };
+
+/// The mark of who runs in a tab, and its brand color if it has one.
+fn agent_mark(name: Option<&str>) -> (&'static str, Option<u32>) {
+    match name {
+        Some("Claude Code") => ("agent-claude", Some(0xd97757)),
+        Some("Codex CLI") => ("agent-codex", None),
+        Some("Grok CLI") => ("agent-grok", None),
+        Some("Antigravity CLI") => ("agent-antigravity", None),
+        Some(_) => ("bot", None),
+        None => ("terminal", None),
+    }
+}
 
 impl Workspace {
     fn minimal_navigation(&self, cx: &mut Context<Self>) -> Div {
@@ -63,22 +75,6 @@ impl Workspace {
             .child(button("forward", "chevron-right", true))
     }
 
-    /// Color of the dot beside the workspace's name: what its visible tab is doing.
-    fn minimal_presence(&self, cx: &App) -> (gpui::Hsla, &'static str) {
-        let ui = theme::ui();
-        let Some(tab) = self.active_tab() else {
-            return (ui.fg_muted.into(), "No terminal");
-        };
-        let tab = tab.read(cx);
-        match (tab.agent.status(), tab.exit) {
-            (AgentStatus::Waiting, _) => (rgb(theme::AMBER).into(), "Waiting for your reply"),
-            (AgentStatus::Working, _) => (ui.accent_text.into(), "Agent working"),
-            (AgentStatus::Done, _) => (rgb(theme::EMERALD).into(), "Agent done"),
-            (_, Some(_)) => (ui.fg_muted.into(), "Exited"),
-            _ => (rgb(theme::EMERALD).into(), "Running"),
-        }
-    }
-
     /// The pill in the title bar that names the workspace and opens the project filter.
     fn minimal_command_center(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         let ui = theme::ui();
@@ -86,7 +82,8 @@ impl Workspace {
         let emoji = self.current_project().and_then(|p| p.emoji.clone());
         let name = self.current_name();
         let named = name.is_some();
-        let (dot, _) = self.minimal_presence(cx);
+        // Like on the tabs, a sign only when there is news: green says an agent is done.
+        let summary = self.summary(std::iter::once(self.current.as_str()), cx);
         div()
             .id("command-center")
             .occlude()
@@ -113,9 +110,6 @@ impl Workspace {
                 Some(emoji) => div().text_size(px(14.)).child(emoji).into_any_element(),
                 None => icon("terminal", 15., ui.accent_icon).into_any_element(),
             })
-            .when(named, |pill| {
-                pill.child(div().size(px(8.)).flex_none().rounded_full().bg(dot))
-            })
             .child(
                 div()
                     .min_w_0()
@@ -124,6 +118,7 @@ impl Workspace {
                     .text_color(if named { ui.fg } else { ui.fg_muted })
                     .child(name.unwrap_or("Orca Lite".into())),
             )
+            .children(summary.map(|news| agent_dot(&news.state, news.count)))
             .tip(self.tooltip("Filter projects in Explorer", "openProjectFilter"))
             .on_click(cx.listener(|this, _, window, cx| {
                 this.hint("openProjectFilter", cx);
@@ -239,46 +234,81 @@ impl Workspace {
             .into_any_element()
     }
 
+    /// Who runs in it, its title, and one sign of what is new there. Under the pointer the
+    /// close button takes that sign's place, so the tab keeps its width.
     fn minimal_tab(&self, ix: usize, active: bool, cx: &mut Context<Self>) -> Stateful<Div> {
         let ui = theme::ui();
         let tab = self.spaces[&self.current].tabs[ix].read(cx);
-        let status = tab.agent.status();
-        let dot = match status {
-            AgentStatus::Waiting => rgb(theme::AMBER),
-            AgentStatus::Working => ui.accent_icon,
-            _ if tab.exit.is_some() => ui.fg_muted,
-            _ => rgb(theme::EMERALD),
+        let title = tab.label();
+        let (mark, color) = agent_mark(tab.agent.name());
+        let color = color.map_or(gpui::Hsla::from(ui.fg_secondary), |hex| rgb(hex).into());
+        let tip = match tab.agent.state() {
+            Some(state) => describe(state, 1),
+            None => "Double-click to rename".into(),
         };
-        let title = tab.title.clone();
-        let badge = tab.agent.state().map(|state| badge(state, 1, Place::Tab));
+        let sign = match tab.agent.state() {
+            Some(state) => Some(agent_dot(state, 1)),
+            None => tab.exit.is_some().then(|| {
+                div()
+                    .id("exited")
+                    .flex()
+                    .size(px(14.))
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        div()
+                            .size(px(7.))
+                            .rounded_full()
+                            .border_1()
+                            .border_color(ui.fg_muted),
+                    )
+                    .tip("Exited")
+            }),
+        };
+        let close = div()
+            .id("close")
+            .group("close")
+            .flex()
+            .flex_none()
+            .size(px(16.))
+            .items_center()
+            .justify_center()
+            .rounded(px(4.))
+            .hover(|style| style.bg(ui.fg.opacity(0.08)))
+            .child(ui::lit_icon("x", 12., "close", false))
+            .tip(self.tooltip("Close tab", "closeTab"))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                cx.stop_propagation();
+                this.hint("closeTab", cx);
+                this.close_tab(ix, window, cx);
+            }));
         let rename = self.rename.as_ref().filter(|rename| rename.tab == ix);
         div()
             .id(ix)
             .group("tab")
-            .relative()
             .flex()
             .flex_none()
             .items_center()
             .gap(px(7.))
-            .h_full()
+            .h(px(30.))
             .max_w(px(240.))
+            .pl(px(10.))
+            .pr(px(7.))
+            .rounded(px(7.))
+            .border_1()
             .cursor_pointer()
-            .text_color(if active { ui.fg } else { ui.fg_muted })
-            .when(active, |tab| tab.font_weight(FontWeight::MEDIUM))
-            .when(!active, |tab| {
-                tab.hover(|style| style.text_color(ui.fg_secondary))
+            .map(|tab| {
+                if active {
+                    tab.bg(ui.fg.opacity(0.08))
+                        .border_color(ui.line)
+                        .text_color(ui.fg)
+                } else {
+                    tab.border_color(gpui::transparent_black())
+                        .text_color(ui.fg_muted)
+                        .hover(|style| style.bg(ui.fg.opacity(0.05)).text_color(ui.fg_secondary))
+                }
             })
-            .child(
-                div()
-                    .absolute()
-                    .bottom_0()
-                    .left_0()
-                    .right_0()
-                    .h(px(2.))
-                    .rounded_full()
-                    .when(active, |line| line.bg(ui.accent)),
-            )
-            .child(div().size(px(6.)).flex_none().rounded_full().bg(dot))
+            .child(icon(mark, 14., color).when(!active, |mark| mark.opacity(0.75)))
             .child(match rename {
                 Some(rename) => div()
                     .id("rename")
@@ -290,7 +320,6 @@ impl Workspace {
                     .border_1()
                     .border_color(ui.accent)
                     .bg(ui.input)
-                    .font_weight(FontWeight::NORMAL)
                     .on_click(|_, _, cx| cx.stop_propagation())
                     .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
                         if event.keystroke.key == "escape" {
@@ -304,26 +333,32 @@ impl Workspace {
                     .min_w_0()
                     .truncate()
                     .child(title)
-                    .tip("Double-click to rename"),
+                    .tip(tip),
             })
-            .children(badge)
-            .child(
-                div()
-                    .id("close")
-                    .group("close")
-                    .p(px(2.))
-                    .rounded(px(3.))
-                    .invisible()
-                    .group_hover("tab", |style| style.visible())
-                    .hover(|style| style.bg(ui.fg.opacity(0.08)))
-                    .child(ui::lit_icon("x", 12., "close", false))
-                    .tip(self.tooltip("Close tab", "closeTab"))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        cx.stop_propagation();
-                        this.hint("closeTab", cx);
-                        this.close_tab(ix, window, cx);
-                    })),
-            )
+            .map(|tab| {
+                if active {
+                    return tab.children(sign).child(close);
+                }
+                tab.child(
+                    div()
+                        .relative()
+                        .flex()
+                        .flex_none()
+                        .size(px(16.))
+                        .items_center()
+                        .justify_center()
+                        .children(
+                            sign.map(|sign| sign.group_hover("tab", |style| style.invisible())),
+                        )
+                        .child(
+                            close
+                                .absolute()
+                                .inset_0()
+                                .invisible()
+                                .group_hover("tab", |style| style.visible()),
+                        ),
+                )
+            })
             .on_click(
                 cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
                     if event.click_count() == 2 {
@@ -335,7 +370,6 @@ impl Workspace {
             )
     }
 
-    /// The workspace's name, where it is and what it is doing, its actions and its tabs.
     /// The tabs over the terminal, with the worktree's actions on the right. Where the
     /// worktree is and what it changed sit in the bar under the terminal.
     pub fn render_minimal_header(&mut self, _: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -349,7 +383,7 @@ impl Workspace {
             .map(|ix| self.minimal_tab(ix, ix == active && !git_open, cx))
             .collect();
         let git = self.is_git();
-        // Quiet actions in one pill, on what is open: the project's own are in the explorer.
+        // Quiet actions, on what is open: the project's own are in the explorer.
         let action = |id: &'static str, mark: &'static str, label: &'static str| {
             div()
                 .id(id)
@@ -378,24 +412,15 @@ impl Workspace {
             .flex_none()
             .items_center()
             .gap(px(2.))
-            .p(px(3.))
-            .rounded(px(9.))
-            .border_1()
-            .border_color(ui.line_subtle)
-            .bg(ui.sidebar)
             .when(git, |actions| {
-                actions
-                    .child(
-                        action("header-review", "maximize-2", "Review")
-                            .children(review_keys.map(|keys| {
-                                div().text_size(px(11.)).text_color(ui.fg_muted).child(keys)
-                            }))
-                            .tip("Review the changes, full screen")
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.click_git(window, cx)),
-                            ),
-                    )
-                    .child(div().w(px(1.)).h(px(16.)).mx(px(2.)).bg(ui.line_subtle))
+                actions.child(
+                    action("header-review", "maximize-2", "Review")
+                        .children(review_keys.map(|keys| {
+                            div().text_size(px(11.)).text_color(ui.fg_muted).child(keys)
+                        }))
+                        .tip("Review the changes, full screen")
+                        .on_click(cx.listener(|this, _, window, cx| this.click_git(window, cx))),
+                )
             })
             .child(
                 action("header-folder", "folder", finder)
@@ -407,7 +432,7 @@ impl Workspace {
             .flex()
             .items_center()
             .gap(px(8.))
-            .pl(px(crate::workspace::CARD_MARGIN + 6.))
+            .pl(px(crate::workspace::CARD_MARGIN))
             .pr(px(crate::workspace::CARD_MARGIN))
             .text_size(px(13.))
             .child(
@@ -416,7 +441,8 @@ impl Workspace {
                     .flex()
                     .min_w_0()
                     .h_full()
-                    .gap(px(18.))
+                    .items_center()
+                    .gap(px(4.))
                     .overflow_x_scroll()
                     .track_scroll(&self.tabs_scroll)
                     .children(tabs),
@@ -532,8 +558,8 @@ impl Workspace {
 
     fn minimal_status_slot(&self, paths: &[&str], cx: &Context<Self>) -> Option<AnyElement> {
         if let Some(summary) = self.summary(paths.iter().copied(), cx) {
-            let badge = badge(&summary.state, summary.count, Place::Sidebar);
-            return Some(badge.into_any_element());
+            let dot = agent_dot(&summary.state, summary.count);
+            return Some(dot.into_any_element());
         }
         let spaces = paths.iter().filter_map(|path| self.spaces.get(*path));
         let tabs: usize = spaces.map(|space| space.tabs.len()).sum();

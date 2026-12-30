@@ -47,7 +47,7 @@ fn main() {
         };
         let opened = cx.open_window(options, |window, cx| {
             let home = std::env::temp_dir().join(format!("orca-window-{}", std::process::id()));
-            let services = Services::start(&home.join("data"), &home);
+            let services = Services::start(&home.join("data"), &home, Default::default());
             cx.new(|cx| Workspace::new(services, PersistedState::default(), vec![tab], window, cx))
         });
         cx.spawn(async move |cx| {

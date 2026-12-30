@@ -2,12 +2,14 @@
 
 use crate::{
     agent::{AgentState, AgentStatusEvent, AgentTracker},
+    agent_hooks::canonical_agent_id,
     commands::{ClearTerminal, Copy, Paste, SelectAll, MAC},
     element::TerminalElement,
     host::{new_id, Services},
     icons::icon,
     keys, links,
-    session::{GridSize, Session, SessionEvent},
+    pty_host::RunningTerminal,
+    session::{GridSize, Launch, Session, SessionEvent},
     theme, ui,
     wheel::Wheel,
 };
@@ -17,7 +19,7 @@ use alacritty_terminal::{
     selection::{Selection, SelectionType},
     term::{viewport_to_point, TermMode},
 };
-use futures::StreamExt;
+use futures::{channel::mpsc::UnboundedReceiver, StreamExt};
 use gpui::{
     div, point, prelude::*, px, size, App, Bounds, ClipboardItem, Context, CursorStyle,
     DispatchPhase, Div, Entity, EventEmitter, ExternalPaths, FocusHandle, InputHandler,
@@ -31,6 +33,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// After something that may start or end an agent, when to look at what runs: once the shell
+/// had time to act, and once a slow start or end is over.
+const LOOKS: [Duration; 2] = [Duration::from_millis(300), Duration::from_millis(1700)];
 const BLINK: Duration = Duration::from_millis(530);
 
 #[derive(Clone, Copy, Default)]
@@ -98,6 +103,7 @@ pub enum TabEvent {
     Restarted,
     /// Carries the agent's previous state.
     Agent(Option<AgentState>),
+    Renamed,
     /// The tab on screen printed something. Sent at most once a second.
     Output,
 }
@@ -117,6 +123,10 @@ pub struct TerminalView {
     pub marked: Option<String>,
     pub link: Option<Link>,
     pub title: SharedString,
+    /// What the program says it is about, as its terminal title.
+    topic: Option<SharedString>,
+    /// The label the rest of the app was last told.
+    told: SharedString,
     pub agent: AgentTracker,
     pub font_size: Pixels,
     family: SharedString,
@@ -129,11 +139,21 @@ pub struct TerminalView {
     wheel: Wheel,
     last_report: Option<(usize, usize)>,
     output_told: Option<Instant>,
+    /// Looks at which agent runs, while `looking`.
+    _look: Option<Task<()>>,
+    looking: bool,
     /// Set once the shell ends, with its code when known.
     pub exit: Option<Option<u32>>,
     error: Option<SharedString>,
     _events: Option<Task<()>>,
     _blink: Task<()>,
+}
+
+/// A terminal title without the marks and spinners that agents put before it.
+fn topic(title: &str) -> Option<SharedString> {
+    let mark = |c: char| c.is_whitespace() || (!c.is_alphanumeric() && (!c.is_ascii() || c == '*'));
+    let topic = title.trim_start_matches(mark).trim_end();
+    (!topic.is_empty()).then(|| topic.to_string().into())
 }
 
 impl EventEmitter<TabEvent> for TerminalView {}
@@ -178,7 +198,9 @@ impl TerminalView {
             cursor_on: true,
             marked: None,
             link: None,
+            told: title.clone(),
             title,
+            topic: None,
             agent: AgentTracker::default(),
             font_size,
             family,
@@ -190,6 +212,8 @@ impl TerminalView {
             wheel: Wheel::default(),
             last_report: None,
             output_told: None,
+            _look: None,
+            looking: false,
             exit: None,
             error: None,
             _events: None,
@@ -227,22 +251,70 @@ impl TerminalView {
         if self.session.is_some() {
             return;
         }
-        let previous = std::mem::replace(&mut self.pty, new_id("pty"));
+        self.register(new_id("pty"));
+        let launch = Launch {
+            pty: self.pty.clone(),
+            tab: self.id.clone(),
+            cwd: self.cwd.clone(),
+            env: self.services.shell_env(&self.id, &self.pty, &self.cwd),
+        };
+        let opened = Session::spawn(launch, size, &self.services.pty_host);
+        self.connect(opened, cx);
+    }
+
+    /// Shows a terminal that kept running while the app was closed.
+    pub fn restore(&mut self, terminal: RunningTerminal, cx: &mut Context<Self>) {
+        self.id = terminal.tab;
+        self.register(terminal.pty);
+        // What its agent did last. If it is gone by now, `look_for_agent` finds out.
+        if let Some(last) = self.services.hooks.read_last(&self.id, &self.pty) {
+            self.agent.on_hook(&last);
+            let agent = last.agent_name.as_deref().and_then(canonical_agent_id);
+            let (status, ended) = (last.status, last.session_ended);
+            // Nothing waits to be delivered to a tab that was just registered.
+            let hub = &self.services.hub;
+            hub.on_status(&self.id, Some(&self.pty), agent, status, ended);
+            // The script leaves the whole event, with what a tool was asked: keep less.
+            self.services.remember(&self.pty, self.agent.last());
+        }
+        let opened = Session::attach(self.pty.clone(), &self.services.pty_host);
+        self.connect(opened, cx);
+    }
+
+    /// Ends the shell. A tab that is only dropped leaves a hosted one running.
+    pub fn close(&self) {
+        if let Some(session) = &self.session {
+            session.close();
+            self.services.withdraw(&self.pty);
+        }
+    }
+
+    fn register(&mut self, pty: String) {
+        let previous = std::mem::replace(&mut self.pty, pty);
         self.services.ptys.unregister(&previous);
-        let env = self.services.shell_env(&self.id, &self.pty, &self.cwd);
-        // A new shell in this tab: any agent that ran there before is gone.
+        self.services.publish(&self.pty);
+        // Another shell in this tab: any agent that ran there before is gone.
         let cwd = self.cwd.to_string_lossy();
         let title = Some(self.title.as_ref());
+        self.told = self.title.clone();
         self.services
             .hub
             .register_pty(&self.id, &self.pty, &cwd, title);
-        match Session::spawn(&self.cwd, size, env) {
+    }
+
+    fn connect(
+        &mut self,
+        opened: Result<(Session, UnboundedReceiver<SessionEvent>), String>,
+        cx: &mut Context<Self>,
+    ) {
+        match opened {
             Ok((session, mut events)) => {
                 if let Some(command) = self.prefill.take() {
                     session.write(command);
                 }
                 self.services.ptys.register(&self.pty, session.agent_port());
                 self.session = Some(session);
+                self.look_for_agent(cx);
                 self._events = Some(cx.spawn(async move |this, cx| {
                     while let Some(event) = events.next().await {
                         if this
@@ -254,12 +326,16 @@ impl TerminalView {
                     }
                 }));
             }
-            Err(error) => {
-                self.error = Some(format!("Failed to start PTY: {error}").into());
-                self.exit = Some(Some(1));
-                cx.emit(TabEvent::Exited);
-            }
+            Err(error) => self.failed(error, cx),
         }
+    }
+
+    fn failed(&mut self, error: String, cx: &mut Context<Self>) {
+        self.session = None;
+        self.error = Some(format!("Failed to start PTY: {error}").into());
+        self.exit = Some(Some(1));
+        cx.emit(TabEvent::Exited);
+        cx.notify();
     }
 
     fn exit_bar(&self, code: Option<u32>, cx: &mut Context<Self>) -> Div {
@@ -297,6 +373,7 @@ impl TerminalView {
 
     /// Starts a new shell in the same tab.
     pub fn restart(&mut self, cx: &mut Context<Self>) {
+        self.close();
         self.session = None;
         self._events = None;
         self.exit = None;
@@ -311,14 +388,72 @@ impl TerminalView {
     fn track(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut AgentTracker) -> bool) {
         let before = self.agent.state().cloned();
         if f(&mut self.agent) {
+            if self.session.is_some() && self.exit.is_none() {
+                self.services.remember(&self.pty, self.agent.last());
+            }
+            self.relabel();
             cx.emit(TabEvent::Agent(before));
         }
+    }
+
+    /// The name shown: the user's, or else what the agent in it works on.
+    pub fn label(&self) -> SharedString {
+        let numbered = self.title.strip_prefix("Terminal ");
+        let unnamed = numbered.is_some_and(|n| n.parse::<u32>().is_ok());
+        match &self.topic {
+            Some(topic) if unnamed && self.agent.name().is_some() => topic.clone(),
+            _ => self.title.clone(),
+        }
+    }
+
+    pub fn rename(&mut self, title: SharedString) {
+        self.title = title;
+        self.relabel();
+    }
+
+    /// Agents address each other by the name on the tab. Returns whether it changed.
+    fn relabel(&mut self) -> bool {
+        let label = self.label();
+        let changed = self.told != label;
+        if changed {
+            self.services.hub.set_title(&self.id, &label);
+            self.told = label;
+        }
+        changed
+    }
+
+    /// Asks the system which agent runs here, off the UI thread. Never on a timer of its own:
+    /// only after a key, a title or a hook that may have started or ended one.
+    fn look_for_agent(&mut self, cx: &mut Context<Self>) {
+        self.looking = true;
+        self._look = Some(cx.spawn(async move |this, cx| {
+            for wait in LOOKS {
+                cx.background_executor().timer(wait).await;
+                let port = this.read_with(cx, |view, _| {
+                    view.session.as_ref().map(|session| session.agent_port())
+                });
+                let Ok(Some(port)) = port else { break };
+                let found = cx.background_spawn(async move { port.foreground() }).await;
+                let told = this.update(cx, |view, cx| {
+                    if let Some(found) = found.filter(|_| view.exit.is_none()) {
+                        view.track(cx, |agent| agent.on_foreground(found));
+                    }
+                });
+                if told.is_err() {
+                    return;
+                }
+            }
+            let _ = this.update(cx, |view, _| view.looking = false);
+        }));
     }
 
     pub fn on_hook(&mut self, event: &AgentStatusEvent, cx: &mut Context<Self>) {
         let current = event.pty_id.as_ref().is_none_or(|pty| *pty == self.pty);
         if current && self.session.is_some() && self.exit.is_none() {
             self.track(cx, |agent| agent.on_hook(event));
+            if event.session_ended {
+                self.look_for_agent(cx);
+            }
         }
     }
 
@@ -343,14 +478,30 @@ impl TerminalView {
                     }
                 }
             }
-            SessionEvent::Title(title) => self.track(cx, |agent| agent.on_title(&title)),
+            SessionEvent::Title(title) => {
+                self.track(cx, |agent| agent.on_title(&title));
+                // Without the spinner some agents put in it, it seldom changes: then another
+                // program may be there, such as the shell after an agent that died.
+                let topic = topic(&title);
+                if self.topic != topic {
+                    self.topic = topic;
+                    if !self.looking {
+                        self.look_for_agent(cx);
+                    }
+                    if self.relabel() {
+                        cx.emit(TabEvent::Renamed);
+                    }
+                }
+            }
             SessionEvent::Osc(osc) => self.track(cx, |agent| agent.on_osc(&osc)),
             SessionEvent::Bell => {
                 let visible = self.visible;
                 self.track(cx, |agent| agent.on_bell(visible));
             }
             SessionEvent::Copy(text) => cx.write_to_clipboard(ClipboardItem::new_string(text)),
+            SessionEvent::Failed(error) => self.failed(error, cx),
             SessionEvent::Exit(code) => {
+                self.services.withdraw(&self.pty);
                 self.exit = Some(code);
                 cx.notify();
                 self.track(cx, AgentTracker::forget);
@@ -418,6 +569,16 @@ impl TerminalView {
         if let Some(bytes) = keys::to_bytes(key, self.mode()) {
             let interrupt = key.key == "escape" || ctrl_c;
             self.track(cx, |agent| agent.on_key(key.key == "enter", interrupt));
+            // What starts an agent, and what ends or suspends one.
+            let ends = key.modifiers == Modifiers::control()
+                && matches!(key.key.as_str(), "c" | "d" | "z");
+            if key.key == "enter" || ends {
+                if self.agent.name().is_none() {
+                    // The shell's own title is not what the next program is about.
+                    self.topic = None;
+                }
+                self.look_for_agent(cx);
+            }
             let pages = match key.key.as_str() {
                 "pageup" => 1,
                 "pagedown" => -1,
@@ -910,6 +1071,16 @@ impl InputHandler for TerminalInput {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_topic_has_no_spinner() {
+        let of = |title| topic(title).map(|topic| topic.to_string());
+        assert_eq!(of("\u{2733} Fix the tabs"), Some("Fix the tabs".into()));
+        assert_eq!(of("\u{280b} Fix the tabs "), Some("Fix the tabs".into()));
+        assert_eq!(of("* ~/code"), Some("~/code".into()));
+        assert_eq!(of("\u{e7}a vai"), Some("\u{e7}a vai".into()));
+        assert_eq!(of("\u{2733} "), None);
+    }
 
     #[test]
     fn escapes_dropped_paths() {

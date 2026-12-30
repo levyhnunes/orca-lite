@@ -17,6 +17,13 @@ const HOOK_SCRIPT_FILENAME: &str = "orca-hook.sh";
 /// Agent messaging command, written next to the hook script; its folder joins `PATH`.
 #[cfg(unix)]
 pub const MSG_SCRIPT_FILENAME: &str = "orca-lite-msg";
+/// One file per terminal of the PTY host, with the URL and token to report to. The window
+/// that shows the terminal writes it, so two running apps never take each other's reports.
+const ENDPOINTS_DIR: &str = if cfg!(debug_assertions) {
+    "endpoints-dev"
+} else {
+    "endpoints"
+};
 const MAX_HTTP_BYTES: usize = 81_920;
 const MAX_BODY_BYTES: usize = 65_536;
 const MAX_MESSAGE_CHARS: usize = 120;
@@ -58,9 +65,17 @@ while [ "$#" -gt 0 ]; do
   esac
 done
 
-if [ -z "$ORCA_LITE_HOOK_URL" ] || [ -z "$ORCA_LITE_HOOK_TOKEN" ] || [ -z "$ORCA_LITE_TAB_ID" ]; then
-  [ -n "$JSON_OUT" ] && printf '%s\n' "$JSON_OUT"
-  exit 0
+# Terminals outlive the app, and each launch listens on a new port: the window that shows this
+# terminal keeps its address in this file.
+if [ -n "${ORCA_LITE_HOOK_ENDPOINT-}" ]; then
+  ORCA_LITE_HOOK_URL=""
+  ORCA_LITE_HOOK_TOKEN=""
+  if [ -r "$ORCA_LITE_HOOK_ENDPOINT" ]; then
+    {
+      IFS= read -r ORCA_LITE_HOOK_URL
+      IFS= read -r ORCA_LITE_HOOK_TOKEN
+    } < "$ORCA_LITE_HOOK_ENDPOINT"
+  fi
 fi
 
 # Grok also runs the hooks in ~/.claude/settings.json; only its own entries report a Grok session.
@@ -69,8 +84,16 @@ if [ -n "${GROK_HOOK_EVENT-}" ] && [ "$AGENT" != "grok" ]; then
   exit 0
 fi
 
+# Neither an app to report to, nor a file to leave the news in.
+if [ -z "$ORCA_LITE_TAB_ID" ] ||
+  { [ -z "${ORCA_LITE_HOOK_ENDPOINT-}" ] && { [ -z "$ORCA_LITE_HOOK_URL" ] || [ -z "$ORCA_LITE_HOOK_TOKEN" ]; }; }; then
+  [ -n "$JSON_OUT" ] && printf '%s\n' "$JSON_OUT"
+  exit 0
+fi
+
 post_hook() {
-  curl -sS --noproxy '*' --max-time 1 -X POST \
+  [ -n "$ORCA_LITE_HOOK_URL" ] && [ -n "$ORCA_LITE_HOOK_TOKEN" ] || return 1
+  curl -fsS --noproxy '*' --max-time 1 -X POST \
     -H "Expect:" \
     -H "Content-Type: application/json" \
     -H "X-Orca-Token: $ORCA_LITE_HOOK_TOKEN" \
@@ -79,16 +102,32 @@ post_hook() {
     -H "X-Orca-Agent: $AGENT" \
     -H "X-Orca-Event: $EVENT" \
     -H "X-Orca-State: $STATE" \
-    "$@" \
-    "$ORCA_LITE_HOOK_URL" >/dev/null 2>&1 || true
+    --data-binary @- \
+    "$ORCA_LITE_HOOK_URL" >/dev/null 2>&1
+}
+
+# The app is closed: it reads this when it shows the terminal again. What a tool printed is
+# not needed for that, and stays off the disk.
+leave_news() {
+  case "$EVENT" in PostToolUse*) PAYLOAD='{}' ;; esac
+  LAST="$ORCA_LITE_HOOK_ENDPOINT.last"
+  (
+    umask 077
+    printf '%s\n%s\n%s\n%s' "$AGENT" "$EVENT" "$STATE" "$PAYLOAD" > "$LAST.$$" &&
+      mv -f "$LAST.$$" "$LAST"
+  ) 2>/dev/null
 }
 
 if [ -n "$PAYLOAD_ARG" ]; then
-  post_hook --data-raw "$PAYLOAD_ARG"
+  PAYLOAD="$PAYLOAD_ARG"
 elif [ ! -t 0 ]; then
-  post_hook --data-binary @-
+  PAYLOAD="$(cat)"
 else
-  post_hook --data-raw '{}'
+  PAYLOAD='{}'
+fi
+
+if ! printf '%s' "$PAYLOAD" | post_hook && [ -n "${ORCA_LITE_HOOK_ENDPOINT-}" ]; then
+  leave_news
 fi
 
 [ -n "$JSON_OUT" ] && printf '%s\n' "$JSON_OUT"
@@ -179,6 +218,22 @@ while [ "$#" -gt 0 ]; do
 done
 
 if [ -z "$CMD" ]; then usage; exit 2; fi
+
+# Terminals outlive the app, and each launch listens on a new port: the window that shows this
+# terminal keeps its address in this file.
+if [ -n "${ORCA_LITE_HOOK_ENDPOINT-}" ]; then
+  ORCA_LITE_HOOK_URL=""
+  ORCA_LITE_HOOK_TOKEN=""
+  if [ -r "$ORCA_LITE_HOOK_ENDPOINT" ]; then
+    {
+      IFS= read -r ORCA_LITE_HOOK_URL
+      IFS= read -r ORCA_LITE_HOOK_TOKEN
+    } < "$ORCA_LITE_HOOK_ENDPOINT"
+  else
+    echo "error: Orca Lite is not running; open it and try again" >&2
+    exit 2
+  fi
+fi
 
 if [ -z "$ORCA_LITE_HOOK_URL" ] || [ -z "$ORCA_LITE_HOOK_TOKEN" ] || [ -z "$ORCA_LITE_TAB_ID" ]; then
   echo "error: orca-lite-msg only works inside an Orca Lite terminal (with agent hooks enabled)" >&2
@@ -400,6 +455,123 @@ impl AgentHookServer {
     pub fn script_path(&self) -> &Path {
         &self.script_path
     }
+
+    /// Where a terminal that outlives the app finds the app to report to.
+    pub fn endpoint_path(&self, pty: &str) -> PathBuf {
+        self.script_path.with_file_name(ENDPOINTS_DIR).join(pty)
+    }
+
+    /// Makes a terminal of the PTY host report to this app.
+    pub fn publish(&self, pty: &str) {
+        if self.is_enabled() {
+            if let Err(error) = write_endpoint(&self.endpoint_path(pty), &self.url, &self.token) {
+                eprintln!("Agent status is off in a terminal: {error}");
+            }
+        }
+    }
+
+    /// The terminal ended.
+    pub fn withdraw(&self, pty: &str) {
+        if self.is_enabled() {
+            let _ = fs::remove_file(self.endpoint_path(pty));
+            let _ = fs::remove_file(self.last_path(pty));
+        }
+    }
+
+    /// Beside the endpoint, which is all that the script of an older terminal knows.
+    fn last_path(&self, pty: &str) -> PathBuf {
+        self.endpoint_path(&format!("{pty}{LAST_SUFFIX}"))
+    }
+
+    /// Keeps what a terminal's agent does for the next launch of the app. While no app runs,
+    /// the hook script writes the same file: agent, event and state lines, then the payload.
+    pub fn write_last(&self, pty: &str, last: Option<&LastStatus>) {
+        if !self.is_enabled() {
+            return;
+        }
+        let path = self.last_path(pty);
+        let Some(last) = last else {
+            let _ = fs::remove_file(path);
+            return;
+        };
+        let state = match last.status {
+            AgentStatus::Working => "working",
+            AgentStatus::Waiting => "waiting",
+            AgentStatus::Done => "done",
+            AgentStatus::Idle => "idle",
+        };
+        let payload = json!({ "message": last.message });
+        let content = format!("{}\n\n{state}\n{payload}", last.agent);
+        if let Err(error) = write_private(&path, &content) {
+            eprintln!("Agent status will not survive a restart: {error}");
+        }
+    }
+
+    /// What a terminal's agent last did, with the app open or closed.
+    pub fn read_last(&self, tab: &str, pty: &str) -> Option<AgentStatusEvent> {
+        let content = fs::read_to_string(self.last_path(pty)).ok()?;
+        let mut parts = content.splitn(4, '\n');
+        let (agent, event, state) = (parts.next()?, parts.next()?, parts.next()?);
+        let body = parts.next()?.as_bytes();
+        parse_hook_event(tab, Some(pty), Some(agent), Some(event), Some(state), body)
+    }
+
+    /// Drops the files of terminals that ended while no app was running.
+    pub fn keep_endpoints(&self, alive: impl Fn(&str) -> bool) {
+        self.remove_endpoints(|name, _| !alive(name.strip_suffix(LAST_SUFFIX).unwrap_or(name)));
+    }
+
+    /// Terminals left running stop posting to a port that will soon be closed.
+    pub fn shutdown(&self) {
+        self.remove_endpoints(|_, content| content.lines().next() == Some(self.url.as_str()));
+    }
+
+    fn remove_endpoints(&self, unwanted: impl Fn(&str, &str) -> bool) {
+        if !self.is_enabled() {
+            return;
+        }
+        let files = fs::read_dir(self.script_path.with_file_name(ENDPOINTS_DIR));
+        for file in files.into_iter().flatten().flatten() {
+            let content = fs::read_to_string(file.path()).unwrap_or_default();
+            if unwanted(&file.file_name().to_string_lossy(), &content) {
+                let _ = fs::remove_file(file.path());
+            }
+        }
+    }
+}
+
+const LAST_SUFFIX: &str = ".last";
+
+/// What an agent does, kept while the app is closed.
+#[derive(Clone, Debug)]
+pub struct LastStatus {
+    pub agent: String,
+    pub status: AgentStatus,
+    pub message: Option<String>,
+}
+
+fn write_endpoint(path: &Path, url: &str, token: &str) -> Result<(), String> {
+    write_private(path, &format!("{url}\n{token}\n"))
+}
+
+/// Holds a token or an agent's words, so only the user may read it.
+fn write_private(path: &Path, content: &str) -> Result<(), String> {
+    let dir = path.parent().ok_or("Invalid hook endpoint path")?;
+    fs::create_dir_all(dir).map_err(|e| format!("Failed to create the endpoints folder: {e}"))?;
+    let seq = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let draft = path.with_extension(format!("tmp.{}.{seq}", std::process::id()));
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options
+        .open(&draft)
+        .and_then(|mut file| std::io::Write::write_all(&mut file, content.as_bytes()))
+        .and_then(|()| fs::rename(&draft, path))
+        .map_err(|e| format!("Failed to write {}: {e}", path.display()))
 }
 
 pub const SKILL_NAME: &str = "orca-lite";
@@ -1114,6 +1286,7 @@ fn find_agent_spec(hint: &str) -> Option<&'static AgentIntegrationSpec> {
     let raw = hint.trim();
     AGENT_SPECS.iter().find(|spec| {
         raw.eq_ignore_ascii_case(spec.id)
+            || raw == spec.name
             || spec
                 .aliases
                 .iter()
@@ -1165,6 +1338,18 @@ pub fn agent_matches(agent_id: &str, query: &str) -> bool {
                 .iter()
                 .any(|alias| query.eq_ignore_ascii_case(alias))
     })
+}
+
+/// The agent a program is, by the name its hooks use.
+pub fn agent_by_program(program: &str) -> Option<&'static str> {
+    AGENT_SPECS
+        .iter()
+        .find(|spec| {
+            spec.id == program
+                || spec.aliases.contains(&program)
+                || spec.launch.is_some_and(|launch| launch.command == program)
+        })
+        .map(|spec| spec.name)
 }
 
 fn normalize_agent_name(agent_hint: Option<&str>) -> Option<String> {
@@ -2896,6 +3081,88 @@ mod tests {
             assert_eq!(ev.agent_name.as_deref(), Some("Claude Code"));
             assert_eq!(ev.message.as_deref(), Some("Escolha uma opcao"));
 
+            // A terminal of an earlier launch carries a dead URL; its endpoint file wins.
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let port = listener.local_addr().expect("addr").port();
+            let endpoint = temp_dir.join(ENDPOINTS_DIR).join("pty_old");
+            let url = format!("http://127.0.0.1:{port}/hook");
+            write_endpoint(&endpoint, &url, "tok_new").expect("write endpoint");
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = fs::metadata(&endpoint).unwrap().permissions().mode();
+                assert_eq!(mode & 0o777, 0o600);
+            }
+            let server_task = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.expect("accept");
+                let req = read_http_request(&mut stream).await.expect("read http");
+                write_http_response(&mut stream, "200 OK", "{}").await;
+                req
+            });
+            let script = script_path.clone();
+            tokio::task::spawn_blocking(move || {
+                let status = std::process::Command::new(&script)
+                    .args(["--agent", "claude", "--event", "Stop", "{}"])
+                    .env("ORCA_LITE_HOOK_URL", "http://127.0.0.1:1/hook")
+                    .env("ORCA_LITE_HOOK_TOKEN", "tok_old")
+                    .env("ORCA_LITE_HOOK_ENDPOINT", &endpoint)
+                    .env("ORCA_LITE_TAB_ID", "term_old")
+                    .status()
+                    .expect("run hook script");
+                assert!(status.success());
+            })
+            .await
+            .expect("join blocking");
+            let req = tokio::time::timeout(Duration::from_secs(5), server_task)
+                .await
+                .expect("hook reached the new endpoint")
+                .expect("join server");
+            let header = |name: &str| req.headers.get(name).map(String::as_str);
+            assert_eq!(header("x-orca-token"), Some("tok_new"));
+            assert_eq!(header("x-orca-tab-id"), Some("term_old"));
+
+            // With the app closed, the news waits in a file: no endpoint, then a dead one.
+            let server = AgentHookServer {
+                url: "http://127.0.0.1:1/hook".into(),
+                token: Arc::from("tok"),
+                script_path: script_path.clone(),
+                home_dir: temp_dir.clone(),
+                config_lock: Arc::default(),
+            };
+            let run = |pty: &str, event: &str, payload: &str| {
+                let status = std::process::Command::new(&script_path)
+                    .args(["--agent", "claude", "--event", event, payload])
+                    .env("ORCA_LITE_HOOK_ENDPOINT", server.endpoint_path(pty))
+                    .env("ORCA_LITE_TAB_ID", "term_z")
+                    .status()
+                    .expect("run hook script");
+                assert!(status.success());
+                server.read_last("term_z", pty).expect("news")
+            };
+            let news = run("pty_z", "PermissionRequest", r#"{"message":"Posso?"}"#);
+            assert_eq!(news.status, AgentStatus::Waiting);
+            assert_eq!(news.reason, Some(AgentStatusReason::Permission));
+            assert_eq!(news.agent_name.as_deref(), Some("Claude Code"));
+            assert_eq!(news.message.as_deref(), Some("Posso?"));
+            server.publish("pty_z");
+            let news = run("pty_z", "PostToolUse", r#"{"tool_response":"secret"}"#);
+            assert_eq!(news.status, AgentStatus::Working);
+            let kept = fs::read_to_string(server.last_path("pty_z")).unwrap();
+            assert!(!kept.contains("secret"), "{kept}");
+
+            let last = LastStatus {
+                agent: "Codex CLI".into(),
+                status: AgentStatus::Done,
+                message: Some("two\nlines".into()),
+            };
+            server.write_last("pty_z", Some(&last));
+            let news = server.read_last("term_z", "pty_z").unwrap();
+            assert_eq!(news.status, AgentStatus::Done);
+            assert_eq!(news.agent_name.as_deref(), Some("Codex CLI"));
+            server.keep_endpoints(|pty| pty == "pty_z");
+            assert!(server.read_last("term_z", "pty_z").is_some());
+            server.keep_endpoints(|_| false);
+            assert!(server.read_last("term_z", "pty_z").is_none());
+
             // Outside Orca Lite, --json and --json-stop must still emit valid protojson stdout.
             let script_for_stdout = script_path.clone();
             let (json_out, stop_out) = tokio::task::spawn_blocking(move || {
@@ -3438,6 +3705,14 @@ mod tests {
                     .env_remove("ORCA_LITE_TAB_ID")
                     .output()
                     .unwrap();
+                let closed = Command::new(&script)
+                    .arg("list")
+                    .env("ORCA_LITE_HOOK_URL", "http://127.0.0.1:1/hook")
+                    .env("ORCA_LITE_HOOK_ENDPOINT", "/nonexistent/endpoint")
+                    .output()
+                    .unwrap();
+                assert_eq!(closed.status.code(), Some(2));
+                assert!(String::from_utf8_lossy(&closed.stderr).contains("not running"));
                 (list, send, missing, help, outside)
             })
             .await
