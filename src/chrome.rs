@@ -651,7 +651,7 @@ impl Workspace {
             _ if tab.exit.is_some() => ui.fg_muted,
             _ => rgb(theme::EMERALD),
         };
-        let title = tab.title.clone();
+        let title = tab.label();
         let badge = tab.agent.state().map(|state| badge(state, 1, Place::Tab));
         let rename = self.rename.as_ref().filter(|rename| rename.tab == ix);
         div()

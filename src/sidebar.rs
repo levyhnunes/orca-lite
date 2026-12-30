@@ -32,7 +32,7 @@ pub fn status_color(status: AgentStatus) -> Hsla {
     }
 }
 
-fn describe(state: &AgentState, count: usize) -> String {
+pub fn describe(state: &AgentState, count: usize) -> String {
     let agent = state.agent.as_ref().map(|agent| format!("{agent}: "));
     let detail = match (&state.message, state.reason, state.status) {
         (Some(message), ..) => message,
@@ -89,6 +89,35 @@ pub fn badge(state: &AgentState, count: usize, place: Place) -> Stateful<Div> {
         })
         .child(label)
         .when(count > 1, |badge| badge.child(count.to_string()))
+        .tip(describe(state, count))
+}
+
+/// The same news as `badge` in the minimal layout: only its color, or a spinner.
+pub fn agent_dot(state: &AgentState, count: usize) -> Stateful<Div> {
+    div()
+        .id("agent")
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap(px(4.))
+        .child(
+            div()
+                .flex()
+                .size(px(14.))
+                .items_center()
+                .justify_center()
+                .child(match state.status {
+                    AgentStatus::Working => {
+                        ui::spinner(13., theme::ui().accent_icon).into_any_element()
+                    }
+                    status => div()
+                        .size(px(7.))
+                        .rounded_full()
+                        .bg(status_color(status))
+                        .into_any_element(),
+                }),
+        )
+        .when(count > 1, |dot| dot.child(count.to_string()))
         .tip(describe(state, count))
 }
 
