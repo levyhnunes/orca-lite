@@ -67,7 +67,7 @@ The system SHALL observe only Git repository metadata rather than project workin
 
 #### Scenario: Unchanged repository metadata after Git write
 - **WHEN** Git rewrites metadata files without changing the project's resulting branch or worktree list
-- **THEN** no redundant state update is emitted to the frontend
+- **THEN** no redundant state update is sent to the window
 
 #### Scenario: Shared repository metadata across open projects
 - **WHEN** a project is removed from the application or the application exits
